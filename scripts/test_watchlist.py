@@ -56,6 +56,9 @@ class WatchlistTests(unittest.TestCase):
                 patch('nh_etf_auto_v2._jev7_question', return_value=answer) as jev:
             record = w.select(Reader(), {**self.candidates(), '000009': {'name': 'Z', 'price': 1_500_000}}, NOW)
         self.assertEqual(record['selected'], ['000002', '000003', '000001'])
+        tone = jev.call_args.kwargs['extra_state']['market_tone_v1']
+        self.assertEqual(record['market_tone_v1'], tone)
+        self.assertEqual(tone['candidates']['000002']['market'], '코스피')
         state = jev.call_args.kwargs['extra_state']['stocks']['000002']
         self.assertEqual(state['facts']['PER'], 10.5)
         self.assertEqual(state['investor_daily_net_qty']['last_close_day']['foreign'], 5)
@@ -223,16 +226,28 @@ def test_publisher_batch_reuses_disk_cache_after_memory_cache_is_cleared(tmp_pat
 
     def read(source, url):
         calls.append(url)
-        return [{'title': '테스트 기사'}]
+        return [{'title': '테스트 기사', 'published': NOW.isoformat(), 'publisher': '테스트', 'link': ''}]
 
     monkeypatch.setattr(stock_material, 'publisher_rows', read)
-    expected = {'테스트': [{'title': '테스트 기사'}]}
+    expected = {'테스트': [{'title': '테스트 기사', 'published': NOW.isoformat(), 'publisher': '테스트', 'link': ''}]}
     assert stock_material._publisher_batch(path, 100, feeds) == expected
     stock_material._publisher_batch.cache_clear()
     assert stock_material._publisher_batch(path, 100, feeds) == expected
     assert calls == ['https://example.org/feed']
     assert stock_material._publisher_batch(path, 101, feeds) == expected
     assert len(calls) == 2
+
+
+def test_concurrent_stock_news_reads_cached_rows_without_waiting(tmp_path, monkeypatch):
+    import stock_material
+    monkeypatch.setenv('VIBE_TRADING_STOCK_NEWS_CACHE', str(tmp_path / 'stock.json'))
+    path = w.stock_news_cache_path()
+    rows = [{'title': '클로봇 기사', 'published': NOW.isoformat()}]
+    path.write_text(json.dumps({'466100': {'rows': rows}}, ensure_ascii=False))
+    diagnostics = {}
+    with stock_material.cache_lock(path.with_suffix('.466100.lock')):
+        assert w.fresh_stock_news('466100', '클로봇', NOW, diagnostics=diagnostics) == rows
+    assert diagnostics['status'] == 'refresh_in_progress'
 
 
 def test_the_watchlist_files_follow_vibe_trading_home(tmp_path, monkeypatch):

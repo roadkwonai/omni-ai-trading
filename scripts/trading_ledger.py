@@ -37,12 +37,13 @@ STRENGTH_WHYS = {'no_strength_candidate', 'strength_weak_tape', 'strength_change
                  'one_share_over_buy', 'pick_cooldown', 'not_in_movers', 'held', 'jev_below_min', 'bars_missing', 'picked'}
 
 
-EVENT_TYPES.update(('split_review', 'strength_entry_review_trial'))
+EVENT_TYPES.update(('split_review', 'strength_entry_review_trial', 'entry_market_check',
+                    'ipo_open_observation', 'strength_priority_review'))
 REASONS |= frozenset(('add_data_invalid', 'add_rebound_missing', 'add_history_unavailable', 'add_interval',
                       'add_price_not_reached', 'add_trend_eligible', 'add_dip_eligible', 'add_take_profit_priority',
                       'add_profile_blocked', 'add_step_disabled', 'add_queued', 'add_other_holding_queued',
                       'add_not_selected', 'add_projected_exit', 'manual_amount_below_one_share',
-                      'manual_amount_expired_or_below_one_share'))
+                      'manual_amount_expired_or_below_one_share', 'symbol_buy_paused'))
 
 
 def sanitize(event):
@@ -83,6 +84,35 @@ def sanitize(event):
     if event.get('side') in ('Buy', 'Sell'): result['side'] = event['side']
     if event.get('reason') in REASONS:
         result['reason'] = event['reason']
+    if event['event'] in ('ipo_open_observation', 'strength_priority_review'):
+        from market_tone import valid_observation
+        if end := valid_observation(event.get('bar_end'), timestamp):
+            result['bar_end'] = end
+        if event.get('why') in REASONS | STRENGTH_WHYS | {'eligible'}:
+            result['why'] = event['why']
+        if isinstance(event.get('listed'), str) and re.fullmatch(r'\d{8}', event['listed']):
+            result['listed'] = event['listed']
+        for key in ('offer_price', 'price'):
+            if type(event.get(key)) in (int, float) and 0 < event[key] < 1e9:
+                result[key] = event[key]
+    if (event['event'] in ('market_context', 'decision') and
+            event.get('observation_only_symbols') == ['114800']):
+        result['observation_only_symbols'] = ['114800']
+        if event.get('inverse_market_reason') is None or event['inverse_market_reason'] in REASONS:
+            result['inverse_market_reason'] = event.get('inverse_market_reason')
+    if 'market_tone_v1' in event and event['event'] in ('market_context', 'decision', 'entry_market_check'):
+        from market_tone import ledger_snapshot
+        if (tone := ledger_snapshot(event['market_tone_v1'], timestamp)) is not None:
+            result['market_tone_v1'] = tone
+    if event['event'] == 'entry_market_check':
+        if event.get('market_index') in ('코스피', '코스닥'):
+            result['market_index'] = event['market_index']
+        if event.get('market_check') in ('direction', 'inverse_market'):
+            result['market_check'] = event['market_check']
+        if event.get('market_status') in ('passed', 'blocked', 'unavailable', 'disabled', 'exception'):
+            result['market_status'] = event['market_status']
+        if type(event.get('market_short')) is bool:
+            result['market_short'] = event['market_short']
     if event['event'] == 'split_review':
         if event.get('stage') in ('selection', 'execution'):
             result['stage'] = event['stage']
@@ -229,7 +259,10 @@ def sanitize(event):
         # ETFs failed records only the ones it has (4th review: a partial set stopped every later ingest).
         etf_plus_stocks = (isinstance(bars, dict) and bool(set(ETF_SYMBOLS) & set(bars))
                            and all(n in ETF_SYMBOLS or (isinstance(n, str) and re.fullmatch(CODE_PATTERN, n)) for n in bars))
-        if not isinstance(bars, dict) or (set(bars) not in (names, {'K200', 'INV'}, set(ETF_SYMBOLS)) and not etf_plus_stocks):
+        ipo_bar = (event['event'] == 'ipo_open_observation' and isinstance(bars, dict)
+                   and 'symbol' in result and set(bars) == {result['symbol']})
+        if not isinstance(bars, dict) or (set(bars) not in (names, {'K200', 'INV'}, set(ETF_SYMBOLS))
+                                          and not etf_plus_stocks and not ipo_bar):
             raise ValueError('invalid market bar symbols')
         result['market_bars'] = {}
         for name, rows in bars.items():

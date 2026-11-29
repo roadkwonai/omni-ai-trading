@@ -26,6 +26,12 @@ AppTest.run = lambda self, *, timeout=None: _run(self, timeout=timeout if timeou
 
 
 @pytest.fixture(autouse=True)
+def _isolated_buy_pause(tmp_path, monkeypatch):
+    from src.tools import nh_buy_pause
+    monkeypatch.setattr(nh_buy_pause, 'pause_path', lambda: tmp_path / 'nhplug' / 'PAUSE_BUY_114800')
+
+
+@pytest.fixture(autouse=True)
 def _ordinary_exchange_clock(monkeypatch):
     """Tests use ordinary 09:00~15:30 days; a test of a special-hours day (수능) sets nhplug_calendar.SHIFTED_DAYS itself."""
     import src.tools.nhplug_calendar as calendar

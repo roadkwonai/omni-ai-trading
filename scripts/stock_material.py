@@ -34,10 +34,10 @@ READ_ERRORS = (OSError, ValueError, ET.ParseError, http.client.HTTPException)
 
 
 @contextmanager
-def cache_lock(path):
+def cache_lock(path, *, blocking=True):
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, 'a', encoding='utf-8') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         yield
 
 
@@ -97,6 +97,24 @@ def publisher_batch(slot):
     return _publisher_batch(path, slot, tuple(FEEDS.items()))
 
 
+def valid_publisher_rows(rows):
+    if rows is None:
+        return True
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get('title'), str)
+                or not isinstance(row.get('publisher'), str)):
+            return False
+        try:
+            published = datetime.fromisoformat(row['published'])
+            if published.utcoffset() is None:
+                return False
+        except (KeyError, TypeError, ValueError):
+            return False
+    return True
+
+
 @lru_cache(maxsize=4)
 def _publisher_batch(path, slot, feeds):
     from config_store import write_json
@@ -110,8 +128,11 @@ def _publisher_batch(path, slot, feeds):
     try:
         with cache_lock(path.with_suffix('.lock')):
             data = read_cache(path)
-            if data.get('slot') == slot and data.get('feeds') == dict(feeds) and isinstance(data.get('rows'), dict):
-                return data['rows']
+            cached = data.get('rows')
+            if (data.get('slot') == slot and data.get('feeds') == dict(feeds)
+                    and isinstance(cached, dict) and set(cached) == {source for source, _ in feeds}
+                    and all(valid_publisher_rows(rows) for rows in cached.values())):
+                return cached
             with ThreadPoolExecutor(max_workers=8) as pool:
                 rows = dict(pool.map(fetch, feeds))
             try:
@@ -135,10 +156,45 @@ def direct_news(name, now):
     return rows, status
 
 
-@lru_cache(maxsize=2)
 def daum_batch(slot):
+    from etf_news import cache_path
+    path = cache_path().with_suffix('.daum.json')
+    return _daum_batch(path, slot)
+
+
+@lru_cache(maxsize=4)
+def _daum_batch(path, slot):
     from etf_news import _daum
-    return list(_daum(timeout=2))
+    from config_store import write_json
+    with cache_lock(path.with_suffix('.lock')):
+        data = read_cache(path)
+        if data.get('slot') == slot:
+            if data.get('failed') is True:
+                raise OSError('Daum news unavailable')
+            try:
+                rows = [(title, publisher, datetime.fromisoformat(published) if published else None, link)
+                        for title, publisher, published, link in data['rows']]
+                if all(isinstance(title, str) and isinstance(publisher, str) and isinstance(link, str)
+                       and (published is None or published.utcoffset() is not None)
+                       for title, publisher, published, link in rows):
+                    return rows
+            except (KeyError, ValueError, TypeError):
+                pass
+        try:
+            rows = list(_daum(timeout=2))
+        except READ_ERRORS:
+            try:
+                write_json(path, {'slot': slot, 'failed': True}, indent=None)
+            except OSError:
+                pass
+            raise
+        try:
+            write_json(path, {'slot': slot, 'rows': [
+                (title, publisher, published.isoformat() if published else None, link)
+                for title, publisher, published, link in rows]}, indent=None)
+        except OSError:
+            pass
+        return rows
 
 
 def daum_stock_news(name, now):

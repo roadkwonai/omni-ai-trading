@@ -34,7 +34,7 @@ SEMVER = re.compile(r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]
 NOTE_NAME = re.compile(r'^(\d{4}-\d{2}-\d{2})-v(?P<ver>[0-9A-Za-z.-]+?)(?:-(?P<title>.+))?\.md$')
 # Tracked locally but never published: operating settings, scheduled-task prompts and upstream-only CI.
 # Internal docs are refused separately by tools/ci_private_files_gate.py, which runs on the snapshot index.
-PRIVATE_PATHS = ('state', 'ops', '.github')
+PRIVATE_PATHS = ('state', 'ops', '.github', '.audit')
 PUBLIC_BRANCH = 'main'
 AUTHOR = {'GIT_AUTHOR_NAME': 'roadkwonai', 'GIT_AUTHOR_EMAIL': '337258440+roadkwonai@users.noreply.github.com'}
 AUTHOR |= {'GIT_COMMITTER_NAME': AUTHOR['GIT_AUTHOR_NAME'], 'GIT_COMMITTER_EMAIL': AUTHOR['GIT_AUTHOR_EMAIL']}

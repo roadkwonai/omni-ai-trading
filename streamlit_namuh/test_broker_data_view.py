@@ -27,6 +27,10 @@ def test_broker_sections_render_without_errors():
     assert [m.value for m in at.markdown if m.value.startswith('###')] == ['### 장중 지수 흐름', '### 프로그램매매 장중 추이',
                                                                            '### 투자자별 순매수 상위']
     assert [t.label for t in at.tabs] == ['외국계 창구 (키움)', '외국인 (토스)', '개인 (토스)']
+    ranks = next(frame for frame in at.dataframe if frame.proto.alt == '외국계 창구 순매수 상위')
+    styles = ranks.proto.arrow_data.styler.styles
+    assert any(f'row0_col1 {{ color: {color}' in styles for color in ('#b91c1c', '#fca5a5'))
+    assert any(f'row0_col2 {{ color: {color}' in styles for color in ('#1d4ed8', '#93c5fd'))
     assert any('기준 시각 11-17 12:04' in c.value for c in at.caption)
     assert any('기준 시각 미확인' in c.value for c in at.caption)
     assert any('표시할 괴리율 자료가 없습니다' in c.value for c in at.caption)

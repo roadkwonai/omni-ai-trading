@@ -61,7 +61,7 @@ class MoversTests(unittest.TestCase):
         slept = []
         early = datetime(2026, 11, 12, 8, 50, tzinfo=ZoneInfo('Asia/Seoul'))
         with patch.object(m, 'collect_context') as collect, patch.object(m, 'datetime') as clock, \
-                patch.object(m, 'refresh_cases'):  # no Yahoo reads in tests (covered below)
+                patch.object(m, 'refresh_cases'), patch('new_listings.prepare_preopen'):
             clock.now.return_value = early
             self.assertTrue(m.wait_for_open(early, sleep=slept.append))
             collect.assert_called_once()
@@ -76,7 +76,8 @@ class MoversTests(unittest.TestCase):
         started, release, slept = threading.Event(), threading.Event(), []
         early = datetime(2026, 11, 12, 8, 50, tzinfo=ZoneInfo('Asia/Seoul'))
         with patch.object(m, 'collect_context'), patch.object(m, 'datetime') as clock, \
-                patch('oversold_cases.refresh_series', side_effect=lambda: (started.set(), release.wait(5))[1]):
+                patch('oversold_cases.refresh_series', side_effect=lambda: (started.set(), release.wait(5))[1]), \
+                patch('new_listings.prepare_preopen'):
             clock.now.return_value = early
             self.assertTrue(m.wait_for_open(early, sleep=slept.append))
             self.assertTrue(started.wait(5))

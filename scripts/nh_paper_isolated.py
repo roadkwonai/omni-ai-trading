@@ -34,7 +34,9 @@ from kr_swing_v5_forward import fresh_quote
 from nh_etf_auto_v2 import decision, jev, holding_decision, exit_signal
 from etf_universe import SYMBOLS as ETF7_SYMBOLS
 from track_record import summary as track_record
-from market_context import load as load_market, summary as market_summary
+from market_context import load_cached as load_market, summary as market_summary
+from market_tone import FIELD as MARKET_TONE_FIELD, direction_result, snapshot as tone_snapshot
+from src.tools.nh_buy_pause import KODEX_INVERSE, buy_paused
 import api_calls  # noqa: F401,E402 - counts this process's external API calls (dashboard 'API 연동')
 
 
@@ -351,6 +353,8 @@ def journal_event(root, event, **fields):
     path = root / 'events.jsonl'
     with path.open('a', encoding='utf-8') as stream:
         stream.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + '\n')
+    if event in ('entry_market_check', 'ipo_open_observation', 'strength_priority_review'):
+        return  # the next gate/order event or the ledger watcher imports the diagnostic
     from trading_ledger import ingest
     marker = root / 'ledger-ingest-error.json'
     try:
@@ -1213,12 +1217,16 @@ def inverse_tape(name, rows, quote=None, confidence=None, source=None, late=Fals
     return None
 
 
-def inverse_refusal(root, code, rows, name=None, read=None, confidence=None, source=None):
+def inverse_refusal(root, code, rows, name=None, read=None, confidence=None, source=None, *, market_audit=None):
     """Why an inverse buy is refused now (inverse_gate, then inverse_tape on NH's fresh quote), or None. The cycle asks it
     before a Jev inverse pick takes the turn, so every refusal hands the turn on (11-20 13:22: a low-confidence INV pick
     was refused only in entry_block and 한진칼, the strength candidate, was never looked at)."""
     view, index = market_view(root), symbol_index(root, code)
-    if gate := inverse_gate(view, index):
+    gate = inverse_gate(view, index)
+    if market_audit:
+        status = 'unavailable' if gate == 'inverse_market_unknown' else 'blocked' if gate else 'passed'
+        market_audit(code, source, index, True, view, status, gate, check='inverse_market')
+    if gate:
         return gate
     try:
         quoted = read.call_tool('get_stock_price', {'stock_code': code}) if read else {}
@@ -1228,7 +1236,8 @@ def inverse_refusal(root, code, rows, name=None, read=None, confidence=None, sou
     return inverse_tape(name or code, rows, quote, confidence, source, late=inverse_late(view, index))
 
 
-def entry_block(root, code, owned, source, rows, closed_today, short, name=None, read=None, review=None, confidence=None):
+def entry_block(root, code, owned, source, rows, closed_today, short, name=None, read=None, review=None, confidence=None,
+                market_audit=None):
     """Why the data refuses this pick now, or None; the cycle runs it on every pick and slot_entry before a slot takes
     the cycle. User 2026-11-17: a stock whose round trip closed today is bought again only with re-entry allowed, and a
     watchlist-strength re-entry also needs the index moving its way; then the data must confirm the pick (user choice
@@ -1239,7 +1248,7 @@ def entry_block(root, code, owned, source, rows, closed_today, short, name=None,
     if blocked or source == 'oversold' or source in V2_SOURCES:
         return blocked
     view, index = market_view(root), symbol_index(root, code)
-    if short and (refused := inverse_refusal(root, code, rows, name, read, confidence, source)):
+    if short and (refused := inverse_refusal(root, code, rows, name, read, confidence, source, market_audit=market_audit)):
         return refused
     if regime := careful_due(code, owned, source, closed_today, view, index):
         try:
@@ -1250,8 +1259,10 @@ def entry_block(root, code, owned, source, rows, closed_today, short, name=None,
         tape, summary = careful_tape(name or code, rows, quote)  # no chasing, no weakening tape
         if tape:
             return tape
-    unconfirmed = entry_confirmation(view, index, short, rows,
-                                     own_strength=source == 'new_listing' or (source == 'watchlist_strength' and not reentry))
+    own_strength = source == 'new_listing' or (source == 'watchlist_strength' and not reentry)
+    unconfirmed = entry_confirmation(view, index, short, rows, own_strength=own_strength,
+                                     audit=(lambda status, reason: market_audit(code, source, index, short, view, status, reason))
+                                     if market_audit else None)
     if unconfirmed and reentry and source == 'watchlist_strength' and unconfirmed in ('direction_not_confirmed', 'market_unconfirmed'):
         return 'reentry_market_unconfirmed'
     if unconfirmed or not (regime and review):
@@ -1363,25 +1374,14 @@ def minute_bars(read, code, cache=None, prior=False):
     return response
 
 
-def entry_confirmation(view, index, short, rows, own_strength=False):
+def entry_confirmation(view, index, short, rows, own_strength=False, *, audit=None):
     """None when the data backs a buy; otherwise why not: the index must be moving the position's way (or, for a
     watchlist strength entry, the stock's own strength already checked) and the candidate's volume picking up
     (its rising 1-minute trend is checked separately)."""
-    if not DIRECTION_CONFIRM:  # switched off on the dashboard: volume only
-        return volume_check(rows)
-    item = (view or {}).get(index)
-    if not item:
-        return 'market_unconfirmed'  # no fresh market view: do not buy on the model alone
-    if own_strength:
-        return volume_check(rows)
-    regime, tone, change = item.get('regime'), item.get('today_tone'), item.get('today_change_pct')
-    if short:
-        aligned = tone == '약세' or (regime in ('하락장', '횡보장') and type(change) in (int, float) and change <= 0)
-    else:
-        aligned = tone == '강세' or (regime in ('상승장', '횡보장') and type(change) in (int, float) and change >= 0)
-    if not aligned:
-        return 'direction_not_confirmed'
-    return volume_check(rows)
+    status, reason = direction_result(view, index, short, enabled=DIRECTION_CONFIRM, own_strength=own_strength)
+    if audit:
+        audit(status, reason)
+    return reason or volume_check(rows)
 
 
 def volume_check(rows):
@@ -1497,7 +1497,7 @@ def strength_whys(refused_code=None, refused=None):
     return out
 
 
-def strength_candidate(root, movers, bars, now, owned=(), floors=None, sized=None):
+def strength_candidate(root, movers, bars, now, owned=(), floors=None, sized=None, *, diagnostics=None):
     """(code, facts) of the best watchlist stock among Jev's top STRENGTH_TOP_N picks today (probability >=
     STRENGTH_JEV_MIN) that is up STRENGTH_CHANGE% on its previous close right now and rising on its last minute bars;
     stocks already held are skipped so another strong one can enter, and a stock in `floors` (reentry_floors) only
@@ -1515,8 +1515,9 @@ def strength_candidate(root, movers, bars, now, owned=(), floors=None, sized=Non
     kospi = ((tape or {}).get('index_intraday') or {}).get('코스피') or {}
     weak_tape = index_recent(tape, '코스피') is not None and type(kospi.get('from_open_pct')) in (int, float) and kospi['from_open_pct'] < 0
     best, why, whys = None, 'no_strength_candidate', {}  # whys: each ranked stock's refusal (the top one is reported)
-    _STRENGTH_WHYS.clear()
-    _STRENGTH_WHYS.update({code: 'not_in_movers' for code in ranked if code not in movers})
+    reasons = _STRENGTH_WHYS if diagnostics is None else diagnostics
+    reasons.clear()
+    reasons.update({code: 'not_in_movers' for code in ranked if code not in movers})
     for code, details in movers.items():
         probability = probabilities.get(code)
         price, change = details.get('price'), details.get('change_pct')
@@ -1524,7 +1525,7 @@ def strength_candidate(root, movers, bars, now, owned=(), floors=None, sized=Non
         if code not in ranked:
             continue
         if probability < STRENGTH_JEV_MIN or code in owned:
-            _STRENGTH_WHYS[code] = 'held' if code in owned else 'jev_below_min'
+            reasons[code] = 'held' if code in owned else 'jev_below_min'
             continue
         if cooling(code, now):
             whys[code] = 'pick_cooldown'
@@ -1537,7 +1538,7 @@ def strength_candidate(root, movers, bars, now, owned=(), floors=None, sized=Non
             now_change = (float(rows[0]['stck_prpr']) / previous - 1) * 100
             rising = float(rows[0]['stck_prpr']) > float(rows[5]['stck_prpr'])
         except (TypeError, ValueError, KeyError, IndexError, ZeroDivisionError):
-            _STRENGTH_WHYS[code] = 'bars_missing'
+            reasons[code] = 'bars_missing'
             continue
         if floors and code in floors and float(rows[0]['stck_prpr']) <= floors[code]:
             whys[code] = 'reentry_below_last_exit'
@@ -1551,13 +1552,15 @@ def strength_candidate(root, movers, bars, now, owned=(), floors=None, sized=Non
         if sized is not None and sized(code, float(rows[0]['stck_prpr'])) < 1:
             whys[code] = 'one_share_over_buy'
             continue
+        if diagnostics is not None:
+            reasons[code] = volume_check(rows) or 'eligible'
         if best is None or probability > best[1]['jev_watchlist_confidence']:
             best = (code, {'jev_watchlist_confidence': probability, 'change_pct': round(now_change, 2)})
     # 11-20: the last stock looked at used to name the reason (삼성전자 out of range hid 한진칼 resting after a refusal)
     why = next((whys[c] for c in ranked if c in whys), why)
-    _STRENGTH_WHYS.update(whys)
-    if best:
-        _STRENGTH_WHYS[best[0]] = 'picked'
+    reasons.update(whys)
+    if best and diagnostics is None:
+        reasons[best[0]] = 'picked'
     return best if best else (None, why)
 
 
@@ -1610,7 +1613,8 @@ def ipo_entries_today(root, now):
     return IPO_DAILY_MAX if count is None else count
 
 
-def slot_entry(read, root, owned, movers, bars, closed_today, short_codes, now, review=None):
+def slot_entry(read, root, owned, movers, bars, closed_today, short_codes, now, review=None, market_audit=None,
+               *, bar_cache=None):
     """Strategy slots (user 2026-11-17 "병렬 트레이딩"): entry paths that are checked every cycle on their own, beside Jev's
     pick, each with its own switch, concurrent positions and daily buys, so one held position (or Jev picking an ETF
     every minute) does not keep the others from trading. First ready slot wins this cycle; Jev's pick goes next cycle.
@@ -1622,8 +1626,9 @@ def slot_entry(read, root, owned, movers, bars, closed_today, short_codes, now, 
     Jev's turn. `closed_today` is reentry_floors.
     Returns (code, source, rows or None, facts) or None. Orders stay one at a time (the guard's rule)."""
     if IPO_SLOT and IPO_DAYS and ipo_entries_today(root, now) < IPO_DAILY_MAX:
-        code, facts, rows = ipo_candidate(read, root, owned, now)
-        if code is not None and not entry_block(root, code, owned, 'new_listing', rows, closed_today, code in short_codes):
+        code, facts, rows = ipo_candidate(read, root, owned, now, bar_cache=bar_cache)
+        if code is not None and not entry_block(root, code, owned, 'new_listing', rows, closed_today, code in short_codes,
+                                                market_audit=market_audit):
             return code, 'new_listing', rows, facts
     if STRENGTH_SLOT and movers and STRENGTH_TOP_N:
         plans = exit_plans(root)
@@ -1634,7 +1639,8 @@ def slot_entry(read, root, owned, movers, bars, closed_today, short_codes, now, 
             code, facts = strength_candidate(root, movers, bars, now, owned, closed_today if REENTRY_GUARD else None,
                                              sized=lambda c, pr: strength_shares(root, c, pr, owned, closed_today))
             if code is not None and not entry_block(root, code, owned, 'watchlist_strength', bars.get(code) or [],
-                                                    closed_today, code in short_codes, read=read, review=review):
+                                                    closed_today, code in short_codes, read=read, review=review,
+                                                    market_audit=market_audit):
                 return code, 'watchlist_strength', None, facts
     return None
 
@@ -1691,7 +1697,7 @@ def ipo_time_stop(plan, now):
 _IPO_SEEN = {}  # (day, code) -> the verdict last journaled as ipo_seen
 
 
-def ipo_candidate(read, root, owned, now):
+def ipo_candidate(read, root, owned, now, *, bar_cache=None):
     """(code, facts, minute rows) of a recent new listing trading strongly right now, else (None, why, None).
 
     Strong: above its base (the offer price on listing day, the previous close later), above today's open, within
@@ -1727,7 +1733,7 @@ def ipo_candidate(read, root, owned, now):
                   'off_high' if price < high * (1 - IPO_NEAR_HIGH_PCT / 100) else None)
         if not failed:
             try:
-                rows = valid_bars(minute_bars(read, code).get('data', {}), code, now)
+                rows = valid_bars(minute_bars(read, code, bar_cache).get('data', {}), code, now)
             except ValueError:
                 rows, failed = None, 'ipo_bars_unavailable'
         if not failed:
@@ -2757,6 +2763,8 @@ def scale_in_projected_safe(avg, quantity, ask, qty, bid, plan, view, index, pro
 
 
 def submit(db, broker, account, day, symbol, side, qty, price, *, cycle_id=None, etf7=False, signal_check=None, deadline_ms=None, allowed=None, sell_trigger=None):
+    if side == 'BUY' and buy_paused(symbol):
+        raise PaperOrderNotSent('symbol buy paused by operator')
     if not order_session(datetime.now(KST)):
         raise PaperOrderNotSent('order session not open')
     if side not in ('BUY', 'SELL') or symbol not in (allowed or (ETF7_SYMBOLS if etf7 else SYMBOLS).values()) or type(qty) is not int or qty <= 0 or type(price) is not int or price <= 0:
@@ -3163,13 +3171,13 @@ def etf7_protective_deadline(quote, symbol, now):
 
 def held_stock_context(read, root, symbol, quote, now):
     """Current holding figures and optional stock research, with absent fields kept unknown."""
-    from watchlist import fresh_stock_news, investor_days, load_candidates, stock_news
+    from watchlist import fresh_stock_news, investor_days, load_candidates
 
     quote = quote if quote and quote.get('iem_cd') == symbol else {}
     details = load_candidates(now, Path(root) / 'watchlist.json', Path(root) / 'watchlist-manual.json').get(symbol) or {}
     name = str(quote.get('iem_nm') or details.get('name') or '').lstrip('#*').strip() or None
     try:
-        news = fresh_stock_news(symbol, name, now, fetch=lambda label, at: stock_news(label, at, timeout=3))
+        news = fresh_stock_news(symbol, name, now)
     except Exception:  # optional research must not interrupt the holding review
         news = None
     if news is None:
@@ -3407,6 +3415,10 @@ def manual_buy(db, read, broker, account, root, day, owned, execute_orders):
     done = lambda: write_requests(path, {c: q for c, q in manual_buys(root).items() if c != code})
     cycle_id = uuid.uuid4().hex
     original_request = qty
+    if buy_paused(code):
+        journal_event(root, 'v2_execution_gate', permitted=False, reason='symbol_buy_paused', symbol=code, source='manual', cycle_id=cycle_id)
+        done()
+        return None
     if isinstance(qty, dict) and qty['day'] != datetime.now(KST).date().isoformat():
         done()
         return None
@@ -3553,6 +3565,9 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
 
     def split_add(symbol, quantity, avg, plan, cycle_id, bars):
         """Buy one tranche only after the latest verified fill and a new price step."""
+        if buy_paused(symbol):
+            journal_event(root, 'v2_execution_gate', permitted=False, reason='symbol_buy_paused', symbol=symbol, cycle_id=cycle_id)
+            return None
         if not fresh_etf7_bars(bars, datetime.now(KST)):
             journal_event(root, 'v2_execution_gate', permitted=False, reason='stale_market_bars', cycle_id=cycle_id)
             journal_event(root, 'split_review', symbol=symbol, cycle_id=cycle_id, reason='stale_market_bars', stage='execution')
@@ -4044,6 +4059,19 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
                           universe='etf7', context='late_session', cycle_id=cycle_id)
         journal_event(root, 'v2_entry_gate', choice='WAIT', permitted=False, reason='entry_window_closed', cycle_id=cycle_id)
         return 'wait'
+    if etf7:
+        from opening_observation import observe_ipo
+        from session_times import minutes
+
+        def opening_bars_for(code):
+            try:
+                raw = minute_bars(read, code, bar_cache).get('data', {})
+                return valid_bars(raw, code, datetime.now(KST), required=1)
+            except (OSError, ValueError, TypeError, KeyError):
+                return []
+
+        checked_at = datetime.now(KST)
+        observe_ipo(root, checked_at, minutes(checked_at.strftime('%H:%M')), read_bars=opening_bars_for, record=journal_event)
     # An existing holding also waits for this cycle's fresh entry decision below.
     if etf7 and not AUTO:
         journal_event(root, 'v2_entry_gate', choice='WAIT', permitted=False, reason='auto_off', cycle_id=uuid.uuid4().hex)
@@ -4092,6 +4120,23 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
         symbols = {**symbols, **{code: code for code in movers}}
         bar_shadow(root, bar_cache, datetime.now(KST))
     cycle_id = uuid.uuid4().hex
+    if etf7:
+        from opening_observation import fresh_bar
+
+        checked_at = datetime.now(KST)
+        fresh = {code: end for code in movers if (end := fresh_bar(root, 'strength', code, bars[code], checked_at))}
+        if fresh:
+            reasons = {}
+            strength_candidate(root, movers, bars, checked_at, owned, diagnostics=reasons)
+            for code, end in fresh.items():
+                try:
+                    price = float(bars[code][0]['stck_prpr'])
+                except (KeyError, ValueError, TypeError):
+                    continue
+                if code in reasons and math.isfinite(price) and price > 0:
+                    journal_event(root, 'strength_priority_review', symbol=code, cycle_id=cycle_id,
+                                  bar_end=end, why=reasons[code], price=price)
+
     # observation only (user 2026-11-17): what the strength path would pick when Jev's own pick is blocked or cannot add
     shadow = lambda blocked: strength_shadow(root, movers, bars, owned, symbols,
                                              reentry_floors(db, root, day) if REENTRY_GUARD else None, blocked, cycle_id)
@@ -4110,6 +4155,11 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
             return 'wait'
         news = []  # user 2026-11-24: Jev judges without it and is told so; the other entry paths are looked at as usual
     choice, confidence, usage = None, None, {}
+    entry_view = market_view(root) if etf7 else None
+    entry_market = {MARKET_TONE_FIELD: tone_snapshot(entry_view, datetime.now(KST), movers)} if etf7 else {}
+    if etf7 and buy_paused(KODEX_INVERSE):
+        entry_market['observation_only_symbols'] = [KODEX_INVERSE]
+        entry_market['inverse_market_reason'] = inverse_gate(entry_view, '코스피')
     investor = investor_flows(read, datetime.now(KST)) if etf7 and modes['jev'] else None
     logged = {'market_bars': bars}  # only today's rows go to market_bars (the ledger keeps bsop_time only)
     today_rows, prior_rows = opening_split(bars, datetime.now(KST))
@@ -4121,19 +4171,19 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
         extra = {'universe':'etf7', 'model_response_time':usage.get('response_time')} if etf7 else {}
         journal_event(root, 'decision', choice=choice, confidence=confidence, **logged,
                       market_source=bars_source(bar_cache), model='gpt-6-luna', news=news,
-                      recent_range_pct={k:volatility(v) for k,v in bars.items()}, usage=usage, cycle_id=cycle_id, **extra)
+                      recent_range_pct={k:volatility(v) for k,v in bars.items()}, usage=usage, cycle_id=cycle_id, **extra, **entry_market)
     else:
         journal_event(root, 'market_context', **logged, market_source=bars_source(bar_cache),
                       universe='etf7', context='entry', news=news, investor_flows=investor,
                       candidates={c: {k: d.get(k) for k in ('name', 'reasons', 'change_pct', 'value_mil', 'index')}
-                                  for c, d in movers.items()}, track_record=track_record(root), cycle_id=cycle_id)
+                                  for c, d in movers.items()}, track_record=track_record(root), cycle_id=cycle_id, **entry_market)
     comparison = None
     if modes['jev']:
         try:
             extra = {'own_track_record': track_record(root),
-                     'market_regime_themes_global': market_view(root), 'premarket_context': premarket_view(),
+                     'market_regime_themes_global': entry_view, 'premarket_context': premarket_view(),
                      'market_playbook': market_playbook.brief('entry'),  # user 2026-11-18: reference lens, not a rule
-                     'opening_entry': OPENING_ENTRY_NOTE if prior_rows else None}
+                     'opening_entry': OPENING_ENTRY_NOTE if prior_rows else None, **entry_market}
             extra['watchlist_details'] = {code: watchlist_brief(code, d) for code, d in movers.items()}  # facts, flows, recent news
             extra['trading_journal'] = trading_journal_brief()  # 2026-11-13: the last sessions' journal and lessons
             extra['past_falls_reference'] = oversold_cases.bars_context(  # 2026-11-13: the past of today's falls, always
@@ -4154,11 +4204,22 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
         return 'opening_observation'
     candidate, source, reason = select_entry(choice, confidence, comparison, etf7=etf7, modes=modes,
                                              universe=symbols if etf7 else None)
+    if candidate is not None and buy_paused(symbols.get(candidate)):
+        journal_event(root, 'v2_entry_gate', choice=candidate, source=source, permitted=False,
+                      reason='symbol_buy_paused', cycle_id=cycle_id)
+        candidate, reason = None, 'jev_wait' if etf7 else 'symbol_buy_paused'
+
+    def market_audit(code, route, index, short, view, status, reason, *, check='direction'):
+        journal_event(root, 'entry_market_check', symbol=code, source=route, cycle_id=cycle_id,
+                      input_digest=(comparison or {}).get('input_digest'), market_index=index, market_short=short,
+                      market_check=check, market_status=status, reason=reason,
+                      **{MARKET_TONE_FIELD: tone_snapshot(view, datetime.now(KST))})
+
     if etf7 and candidate is not None and source == 'jev':  # user 2026-11-20: an inverse the gate refuses leaves the turn
         from etf_universe import SHORT as _S  # to a strong stock or a new listing, as a Jev WAIT does
         if symbols.get(candidate) in {ETF7_SYMBOLS[n] for n in _S} and (gate := inverse_refusal(
                 root, symbols[candidate], bars.get(candidate) or [], candidate, read,
-                ((comparison or {}).get('candidate') or {}).get('confidence'), source)):
+                ((comparison or {}).get('candidate') or {}).get('confidence'), source, market_audit=market_audit)):
             journal_event(root, 'v2_entry_gate', choice=candidate, source=source, permitted=False, reason=gate, cycle_id=cycle_id)
             candidate, reason = None, 'jev_wait'
     can_confirm = modes.get('jev')
@@ -4190,7 +4251,7 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
         # 131/131 and 옵토닉스 was never looked at)
         from etf_universe import SHORT as _SHORT
         slot = slot_entry(read, root, owned, movers, bars, reentry_floors(db, root, day), {ETF7_SYMBOLS[n] for n in _SHORT},
-                          datetime.now(KST), review=review)
+                          datetime.now(KST), review=review, market_audit=market_audit, bar_cache=bar_cache)
         if slot is not None:
             code, source, rows, facts = slot
             candidate = code
@@ -4212,7 +4273,7 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
             # the data gate first, as for a slot (11-20 180640: three careful_reentry_chase refusals took the cycle
             # and the new-listing look after it); a refused stock falls through to the next path
             refused = code is not None and entry_block(root, code, owned, 'watchlist_strength', bars.get(code) or [], closed,
-                                                       code in short_codes, read=read, review=review)
+                                                       code in short_codes, read=read, review=review, market_audit=market_audit)
             if code is None or refused:
                 strength_why = refused or facts
                 strength_all = strength_whys(code, refused)
@@ -4223,7 +4284,7 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
                               change_pct=facts['change_pct'], cycle_id=cycle_id)
         if candidate is None:  # a recent new listing trading strongly (works in any market regime)
             code, facts, rows = ((None, 'ipo_daily_limit', None) if ipo_entries_today(root, datetime.now(KST)) >= IPO_DAILY_MAX
-                                 else ipo_candidate(read, root, owned, datetime.now(KST)))
+                                 else ipo_candidate(read, root, owned, datetime.now(KST), bar_cache=bar_cache))
             if code is None:
                 journal_event(root, 'v2_entry_gate', choice='WAIT', permitted=False, reason=reason,
                               strength_reason=strength_why, strength_reasons=strength_all, ipo_reason=facts, cycle_id=cycle_id)
@@ -4238,6 +4299,10 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
                       reason='add_not_selected', stage='selection', choice=candidate or 'WAIT')
     if candidate is None:
         journal_event(root, 'v2_entry_gate', choice='WAIT', permitted=False, reason=reason, cycle_id=cycle_id)
+        return 'wait'
+    if buy_paused(symbols.get(candidate)):
+        journal_event(root, 'v2_entry_gate', choice=candidate, source=source, permitted=False,
+                      reason='symbol_buy_paused', cycle_id=cycle_id)
         return 'wait'
     if etf7 and ((modes['decision'] and not fresh_model_time(usage.get('response_time'), datetime.now(KST)))
                  or (modes['jev'] and not fresh_model_time((comparison or {}).get('response_time'), datetime.now(KST)))):
@@ -4293,7 +4358,8 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
             return 'wait'
         refused = None if slot or gated else entry_block(root, symbols[candidate], owned, source, bars[candidate], reentry_floors(db, root, day),
                                                 symbols[candidate] in short_codes, name=candidate, read=read, review=review,
-                                                confidence=((comparison or {}).get('candidate') or {}).get('confidence'))  # a slot passed it
+                                                confidence=((comparison or {}).get('candidate') or {}).get('confidence'),
+                                                market_audit=market_audit)  # a slot passed it
         if refused:
             journal_event(root, 'v2_entry_gate', choice=candidate, source=source, permitted=False, reason=refused, cycle_id=cycle_id)
             if source == 'jev' and refused != 'reentry_disabled':

@@ -1,6 +1,8 @@
 import http.client
+import io
 import json
 import sqlite3
+from urllib.error import HTTPError
 from datetime import datetime
 
 import pytest
@@ -126,6 +128,56 @@ def test_429_waits_then_retries():
         return (True, 0, False) if len(calls) == 2 else (False, 1.5, False)
     assert dn.send_all('u', ['hi'], sender, waits.append) == (True, False)
     assert waits == [1.5]
+
+
+@pytest.mark.parametrize(('post', 'address', 'body'), [
+    (dn.post, 'https://example.test/discord', b'{"retry_after":120}'),
+    (dn.post_slack, 'https://example.test/slack', b'{}'),
+    (dn.post_telegram, ('token', 'chat'), b'{"parameters":{"retry_after":120}}'),
+])
+def test_send_defers_long_retry_after_without_blocking_other_destinations(monkeypatch, post, address, body):
+    attempts, waits, now = [], [], [1000.0]
+
+    def reject(*args, **kwargs):
+        attempts.append(now[0])
+        raise HTTPError('https://example.test/', 429, 'limited', {'Retry-After': '120'}, io.BytesIO(body))
+
+    monkeypatch.setattr(dn, '_SEND_READY_AT', {})
+    monkeypatch.setattr(dn.time, 'time', lambda: now[0])
+    monkeypatch.setattr(dn.urllib.request, 'urlopen', reject)
+    assert dn.send_all(address, ['link'], post, waits.append) == (False, False)
+    now[0] += 119
+    assert dn.send_all(address, ['other report'], post, waits.append) == (False, False)
+    assert dn.send_all('another destination', ['link'], lambda *_: (True, 0, False)) == (True, False)
+    assert attempts == [1000] and waits == []
+    now[0] += 1
+    assert dn.send_all(address, ['link'], post, waits.append) == (False, False)
+    assert attempts == [1000, 1120]
+
+
+def test_watcher_keeps_the_destination_deadline_after_process_restart(tmp_path, monkeypatch):
+    make_home(tmp_path, monkeypatch)
+    monkeypatch.setattr(dn, '_SEND_READY_AT', {})
+    clock = [1000.0]
+    monkeypatch.setattr(dn.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(dn, 'collect', lambda *args: [])
+    log, sender = sent_log()
+    run(tmp_path, sender)
+
+    def documents(urls):
+        dn.send_all(urls['realtime'], ['report'], lambda *_: (False, 120, False))
+
+    dn.run_once(URLS, sender=sender, documents=documents)
+    saved = json.loads(dn.STATE.read_text())['destination_retry_at']
+    assert list(saved.values()) == [1120.0]
+    assert URLS['realtime'] not in saved
+    dn._SEND_READY_AT.clear()
+    clock[0] = 1119.0
+    dn.run_once(URLS, sender=sender, documents=lambda urls: dn.send_all(urls['realtime'], ['report'], sender))
+    assert log == []
+    clock[0] = 1120.0
+    dn.run_once(URLS, sender=sender, documents=lambda urls: dn.send_all(urls['realtime'], ['report'], sender))
+    assert log == [('http://rt', 'report')]
 
 
 def test_longterm_messages_use_the_engines_labels_and_post_dca_orders(tmp_path, monkeypatch):

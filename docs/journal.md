@@ -118,10 +118,10 @@ sequenceDiagram
   Note over T: 휴장이면 여기서 끝
   T->>J: (필요하면) --day D 또는 --rebuild
   T->>J: --day D --report --blank
-  J-->>R: journal-D.md 틀
-  T->>R: journal-D.json 작성, journal-D.md 완성
-  T->>J: journal_template.py --check
-  T->>J: --day D --merge
+  J-->>T: Markdown 초안
+  T->>T: .scratch에서 Markdown·JSON 작성과 원본 검수
+  T->>J: --day D --merge --draft-md ... --draft-json ...
+  J-->>R: 검수를 통과한 Markdown·JSON 저장
   J-->>J: 일지 DB·기간 일지 갱신
 ```
 
@@ -133,6 +133,7 @@ sequenceDiagram
 ### 템플릿
 
 절 제목과 순서는 `scripts/journal_template.py`의 `DAY`가 정합니다. 자동 리포트, 분석 리포트, 검사기가 모두 이 정의를 씁니다.
+일별·기간 일지는 리포트의 구분선·강조·콜아웃·등락 색상 규칙을 공유합니다. 모의계좌의 저장된 실현손익은 일별 리포트에서 매도 시각별, 기간 리포트에서 날짜별 누적 차트로 그립니다. 검수된 Markdown과 JSON은 같은 판본으로 연결하며, 판본이 다른 쌍은 발행을 보류합니다.
 
 | 순서 | 절 |
 | --- | --- |
@@ -203,7 +204,7 @@ sequenceDiagram
 
 | 탭 | 내용 |
 | --- | --- |
-| 매매관점 리포트 | 16:40 분석 리포트와 자동 데이터 리포트, `.md` 내려받기 |
+| 매매관점 리포트 | 분석·자동 데이터 리포트, 종목·계좌별 체결 요약표, 선택 종목의 저장 분봉, `.md` 내려받기 |
 | 매매·차트 | 종목 분봉 차트와 매수 ▲·매도 ▼, 계좌별 체결 표 |
 | 시장·수급 | 투자자·프로그램 수급, 지수·해외·원자재·코인 |
 | 이슈·뉴스 | 분야별 헤드라인과 별점, 엔진이 본 뉴스, 애널리스트 |

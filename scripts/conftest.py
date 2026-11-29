@@ -24,6 +24,12 @@ from pathlib import Path
 import research_store
 
 
+@pytest.fixture(autouse=True)
+def _isolated_buy_pause(tmp_path, monkeypatch):
+    from src.tools import nh_buy_pause
+    monkeypatch.setattr(nh_buy_pause, 'pause_path', lambda: tmp_path / 'nhplug' / 'PAUSE_BUY_114800')
+
+
 @pytest.fixture(autouse=True, scope='session')
 def _isolated_research_store(tmp_path_factory):
     """Tests must never write into the live research database (model_inputs, snapshots)."""

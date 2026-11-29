@@ -275,3 +275,15 @@ def test_experience_comparison_reads_real_published_artifact(tmp_path, monkeypat
     assert result['experience_status'] == 'available'
     assert result['experience_version'] == path.stem
     assert result['model_calls'] == 0
+def test_market_tone_comparison_preserves_baseline_and_rejects_future():
+    from jev_input_compare import with_market_tone, score_deltas
+    capture = {'decision_at': '2026-11-27T09:30:00+09:00', 'state': {'market_regime_themes_global': {'x': 1}}}
+    tone = {'schema_version': 1, 'as_of': '2026-11-27T09:29:00+09:00', 'markets': {'코스닥': {'today_tone': '강세'}}}
+    updated = with_market_tone(capture, tone)
+    assert updated['state']['market_tone_v1'] == tone
+    assert 'market_tone_v1' not in capture['state']
+    import pytest
+    with pytest.raises(ValueError):
+        with_market_tone(capture, {**tone, 'as_of': '2026-11-27T09:31:00+09:00'})
+    scores = score_deltas({'probabilities': {'A': .5, 'B': .5}}, {'probabilities': {'A': .4, 'B': .6}}, ['A', 'B'])
+    assert scores['A']['baseline_rank'] == 1 and scores['A']['tone_rank'] == 2

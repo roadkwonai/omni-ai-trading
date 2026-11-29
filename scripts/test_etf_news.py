@@ -1,6 +1,6 @@
 import io
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import patch
 from urllib.error import URLError
 from zoneinfo import ZoneInfo
@@ -21,6 +21,26 @@ def extra_sources(monkeypatch):
 def feed(title, published='Wed, 11 Nov 2026 10:30:00 +0900', publisher='Sample Publisher'):
     return (f'<rss><channel><item><title>{title}</title><pubDate>{published}</pubDate>'
             f'<source>{publisher}</source></item></channel></rss>').encode()
+
+
+def test_market_reader_reuses_unexpired_articles_while_refresh_is_locked(monkeypatch):
+    from stock_material import cache_lock
+    row = {'title': '코스피 반등', 'published': (NOW - timedelta(minutes=5)).isoformat(),
+           'topic': 'market', 'source': 'google_news_rss'}
+    etf_news._write_cache(NOW - timedelta(minutes=4), [row])
+    fetch = unittest.mock.Mock(side_effect=AssertionError('another process owns refresh'))
+    monkeypatch.setattr(etf_news, '_fetch7', fetch)
+    with cache_lock(etf_news.cache_path().with_suffix('.refresh.lock')):
+        assert etf_news.headlines7(NOW) == [row]
+    fetch.assert_not_called()
+
+
+def test_daum_rate_limit_rest_applies_to_both_news_routes():
+    from urllib.error import HTTPError
+    etf_news.rest('daum_stock_news', NOW, HTTPError('', 429, 'rate limit', None, None))
+    etf_news.rest('daum_finance_news', NOW + timedelta(seconds=1), OSError())
+    assert etf_news.resting('daum_finance_news', NOW + timedelta(minutes=5))
+    assert etf_news.resting('daum_stock_news', NOW + timedelta(minutes=5))
 
 
 class Response(io.BytesIO):

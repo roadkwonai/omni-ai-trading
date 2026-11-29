@@ -8,6 +8,7 @@ import streamlit as st
 
 from dialogs import table_frame
 from market_view import number, timestamp
+from theme import market_table_tones
 
 MARKETS = {'KOSPI': '코스피', 'KOSDAQ': '코스닥'}
 
@@ -22,10 +23,23 @@ def stamp(text):
     return f'{at:%m-%d %H:%M}' if at else '미확인'
 
 
+def signed_cells(frame, columns):
+    positive, negative = market_table_tones()
+
+    def tone(value):
+        if pd.isna(value) or value == 0:
+            return ''
+        return positive if value > 0 else negative
+
+    return frame.style.map(tone, subset=[column for column in columns if column in frame])
+
+
 def _table(rows, alt_text):
     if rows:
-        table_frame(rows, alt=alt_text, column_config={'순매수 (억 원)': st.column_config.NumberColumn(format='%+,.1f'),
-                                                       '등락률 (%)': st.column_config.NumberColumn(format='%+.2f')})
+        frame = pd.DataFrame(rows)
+        table_frame(signed_cells(frame, ('순매수 (억 원)', '등락률 (%)')), alt=alt_text,
+                    column_config={'순매수 (억 원)': st.column_config.NumberColumn(format='%+,.1f'),
+                                   '등락률 (%)': st.column_config.NumberColumn(format='%+.2f')})
     else:
         st.caption('표시할 자료가 없습니다.')
 
@@ -105,7 +119,8 @@ def journal_extras(flows, names):
                          '신용 전일 대비 (주)': credit.get('margin_balance_change'), '신용 잔고율 (%)': credit.get('margin_balance_rate_pct'),
                          '대차 잔고 (주)': lend.get('balance'), '대차 전일 대비 (주)': lend.get('balance_change'),
                          '기준일': ' · '.join(sorted({x['date'] for x in (short, credit, lend) if x.get('date')})) or '—'})
-        st.dataframe(rows, hide_index=True, width='stretch', alt='매매 종목 공매도·신용·대차', column_config={
+        frame = signed_cells(pd.DataFrame(rows), ('신용 전일 대비 (주)', '대차 전일 대비 (주)'))
+        st.dataframe(frame, hide_index=True, width='stretch', alt='매매 종목 공매도·신용·대차', column_config={
             '공매도 (억)': st.column_config.NumberColumn(format='%,.1f'), '공매도 비중 (%)': st.column_config.NumberColumn(format='%.2f'),
             '신용융자 잔고 (주)': st.column_config.NumberColumn(format='%,.0f'), '신용 전일 대비 (주)': st.column_config.NumberColumn(format='%+,.0f'),
             '신용 잔고율 (%)': st.column_config.NumberColumn(format='%.2f'), '대차 잔고 (주)': st.column_config.NumberColumn(format='%,.0f'),

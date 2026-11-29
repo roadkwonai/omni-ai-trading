@@ -56,6 +56,41 @@ def with_experience(capture, experience):
     return result
 
 
+def with_market_tone(capture, tone):
+    if not isinstance(tone, dict) or tone.get('schema_version') != 1 or not isinstance(tone.get('markets'), dict):
+        raise ValueError('invalid market tone')
+    decision = datetime.fromisoformat(capture['decision_at'])
+    if decision.utcoffset() is None:
+        raise ValueError('decision time needs timezone')
+    def check_times(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if (key in ('as_of', 'observed_at', 'source_time') or key.endswith('_as_of')) and item is not None:
+                    stamp = datetime.fromisoformat(item)
+                    if stamp.utcoffset() is None or stamp > decision:
+                        raise ValueError('market tone timestamp is missing timezone or after decision')
+                else:
+                    check_times(item)
+        elif isinstance(value, list):
+            for item in value:
+                check_times(item)
+    check_times(tone)
+    if not tone.get('as_of'):
+        raise ValueError('market tone observation time required')
+    result = copy.deepcopy(capture)
+    result['state']['market_tone_v1'] = copy.deepcopy(tone)
+    return result
+
+
+def score_deltas(first, second, criteria):
+    a, b = first['probabilities'], second['probabilities']
+    def rank(scores, code):
+        return 1 + sum(value > scores[code] for value in scores.values())
+    return {code: {'baseline': a[code], 'tone': b[code], 'delta': round(b[code] - a[code], 6),
+                   'baseline_rank': rank(a, code), 'tone_rank': rank(b, code)}
+            for code in criteria if code in a and code in b}
+
+
 def validate_chart(capture, path, *, require_original=True):
     if path.stat().st_size > MAX_IMAGE_BYTES:
         raise ValueError('comparison image exceeds file size limit')
@@ -87,9 +122,12 @@ def request(payload, key, image):
             return json.load(response)
 
 
-def answer(result, question, criteria, expected_model):
+def answer(result, question, criteria, expected_model, *, include_probabilities=False):
     item = validate_choice(result, question, criteria, expected_model)
-    return {'model': result['model'], 'choice': item['choice'], 'confidence': item['confidence'], 'input_tokens': usage_tokens(result)}
+    data = {'model': result['model'], 'choice': item['choice'], 'confidence': item['confidence'], 'input_tokens': usage_tokens(result)}
+    if include_probabilities:
+        data['probabilities'] = item['probabilities']
+    return data
 
 
 def main():
@@ -102,10 +140,13 @@ def main():
     parser.add_argument('--ask-jev', action='store_true', help='Make two separate Jev calls after market hours')
     parser.add_argument('--output', type=Path, help='Save comparison to a new file')
     parser.add_argument('--experience-dir', type=Path, help='Isolated research experience directory')
+    parser.add_argument('--market-tone', type=Path, help='Archived market tone JSON for a paired comparison')
     parser.add_argument('--decision-at', help='Archived decision time with UTC offset')
     parser.add_argument('--market', choices=('KOSPI', 'KOSDAQ'), help='Candidate market')
     parser.add_argument('--route', help='Candidate entry route')
     args = parser.parse_args()
+    if args.market_tone and args.experience_dir:
+        parser.error('choose either market tone or experience')
     if args.output and args.output.exists():
         parser.error('output already exists')
     capture = json.loads(args.capture.read_text())
@@ -164,6 +205,16 @@ def main():
                       decision_scope='single recorded question; excludes other questions and their context or effects',
                       compared_context=['premarket_context', 'trading_journal'])
         arms = [('original', capture), ('condensed', condense(capture))]
+        if args.market_tone:
+            baseline = copy.deepcopy(capture)
+            baseline['state'].pop('market_tone_v1', None)
+            variant = with_market_tone(baseline, json.loads(args.market_tone.read_text()))
+            arms = [('original', baseline), ('market_tone', variant)]
+            report.pop('condensed_bytes', None)
+            report.update(comparison='market_tone_paired', compared_context=['market_tone_v1'],
+                          decision_at=capture['decision_at'],
+                          original_bytes=len(json.dumps(baseline, ensure_ascii=False).encode()),
+                          market_tone_bytes=len(json.dumps(variant, ensure_ascii=False).encode()))
         if args.experience_dir:
             from jev_experience import read as read_experience
             experience = read_experience(args.experience_dir, at=decision_at, purpose=args.question,
@@ -190,6 +241,9 @@ def main():
             failed = None
             attempts = 0
             for name, current in arms:
+                if args.market_tone and attempts:
+                    import time
+                    time.sleep(3)
                 payload = {'model': args.model, 'state': current['state'],
                            'assets': asset,
                            'questions': {args.question: {'type': 'choice', 'instructions': current['instructions'],
@@ -197,13 +251,16 @@ def main():
                 try:
                     check_market(datetime.now(KST))
                     attempts += 1
-                    answers[name] = answer(request(payload, key, image), args.question, current['criteria'], args.model)
+                    answers[name] = answer(request(payload, key, image), args.question, current['criteria'], args.model,
+                                           include_probabilities=bool(args.market_tone))
                 except (ValueError, OSError, KeyError, TypeError) as exc:
                     failed = {'arm': name, 'error_type': type(exc).__name__}
                     break
             second = arms[1][0]
             report.update(model_calls=attempts, answers=answers, failed_arm=failed, trials_per_arm=1,
                           choice_matches=None if failed else answers['original']['choice'] == answers[second]['choice'])
+            if args.market_tone and not failed:
+                report['score_changes'] = score_deltas(answers['original'], answers['market_tone'], capture['criteria'])
     except (ValueError, OSError, KeyError, TypeError, urllib.error.URLError) as exc:
         parser.error(f'comparison failed ({type(exc).__name__})')
     rendered = json.dumps(report, ensure_ascii=False, indent=2)

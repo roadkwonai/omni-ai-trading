@@ -3249,15 +3249,43 @@ class EntryConfirmationTests(unittest.TestCase):
         case = MultiSymbolTests('test_entry_records_its_exit_plan')
         case.setUp()
         try:
-            falling = {'코스피': {'regime': '하락장', 'today_tone': '약세', 'today_change_pct': -1.5},
+            falling = {'as_of': NOW.isoformat(),
+                       '코스피': {'regime': '상승장', 'today_tone': '강세', 'today_change_pct': 1.5},
                        '코스닥': {'regime': '하락장', 'today_tone': '약세', 'today_change_pct': -1.8}}
             with patch.object(p, 'market_view', return_value=falling):
                 status, submit, _, events = case.run_cycle(case.root, case.db, {})  # Jev picks KQ150 (long)
             self.assertEqual(status, 'wait')
             submit.assert_not_called()
             self.assertEqual([c for c in events.call_args_list if c.args[1] == 'v2_entry_gate'][-1].kwargs['reason'], 'direction_not_confirmed')
+            from trading_ledger import sanitize
+            check = next(c.kwargs for c in events.call_args_list if c.args[1] == 'entry_market_check')
+            event = sanitize({'event': 'entry_market_check', 'time': NOW.isoformat(), **check})
+            self.assertEqual((event['market_index'], event['market_status']), ('코스닥', 'blocked'))
+            self.assertEqual(event['market_tone_v1']['markets']['코스피']['tone'], '강세')
+            self.assertEqual(event['market_tone_v1']['markets']['코스닥']['tone'], '약세')
+            with patch.object(p, 'market_view', return_value=falling):
+                other_status, other_submit, _, _ = case.run_cycle(case.root, case.db, {}, jev_choice='K200')
+            self.assertEqual(other_status, 'buy')
+            other_submit.assert_called_once()
         finally:
             case.tearDown()
+
+    def test_ipo_purchase_reuses_observed_bars_in_the_same_cycle(self):
+        from unittest.mock import Mock
+        code = '0153R0'
+        rows = [{'bsop_time': f'11{58-i:02d}00', 'bsop_date': '20261106',
+                 'stck_oprc': '1500', 'stck_hgpr': '1600', 'stck_lwpr': '1450',
+                 'stck_prpr': str(1550-i), 'vol': str(200 if i < 5 else 100)} for i in range(10)]
+        price = {'iem_cd': code, 'stck_prpr': 1550, 'stck_prdy_clpr': 1500, 'stck_oprc': 1500,
+                 'stck_hgpr': 1560, 'stck_lstn_date': '20261106'}
+        read = Mock()
+        read.call_tool.return_value = {'status': 'ok', 'data': {'Output_0': price}}
+        cache = {code: {'status': 'ok', 'data': {'rsp_cd': '00000', 'Output_0': {'iem_cd': code}, 'Output_1': rows}}}
+        with tempfile.TemporaryDirectory() as tmp, patch('new_listings.recent', return_value=[
+                {'code': code, 'listed': '20261106', 'name': '신규주'}]):
+            picked, _, _ = p.ipo_candidate(read, Path(tmp), {}, NOW, bar_cache=cache)
+        self.assertEqual(picked, code)
+        read.call_tool.assert_called_once_with('get_stock_price', {'stock_code': code})
 
 
 

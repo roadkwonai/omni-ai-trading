@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 
 # 2026-11-19 (user-approved plan docs/dashboard-menu-plan-2026-11-19.md): three groups, daily → accounts → admin
-GROUPS = (('매일', ('종합 현황', '시장 상황', '전략 구조', '트레이딩 현황', '매매내역', '매매일지', '성과 비교')),
+REPORT_LIBRARY = '리포트'
+GROUPS = (('매일', ('종합 현황', '시장 상황', '전략 구조', '트레이딩 현황', '매매내역', '매매일지', REPORT_LIBRARY, '성과 비교')),
           ('계좌', ('계좌·자동매매', '장기투자', '실계좌')),
           ('관리', ('운영',)))
 TABS = [tab for _, tabs in GROUPS for tab in tabs]
@@ -14,6 +15,7 @@ OPS_VIEWS = ['운영 상태', '자동 작업', 'AI·실행 기록', 'API 연동'
 LIVE_ORDERS = '주문·정리 종합'  # the 실계좌 view that took over the old 주문·정리 tab
 # old tab name → (tab, session key of its sub-screen, sub-screen): saved start tabs, ?tab= links and code jumps
 ALIASES = {'엔진 비교': ('성과 비교', None, None), '주문·정리': ('실계좌', 'live_view', LIVE_ORDERS),
+           '리포트 보관함': (REPORT_LIBRARY, None, None),
            **{name: ('운영', 'ops_view', name) for name in OPS_VIEWS}}
 
 

@@ -467,6 +467,21 @@ def load(path=FILE):
         return None
 
 
+@functools.lru_cache(maxsize=4)
+def _load_at_revision(path, revision):
+    return load(path)
+
+
+def load_cached(path=FILE):
+    """Reuse the decoded local snapshot until its atomic replacement. Callers treat it as read-only."""
+    path = Path(path)
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return _load_at_revision(path, (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
+
+
 def summary(payload, now=None):
     """Compact view for Jev and vibe-trading; None when missing or older than MAX_AGE."""
     now = now or datetime.now(KST)

@@ -1,7 +1,9 @@
 import json
 import tempfile
 import unittest
-from datetime import datetime
+import urllib.error
+from datetime import datetime, timedelta
+from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -22,6 +24,71 @@ DAY = [fill('2026-11-16T09:30:00', 'BUY', 10, 1000), fill('2026-11-16T10:00:00',
 
 
 class JournalTests(unittest.TestCase):
+    def test_report_chart_uses_only_paper_fills_and_keeps_markdown_structure(self):
+        paper = [fill('2026-11-16T09:30:00', 'BUY', 1, 1000),
+                 fill('2026-11-16T10:00:00', 'SELL', 1, 1100, 100, 10.0)]
+        live = [fill('2026-11-16T11:00:00', 'SELL', 1, 2000, 999, 99.9)]
+        record = {'day': '2026-11-16', 'books': {
+            'paper': {'label': '모의', 'fills': paper, 'performance': tj.performance(paper)},
+            'live-1': {'label': '실계좌', 'fills': live, 'performance': tj.performance(live)},
+        }}
+        markdown = tj.report_md(record)
+        chart = json.loads(markdown.split('```chart\n', 1)[1].split('\n```', 1)[0])
+        self.assertEqual(chart['series'], [{'name': '모의 (Jev)', 'points': [['10:00', 100]]}])
+        self.assertIn('\n---\n', markdown)
+        self.assertNotIn('```chart', tj.report_md({'day': '2026-11-16', 'books': {}}))
+
+    def test_period_report_chart_uses_paper_cumulative_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / 'j.sqlite3'
+            for day, pnl in (('2026-11-13', 300), ('2026-11-16', -100)):
+                fills = [fill(f'{day}T10:00:00', 'SELL', 1, 1000, pnl, pnl / 10)]
+                tj.store({'day': day, 'books': {'paper': {'label': '모의', 'fills': fills, 'performance': tj.performance(fills)}}}, db)
+            markdown = tj.period_report_md(tj.build_period('month', '2026-11', db))
+            chart = json.loads(markdown.split('```chart\n', 1)[1].split('\n```', 1)[0])
+            self.assertEqual(chart['series'][0]['points'], [['2026-11-13', 300], ['2026-11-16', 200]])
+
+    def test_staged_merge_rejects_incomplete_or_mismatched_before_writing(self):
+        import journal_template as template
+        import journal_trade_results as results
+        import report_pages
+
+        with tempfile.TemporaryDirectory() as d, patch.object(tj, 'REVIEWS', Path(d)), \
+                patch.object(report_pages, 'LOCK', Path(d) / 'report.lock'):
+            db = Path(d) / 'j.sqlite3'
+            tj.store({'day': '2026-11-16', 'books': {}}, db)
+            md, js = Path(d) / 'draft.md', Path(d) / 'draft.json'
+            previous = Path(d) / 'journal-2026-11-16.md'
+            previous.write_text('기존 일지', encoding='utf-8')
+            md.write_text('# 잘못된 일지', encoding='utf-8')
+            js.write_text(json.dumps({'day': '2026-11-16', 'summary': '요약'}), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '검사 실패'):
+                tj.merge_draft('2026-11-16', md, js, db)
+            self.assertEqual(previous.read_text(encoding='utf-8'), '기존 일지')
+            sections = '\n\n'.join(f'## {heading}\n\n내용 [출처](https://example.com)' for heading in template.headings('day'))
+            md.write_text(f'{template.title("day", "2026-11-16")}\n\n> 요약\n\n{sections}', encoding='utf-8')
+            js.write_text(json.dumps({'day': '2026-11-17', 'summary': '요약'}), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '요청한 날짜'):
+                tj.merge_draft('2026-11-16', md, js, db)
+            js.write_text(json.dumps({'day': '2026-11-16', 'summary': '요약'}), encoding='utf-8')
+            def refill(record):
+                self.assertFalse(report_pages.LOCK.exists())
+                record['issues'] = {'시황': [{'title': '수집 기사'}]}
+                return True
+
+            with patch.object(tj, 'refill_issues', side_effect=refill):
+                self.assertEqual(tj.merge_draft('2026-11-16', md, js, db), '2026-11-16')
+            merged = tj.load('2026-11-16', db)
+            self.assertEqual(merged['perspective']['summary'], '요약')
+            self.assertEqual(merged['issues']['시황'][0]['title'], '수집 기사')
+            stored = previous.read_text(encoding='utf-8')
+            self.assertIn('\n---\n', stored)
+            self.assertEqual(results.check(stored, required=True), [])
+            self.assertEqual(json.loads(previous.with_suffix('.json').read_text())[results.VERSION_FIELD], results.VERSION)
+            html, _ = report_pages.render('journal', '2026-11-16', previous)
+            self.assertIn('모의·가상 실현손익 합계', html)
+            self.assertNotIn('journal-trades:', html)
+
     def test_multiple_charts_read_the_same_ledger_only_once(self):
         import sqlite3
         from contextlib import closing
@@ -236,6 +303,53 @@ class ReviewFixTests(unittest.TestCase):
     def test_a_failed_search_is_told_from_an_empty_one(self):
         with patch.object(tj.urllib.request, 'urlopen', side_effect=OSError('429')):
             self.assertIsNone(tj.headlines('q', '2026-11-24'))
+
+    def test_news_rate_limit_pauses_all_searches_until_retry_after(self):
+        headers = Message()
+        headers['Retry-After'] = '120'
+        refused = urllib.error.HTTPError('https://example.com', 429, 'limited', headers, None)
+        clock = [100.0]
+        with patch.object(tj, '_news_retry_after', 0.0), patch.object(tj, '_news_next_request', 0.0), \
+             patch.object(tj.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(tj.time, 'sleep') as sleep, \
+             patch.object(tj.urllib.request, 'urlopen', side_effect=[refused, OSError('offline')]) as fetch:
+            self.assertIsNone(tj.headlines('first', '2026-11-24'))
+            self.assertIsNone(tj.headlines('second', '2026-11-24'))
+            self.assertEqual(fetch.call_count, 1)
+            with patch.object(tj, 'ISSUES', {'시황': 'q1', '원자재': 'q2'}):
+                self.assertEqual(tj.issues('2026-11-24'), {'시황': [], '원자재': []})
+            sleep.assert_called_once_with(0.0)
+            clock[0] += 120
+            self.assertIsNone(tj.headlines('second', '2026-11-24'))
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_news_requests_are_paced(self):
+        with patch.object(tj, '_news_retry_after', 0.0), patch.object(tj, '_news_next_request', 0.0), \
+             patch.object(tj.time, 'monotonic', return_value=100.0), patch.object(tj.time, 'sleep') as sleep, \
+             patch.object(tj.urllib.request, 'urlopen', side_effect=OSError('offline')):
+            tj.headlines('first', '2026-11-24')
+            tj.headlines('second', '2026-11-24')
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.0, tj.NEWS_REQUEST_GAP])
+
+    def test_store_versions_distinguish_updates_within_one_second(self):
+        import sqlite3
+
+        first = datetime(2026, 11, 27, 16, 30, 0, 1, tzinfo=KST)
+        with tempfile.TemporaryDirectory() as d, patch.object(tj, 'datetime') as fake_datetime:
+            db = Path(d) / 'journal.sqlite3'
+            fake_datetime.now.side_effect = [first, first + timedelta(microseconds=1), first, first + timedelta(microseconds=1)]
+            tj.store({'day': '2026-11-27', 'books': {}}, db)
+            with sqlite3.connect(db) as conn:
+                day_version = conn.execute('SELECT updated FROM days').fetchone()[0]
+            tj.store({'day': '2026-11-27', 'books': {}}, db)
+            with sqlite3.connect(db) as conn:
+                self.assertNotEqual(day_version, conn.execute('SELECT updated FROM days').fetchone()[0])
+            period = {'key': '2026-11', 'kind': 'month'}
+            tj.store_period(period, db)
+            with sqlite3.connect(db) as conn:
+                period_version = conn.execute('SELECT updated FROM periods').fetchone()[0]
+            tj.store_period(period, db)
+            with sqlite3.connect(db) as conn:
+                self.assertNotEqual(period_version, conn.execute('SELECT updated FROM periods').fetchone()[0])
 
     def test_merge_fills_only_the_topics_that_stayed_empty(self):
         with tempfile.TemporaryDirectory() as d, patch.object(tj, 'REVIEWS', Path(d)), \

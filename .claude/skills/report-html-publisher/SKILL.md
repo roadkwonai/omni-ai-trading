@@ -21,6 +21,7 @@ GitHub Pages에 올리고 Discord에 링크를 보내는 일을 맡는다. 코�
 | 단계 | 하는 일 | 어디 |
 |---|---|---|
 | 원본 | 작성 스킬이 .md(+.json)를 씀 | `~/.vibe-trading/nhplug/shared-etf-paper/reviews/`, `.../vibe-longterm/reports/` |
+| 원본 검수 | 종류별 템플릿 검사, 구분선·굵게 표시 보정 | `scripts/report_quality.py` · `scripts/report_templates/source.md` |
 | 생성 | 원본이 새로 생기거나 바뀌면 HTML·목록 갱신 | `report_pages.scan` → `~/.vibe-trading/report-pages/site/` |
 | 게시 | 사이트 커밋, `REPORT_PAGES_PUSH=on`이면 푸시 | `report_pages.publish` (토큰: .env 또는 ../.envrc의 `GH_TOKEN`) |
 | 발송 | 페이지가 200으로 열린 뒤 제목·요약·링크 | `report_pages.send` (15분 넘게 안 열리면 실패 기록) |
@@ -35,6 +36,7 @@ Discord에는 아무것도 보내지 않고(사용자 결정 2026-11-18: 본문 
 모든 명령은 저장소 루트에서 `PYTHONPATH=agent:scripts .venv/bin/python scripts/report_pages.py ...`로 실행한다.
 
 - **상태 보기**: `--list` (리포트별 생성·게시·발송 상태) · `--settings` (Pages 설정, 토큰은 설정 여부만)
+- **Markdown 초안과 검수**: `scripts/ro report_quality.py template <종류> <키>` · `scripts/ro report_quality.py check <종류> <키> --file .scratch/<초안>.md`. 표와 차트를 포함한 작성법은 `scripts/report_templates/markdown-authoring.md`를 따른다. `format`은 검사 통과본을 출력하고, 장 마감 개선안·낙폭과대 주간 감사의 `finalize`는 검수 뒤에만 최종 경로를 갱신한다.
 - **샘플·템플릿 미리보기**: `--preview <종류> <md 파일> [--out 폴더]` — 기록·게시·발송 없이 그 폴더에만 그리고 검사까지 한다.
   샘플 리포트를 실제 원본 폴더(`~/.vibe-trading/nhplug/.../reviews`, `.../reports`)에 두면 안 된다. 30초 안에 알림 서비스가
   그것을 진짜 리포트로 만들어 Discord에 보낸다. 샘플은 언제나 임시 폴더에 쓰고 `--preview`로 본다.

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from html import escape
 
+from prefs import REPORT_LIBRARY
+
 ICONS = {'장기투자': 'savings', '종합 현황': 'dashboard', '시장 상황': 'monitoring', '전략 구조': 'account_tree', '트레이딩 현황': 'candlestick_chart', '매매내역': 'receipt_long', '매매일지': 'menu_book',
-         '계좌·자동매매': 'tune', '성과 비교': 'compare_arrows', '실계좌': 'account_balance', '운영': 'settings_heart'}
+         REPORT_LIBRARY: 'folder_open', '계좌·자동매매': 'tune', '성과 비교': 'compare_arrows', '실계좌': 'account_balance', '운영': 'settings_heart'}
 
 CSS = """<style>
 .nav-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:2px 0 6px}
@@ -98,8 +100,14 @@ def render(tabs, states, records, alerts, engines=None):
     if b.button('주의 항목', key='side_d_alerts', icon=':material/warning:', width='stretch',
                 help='종합 현황의 주의 항목과 같은 목록입니다.'):
         dlg.table_dialog('주의 항목', [{'내용': text} for text in alerts], icon=':material/warning:', empty='지금 주의할 항목이 없습니다.')
-    st.markdown('**바로가기**')
+    render_navigation(tabs)
+
+
+def render_navigation(tabs):
+    import streamlit as st
     import prefs
+
+    st.markdown('**바로가기**')
     st.markdown(nav_html(tabs, prefs.GROUPS) + tab_groups_css(prefs.GROUPS), unsafe_allow_html=True)
     st.iframe(SCRIPT, height=1)  # no visible content (0 is refused, 'content' takes 150px); components.html is deprecated
 

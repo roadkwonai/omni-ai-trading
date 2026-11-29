@@ -1,5 +1,5 @@
 export const REPO = 'https://github.com/roadkwonai/omni-ai-trading'
-export const VERSION = '0.1.10' // the repository VERSION file; scripts/release.py --check compares them
+export const VERSION = '0.1.11' // the repository VERSION file; scripts/release.py --check compares them
 export const doc = (name: string) => `${REPO}/blob/main/docs/${name}`
 export const START = `${REPO}#빠른-시작`
 
@@ -199,19 +199,6 @@ export const USE_STEPS = [
 export const SCHEDULE_CHIPS = ['08:25 장전 점검', '08:31 장전 상세 분석', '08:50 장기투자 전략 리포트', '매시 20분 장중 감사', '16:15 장 마감 개선안', '16:40 매매일지', '16:45 장기투자 복기']
 export const AI_SKILLS = ['장전 분석', '장중 감사', '매매일지 작성', '장기투자 전략 리포트', 'HTML 리포트 발행', '대시보드 화면 확인', '다른 Mac으로 옮기기', '시황 트레이딩 점검', '운영 규칙·시황 조회', 'omni CLI 조회·설정']
 
-// 기반 기술 (#stack). What Omni takes from each, in plain words (docs/architecture.md 원본 Vibe-Trading과 이 확장의 경계).
-export const UPSTREAM = {
-  name: 'HKUDS Vibe-Trading',
-  href: 'https://github.com/HKUDS/Vibe-Trading',
-  license: 'MIT 오픈소스',
-  about: '홍콩대학교 데이터 지능 연구실(HKUDS)이 만든 개인 트레이딩 에이전트입니다. 금융 질문을 받아 **리서치 리포트, 백테스트, 모의 포트폴리오**를 만들어 주며, 시장·공시 리서치, 알파 벤치마크, 멀티 에이전트 리서치 팀, MCP 서버 기능을 갖췄습니다.',
-  uses: [
-    { title: 'MCP 연결 구조', body: 'NH 증권 서버와 리서치 도구를 같은 방식으로 연결해 호출합니다.' },
-    { title: 'HALT 긴급 정지', body: '실계좌 거래를 한 번에 멈추는 원본의 안전장치를 그대로 씁니다.' },
-    { title: '리서치 에이전트', body: '장기투자 테마 점검과 미국 종목 아이디어 조사에 읽기 전용으로 씁니다.' },
-    { title: '기록·설정 폴더 규칙', body: '기록·설정 폴더(~/.vibe-trading) 구조와 테스트 체계를 이어받았습니다.' },
-  ],
-}
 export const STACK = [
   { icon: 'Robot', name: 'Claude Code · Codex', role: 'AI 코딩 에이전트', body: '설치와 운영, 분석, 리포트 작성을 맡습니다. 프로젝트 스킬과 예약 작업으로 매일 정해진 일을 합니다.', href: 'ai-agents.md' },
   { icon: 'PlugsConnected', name: 'MCP', role: 'AI 도구 연결 표준', body: 'NH 공식 nhplug-mcp(MIT, 패치 적용)와 vibe-trading MCP로 시세·주문·리서치 도구를 연결합니다.', href: 'architecture.md' },
@@ -609,7 +596,6 @@ export const FAQ = [
   { q: 'Jev는 무엇인가요?', a: '차트 이미지를 읽고 정해진 선택지에서 답을 고르는 TypeSafe 모델입니다. 1분 차트 이미지와 최근 90분 뉴스, 시황·수급·해외 선물·장전 요약, 최근 판단 결과와 매매일지를 참고합니다. 매수 후보 한 종목이나 대기를 고르고, 신뢰도도 함께 알려 줍니다. 판단마다 근거 질문 7개의 답을 기록하고 신뢰도 구간별 적중률을 매일 확인합니다. 신뢰도는 수익 확률이 아니며, 주문은 승인된 규칙과 주문 보호 조건을 통과해야 실행됩니다.' },
   { q: '장기투자는 무엇을 사나요?', a: '기준 구성은 국내 상장 ETF 6종입니다. 미국 지수(나스닥100, S&P500)와 테마(반도체, 양자, 우주) ETF를 사고, 매수에 쓸 대기 자금은 저수지 ETF(예를 들어 KOFR)에 둡니다. 여운봉 매매법은 나스닥100과 채권 혼합 ETF를 씁니다.' },
   { q: 'macOS가 아니어도 되나요?', a: '자동 실행 등록은 macOS launchd 기준입니다. 실행기와 대시보드는 Python이라 다른 환경에서도 돌릴 수 있지만 일정 등록은 직접 바꿔야 합니다. omni CLI로 Windows·Linux용 서비스 정의 파일을 만들 수 있지만 등록은 직접 해야 하고, 실제 Windows 실행은 아직 확인하지 않았습니다.' },
-  { q: '원본 Vibe-Trading과 어떤 관계인가요?', a: 'HKUDS의 Vibe-Trading(MIT) 위에 국내 시장 자동매매와 장기투자를 더한 확장입니다. 원본의 라이선스와 NOTICE를 그대로 지킵니다.' },
 ]
 
 // Stack diagram (연동 섹션). Data flows in from the left, alerts out to the right; the guard row is the one focal layer.

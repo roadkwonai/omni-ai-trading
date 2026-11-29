@@ -10,7 +10,7 @@ import {
 import {
   doc, FAQ, FEATURES, LIMITS, NAV, PROMPT, REPO, SAFETY_STAGES, SCREENS, START, STEPS, TAGLINE, VERSION,
   AI_LOOP, AI_PAID, CLI_FLOW, CLI_FROM, CLI_HUB, CLI_OPEN, CLI_SCENES, CLI_START, CLI_TO, AI_SEARCH_EXAMPLES, ASK_RULES, ASK_SCENES, ASK_WAYS, DECISIONS, EXTEND_CHECK, EXTEND_MOVE, EXTEND_NEXT, EXTEND_STEPS, FIRST_BUSINESS, FIX_CASE, HOLDING_LOSS, HORIZONS, LEARN_STEPS, SEARCH_STEPS, SEQUENCE, ARCH_LAYERS, CHAT, DAILY, DCA_AXES, DCA_PROFILES, DISCLAIMER_FULL, DISCLAIMER_SHORT, HIGHLIGHTS, INTEGRATIONS,
-  JEV_INPUTS, JEV_TRUST, JEV_USES, LONGTERM_FLOW, LONGTERM_POINTS, MASTERS, PILLARS, REGIMES, RETIREMENT_POVERTY, TRAPS, WHY_CASES, WHY_STATS, BUY_CRAFT, SELL_ART, LIFECYCLE, LIFECYCLE_EXITS, REGIME_PLAYS, STYLES, GROW, DATA_JSON, DATA_SQLITE, CALIBRATION, USE_STEPS, SCHEDULE_CHIPS, AI_SKILLS, UPSTREAM, STACK, VIDEOS,
+  JEV_INPUTS, JEV_TRUST, JEV_USES, LONGTERM_FLOW, LONGTERM_POINTS, MASTERS, PILLARS, REGIMES, RETIREMENT_POVERTY, TRAPS, WHY_CASES, WHY_STATS, BUY_CRAFT, SELL_ART, LIFECYCLE, LIFECYCLE_EXITS, REGIME_PLAYS, STYLES, GROW, DATA_JSON, DATA_SQLITE, CALIBRATION, USE_STEPS, SCHEDULE_CHIPS, AI_SKILLS, STACK, VIDEOS,
 } from './content'
 import { useNavState, useReveal, useTaglineWords } from './motion'
 // Charts load in their own chunk; the placeholder keeps the height so nothing jumps.
@@ -1185,28 +1185,14 @@ function StackSection() {
         <div className="head-split">
           <div className="head">
             <p className="kicker">기반 기술</p>
-            <h2 id="stack-title" className="heading-2">검증된 오픈소스 위에<br />국내 시장 매매와 장기투자를 더했습니다</h2>
+            <h2 id="stack-title" className="heading-2">Omni를 움직이는 기술</h2>
             <p className="lead">
-              Omni AI Trading은 <strong className="em">HKUDS Vibe-Trading</strong>을 바탕으로, NH투자증권 나무 PLUG를 연동해 국내 ETF와 주식을 자동으로 매매하고,
-              투자 거장의 원칙에 따라 국내 상장 미국 ETF를 운용하도록 확장한 오픈소스 프로젝트입니다. 원본의 MIT 라이선스와 저작권 고지를 그대로 따릅니다.
+              Omni AI Trading은 NH투자증권 나무 PLUG를 연동해 국내 ETF와 주식을 매매하고,
+              투자 거장의 원칙에 따라 국내 상장 미국 ETF를 운용하는 오픈소스 프로젝트입니다.
             </p>
           </div>
           <img className="art art-lg" src={img('mascot-foundation')} alt="" width="640" height="640" loading="lazy" />
         </div>
-        <article className="upstream" data-reveal>
-          <div className="upstream-main">
-            <span className="tag">{UPSTREAM.license} · Omni의 기반</span>
-            <h3 className="heading-3">{UPSTREAM.name}</h3>
-            <p className="small muted">{rich(UPSTREAM.about)}</p>
-            <a className="more button-sm" href={UPSTREAM.href} target="_blank" rel="noopener noreferrer">GitHub에서 원본 보기 <ArrowUpRight size={16} aria-hidden /></a>
-          </div>
-          <div>
-            <p className="title-3">Omni가 이어받아 쓰는 것</p>
-            <ul className="rows">
-              {UPSTREAM.uses.map((u) => <li key={u.title}><strong className="title-2">{u.title}</strong><span className="small muted">{u.body}</span></li>)}
-            </ul>
-          </div>
-        </article>
         <ul className="stack-grid" data-reveal>
           {STACK.map((t) => {
             const Icon = ICONS[t.icon as keyof typeof ICONS]
@@ -1471,7 +1457,6 @@ function Footer() {
           <div>
             <p className="brand"><img src="./img/logo-64.png" alt="" width="20" height="20" /> Omni AI Trading</p>
             <p>
-              <a href="https://github.com/HKUDS/Vibe-Trading">HKUDS Vibe-Trading</a>(MIT) 위에 국내 시장 자동매매를 더한 비공식 확장입니다.
               NH투자증권과 제휴·후원 관계가 없으며 투자 조언이 아닙니다. 모의 성과와 가상 체결은 실제 수익을 보장하지 않습니다.
             </p>
           </div>

@@ -85,6 +85,8 @@ description: 이 저장소(Omni AI Trading)의 장기투자 계좌(vibe 장기 �
 - **숫자에는 기준을 붙인다.** 시각(미국 종가 날짜), 출처, 환율 반영 여부를 쓴다. 지수 기준 타점은 오늘의 지수/ETF 비율로 옮긴 근사다.
 
 ## HTML 가독성 문법 (2026-11-17)
+
+공통 작성 기준은 `scripts/report_templates/markdown-authoring.md`를 따른다. 발행기는 전략 리포트의 Markdown 원본 검사에 `report_quality.py check longterm-strategy <키> --file <Markdown 파일>`과 같은 기준을 적용한다.
 이 리포트는 HTML 페이지(GitHub Pages)로도 발행된다. 템플릿 절 제목·순서는 그대로 두고, 필요한 곳에만 다음을 쓴다(자세한 규칙: `.claude/skills/report-html-publisher/references/report-syntax.md`).
 - 절 결론은 `> [!SUMMARY]`, 꼭 알아야 할 사실은 `> [!IMPORTANT]`, 조건부 위험은 `> [!WARNING]`, 손실·오류는 `> [!CAUTION]` 콜아웃으로(한 절에 하나까지).
 - 꼭 기억할 한 구절은 `==형광펜==`(리포트 전체 2~4개), 핵심 숫자·종목은 `**굵게**`.

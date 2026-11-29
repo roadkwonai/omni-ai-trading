@@ -20,6 +20,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from src.tools.nhplug_calendar import check_session
+from src.tools.nh_buy_pause import buy_paused
 from src.live.halt import halt_flag_set
 from src.tools.private_db import private_file
 
@@ -258,6 +259,8 @@ class LiveOrderGuard:
         if fields.get('act_no') != self.account:
             raise LiveOrderBlocked('account or symbol mismatch')
         symbol = self._symbol(fields.get('iem_cd'))
+        if op == 'krstockOrderCashBuy' and buy_paused(symbol):
+            raise LiveOrderBlocked('symbol buy paused by operator')
         entries = accounts.get('Output_0') if isinstance(accounts, dict) and accounts.get('rsp_cd') == '00000' else None
         matches = [a for a in entries if isinstance(a, dict) and a.get('acct_no') == self.account and a.get('acct_type') == '01'] if isinstance(entries, list) else []
         if len(matches) != 1:

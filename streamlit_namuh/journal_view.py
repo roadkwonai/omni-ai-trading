@@ -5,13 +5,16 @@ details sit in lazy tabs below (only the open tab renders)."""
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import altair as alt
 import pandas as pd
 import streamlit as st
 
-from report_figures import for_streamlit  # report callouts/highlights in st.markdown
+from report_figures import format_report_markdown
+from report_reader import render_report_body, report_markup
+from journal_trade_results import totals_for_rows, trade_rows
 
 import dialogs
 import journal_template as T
@@ -124,25 +127,35 @@ def fill_frame(fills):
     return pd.DataFrame(rows)
 
 
-def trade_chart(day, code, data, trades, market, fills=(), market_bars=None):
-    """Candles, VWAP, the previous close and every buy (▲) / sell (▼) of the day, volume below, the market beside."""
-    frame = bar_frame(day, data)
-    if frame.empty:
-        st.caption(f'{code}: 이날 분봉을 찾지 못했습니다(Yahoo 1분봉 7일·5분봉 60일·60분봉 2년 보관).')
+def trade_window(frame, trades, interval):
+    if trades.empty:
+        return frame
+    pad = timedelta(minutes=60 if interval == '60m' else 12)
+    nearby = frame[frame['time'].between(trades['time'].min() - pad, trades['time'].max() + pad)]
+    return nearby if len(nearby) >= 2 else frame
+
+
+def trade_chart(day, code, data, trades, *, focus=False, show_volume=False):
+    """Price and VWAP with fills, optionally zoomed to the selected account's trade times."""
+    full = bar_frame(day, data)
+    if full.empty:
+        st.caption(f'{code}: 이 날짜의 분봉 자료가 없습니다.')
         return
+    frame = trade_window(full, trades, data.get('interval')) if focus else full
     width = {'1m': 1.6, '5m': 5, '60m': 24}.get(data.get('interval'), 2)
-    x = alt.X('time:T', axis=alt.Axis(format='%H:%M', title=None))
+    x = alt.X('time:T', axis=alt.Axis(format='%H:%M', title=None, tickCount=7, labelOverlap=True))
     color = alt.condition('datum.c >= datum.o', alt.value(BUY), alt.value(SELL))  # Korean convention: up red, down blue
     base = alt.Chart(frame).encode(x=x)
     tip = [alt.Tooltip('time:T', format='%H:%M', title='시각'), alt.Tooltip('o:Q', title='시가', format=','),
            alt.Tooltip('h:Q', title='고가', format=','), alt.Tooltip('l:Q', title='저가', format=','),
            alt.Tooltip('c:Q', title='종가', format=','), alt.Tooltip('vwap:Q', title='VWAP', format=',.0f'),
            alt.Tooltip('v:Q', title='거래량', format=',')]
-    layers = [base.mark_rule(opacity=0.45).encode(y=alt.Y('l:Q', scale=alt.Scale(zero=False), title='가격'), y2='h:Q', color=color),
-              base.mark_bar(size=width, opacity=0.45).encode(y='o:Q', y2='c:Q', color=color, tooltip=tip),  # dimmed: the trades stand out
-              base.mark_line(color='#f59e0b', strokeWidth=1.6).encode(y='vwap:Q')]
-    if data.get('prev_close'):
-        layers.append(alt.Chart(pd.DataFrame({'p': [data['prev_close']]})).mark_rule(strokeDash=[5, 4], color='#94a3b8').encode(y='p:Q'))
+    layers = [base.mark_line(color=THEME.ink(), strokeWidth=2).encode(
+        y=alt.Y('c:Q', title='가격 (원)', scale=alt.Scale(zero=False), axis=alt.Axis(format=',.0f', tickCount=6)), tooltip=tip)]
+    layers.append(base.mark_line(color='#f59e0b', strokeWidth=1.6, strokeDash=[4, 3]).encode(y='vwap:Q'))
+    previous = data.get('prev_close')
+    if previous and frame['l'].min() <= previous <= frame['h'].max():
+        layers.append(alt.Chart(pd.DataFrame({'p': [previous]})).mark_rule(strokeDash=[5, 4], color='#94a3b8').encode(y='p:Q'))
     if not trades.empty:
         side = alt.condition("datum['구분'] == '매수'", alt.value(BUY), alt.value(SELL))
         mark_tip = [alt.Tooltip('time:T', format='%H:%M', title='시각'), '계좌:N', '구분:N', '수량:Q', alt.Tooltip('price:Q', format=',', title='가격'),
@@ -151,44 +164,107 @@ def trade_chart(day, code, data, trades, market, fills=(), market_bars=None):
         layers += [alt.Chart(trades).mark_rule(strokeDash=[3, 3], strokeWidth=1.2, opacity=0.7).encode(x='time:T', color=side),
                    points.mark_point(filled=True, size=320, stroke='white', strokeWidth=2, opacity=1).encode(
                        shape=alt.Shape('구분:N', scale=alt.Scale(domain=['매수', '매도'], range=['triangle-up', 'triangle-down']), legend=None),
-                       color=side, tooltip=mark_tip),
-                   points.mark_text(dy=-20, fontSize=12, fontWeight='bold', stroke='#0b1220', strokeWidth=3).encode(text='label:N'),
-                   points.mark_text(dy=-20, fontSize=12, fontWeight='bold').encode(text='label:N', color=side)]
-    price = alt.layer(*layers).properties(height=340)
-    volume = base.mark_bar(size=width, opacity=0.6).encode(y=alt.Y('v:Q', title='거래량'), color=color).properties(height=90)
-    st.altair_chart(alt.vconcat(price, volume).resolve_scale(x='shared'), width='stretch')
-    st.caption(f"▲ 매수 · ▼ 매도(세로 점선은 체결 시각, 라벨: 수량 · 실현손익) · 주황 선 VWAP · 회색 점선 전일 종가 · "
-               f"흐린 빨강 양봉 · 흐린 파랑 음봉 · 분봉 {data.get('source')}")
-    for line in tj.trade_lines(data.get('bars'), data.get('prev_close'), list(fills), market_bars):
-        st.markdown(f'- {line}')
-    if market is not None and not market.empty and code != tj.MARKET_PROXY:
-        compare = pd.concat([pd.DataFrame({'time': frame['time'], '등락': (frame['c'] / frame['o'].iloc[0] - 1) * 100, '종목': code}),
-                             pd.DataFrame({'time': market['time'], '등락': (market['c'] / market['o'].iloc[0] - 1) * 100, '종목': 'KODEX 200'})])
-        line = alt.Chart(compare).mark_line().encode(x=x, y=alt.Y('등락:Q', title='시가 대비 %'),
-                                                      color=alt.Color('종목:N', scale=alt.Scale(range=['#a855f7', '#64748b']),
-                                                                      legend=alt.Legend(orient='top', title=None)),
-                                                      tooltip=[alt.Tooltip('time:T', format='%H:%M'), '종목:N', alt.Tooltip('등락:Q', format='+.2f')])
-        st.altair_chart(line.properties(height=200), width='stretch')
-        st.caption('보라 = 이 종목, 회색 = KODEX 200(시장). 둘 다 그날 시가 대비 %입니다.')
+                       color=side, tooltip=mark_tip)]
+    price = alt.layer(*layers).properties(height=260)
+    chart = price
+    if show_volume:
+        volume = base.mark_bar(size=width, opacity=0.6).encode(y=alt.Y('v:Q', title='거래량'), color=color).properties(height=75)
+        chart = alt.vconcat(price, volume).resolve_scale(x='shared')
+    st.altair_chart(chart, width='stretch', alt='종목 가격과 매수·매도 체결 시각')
+    interval = f"{frame['time'].iloc[0]:%H:%M}~{frame['time'].iloc[-1]:%H:%M} KST"
+    prior = f' · 전일 종가 {previous:,.0f}원' if previous else ''
+    st.caption(f"{interval} · ▲ 매수 · ▼ 매도 · 주황 점선 VWAP{prior} · {data.get('source') or '저장된 분봉'}")
+
+
+def _fills_by_symbol(record):
+    grouped = {}
+    for book in (record.get('books') or {}).values():
+        for fill in book.get('fills', ()):
+            grouped.setdefault(fill['symbol'], {}).setdefault(book['label'], []).append(fill)
+    return grouped
+
+
+def _trade_picker(record, grouped, names, *, key, saved_only=True):
+    from broker_data_view import signed_cells
+
+    symbol_col, account_col, view_col = st.columns([2, 1.4, 1.7], gap='small')
+    chosen = symbol_col.selectbox('종목', tuple(grouped), format_func=lambda code: f'{names[code]} ({code})' if code in names else code,
+                                  key=f'{key}_symbol')
+    accounts = ('전체 계좌', *grouped[chosen])
+    account_key = f'{key}_account'
+    if st.session_state.get(account_key) not in accounts:
+        st.session_state.pop(account_key, None)
+    scope = account_col.selectbox('계좌', accounts, key=account_key)
+    window = view_col.segmented_control('차트 구간', ['체결 주변', '하루 전체'], default='체결 주변', key=f'{key}_range')
+    volume = st.toggle('거래량 보기', key=f'{key}_volume')
+    mine = [(account, fill) for account, trades in grouped[chosen].items()
+            if scope == '전체 계좌' or account == scope for fill in trades]
+    data = (record.get('charts') or {}).get(chosen) or {}
+    if not saved_only and not data.get('bars'):
+        data = live_chart_data(record['day'], chosen)
+    frame = fill_frame(mine)
+    trade_chart(record['day'], chosen, data, frame, focus=window != '하루 전체', show_volume=volume)
+    rows = frame.rename(columns={'time': '체결 시각', 'price': '체결가', '실현': '실현손익'})
+    details = rows[['체결 시각', '계좌', '구분', '체결가', '수량', '실현손익']].sort_values('체결 시각')
+    details['체결 시각'] = details['체결 시각'].dt.strftime('%H:%M')
+    dialogs.table_frame(signed_cells(details, ('실현손익',)), alt='선택 종목의 체결 시각과 가격',
+                        column_config={'체결가': st.column_config.NumberColumn(format='%,.0f 원'),
+                                       '실현손익': st.column_config.NumberColumn(format='%+,.0f 원')})
+    return chosen, data, mine
 
 
 def charts_section(record):
-    """Every traded code of the day on its own intraday chart with every book's buys and sells."""
-    books = record.get('books') or {}
-    fills = [(b['label'], f) for b in books.values() for f in b['fills']]
-    codes = list(dict.fromkeys(f['symbol'] for _, f in fills))
-    if not codes:
+    """The same readable price/transaction view as the journal report, with optional session analysis."""
+    grouped = _fills_by_symbol(record)
+    if not grouped:
         return
-    stored = record.get('charts') or {}
-    get = lambda code: stored.get(code) if stored.get(code, {}).get('bars') else live_chart_data(record['day'], code)  # noqa: E731
     st.markdown('**종목 차트 · 매수/매도 분석**')
-    names = {c: f"{c} · 매수 {sum(1 for _, f in fills if f['symbol'] == c and f['side'] == 'BUY')} · 매도 "
-                f"{sum(1 for _, f in fills if f['symbol'] == c and f['side'] == 'SELL')}" for c in codes}
-    chosen = st.radio('종목', codes, format_func=names.get, horizontal=True, key=f"journal_chart_{record['day']}")
-    market_data = get(tj.MARKET_PROXY)
-    mine = [(b, f) for b, f in fills if f['symbol'] == chosen]
-    trade_chart(record['day'], chosen, get(chosen), fill_frame(mine), bar_frame(record['day'], market_data),
-                fills=[f for _, f in mine], market_bars=market_data.get('bars'))
+    chosen, data, mine = _trade_picker(record, grouped, tj.stock_names(set(grouped)), key='journal_trade_tab', saved_only=False)
+    detail = st.expander('VWAP·시장 비교 상세', key='journal_trade_context', on_change='rerun')
+    if not detail.open or not data.get('bars'):
+        return
+    with detail:
+        market_data = (record.get('charts') or {}).get(tj.MARKET_PROXY) or {}
+        if not market_data.get('bars'):
+            market_data = live_chart_data(record['day'], tj.MARKET_PROXY)
+        lines = tj.trade_lines(data.get('bars'), data.get('prev_close'), [fill for _, fill in mine], market_data.get('bars'))
+        st.markdown(report_markup('\n'.join(f'- {line}' for line in lines)))
+        frame, market = bar_frame(record['day'], data), bar_frame(record['day'], market_data)
+        if market.empty or chosen == tj.MARKET_PROXY:
+            return
+        relative = pd.concat([pd.DataFrame({'time': source['time'], '등락': (source['c'] / source['o'].iloc[0] - 1) * 100, '종목': name})
+                              for name, source in ((chosen, frame), ('KODEX 200', market))])
+        chart = alt.Chart(relative).mark_line().encode(x=alt.X('time:T', axis=alt.Axis(format='%H:%M', title=None)),
+            y=alt.Y('등락:Q', title='시가 대비 (%)'), color=alt.Color('종목:N', legend=alt.Legend(orient='top', title=None)),
+            tooltip=[alt.Tooltip('time:T', format='%H:%M'), '종목:N', alt.Tooltip('등락:Q', format='+.2f')])
+        st.altair_chart(chart.properties(height=180), width='stretch', alt='선택 종목과 KODEX 200의 하루 주가 흐름')
+
+
+def trade_summary(record):
+    """Compare stored fills by symbol and account; load a single saved chart on demand."""
+    from broker_data_view import signed_cells
+
+    results = trade_rows(record)
+    if not results:
+        st.caption('저장된 체결이 없습니다.')
+        return
+    names = tj.stock_names({row.symbol for row in results})
+    rows = [{'종목': f'{names[row.symbol]} ({row.symbol})' if row.symbol in names else row.symbol, '계좌': row.label,
+             '매수 / 매도': f'{row.buys} / {row.sells}', '매수 평균': row.buy_price, '매도 평균': row.sell_price,
+             '실현손익': row.realized} for row in results]
+    dialogs.table_frame(signed_cells(pd.DataFrame(rows), ('실현손익',)), alt='종목·계좌별 체결 요약',
+                        column_config={name: st.column_config.NumberColumn(format='%,.0f 원') for name in ('매수 평균', '매도 평균')}
+                        | {'실현손익': st.column_config.NumberColumn(format='%+,.0f 원')})
+    totals = st.container(horizontal=True, gap='medium')
+    labels = ('총 실현손익 (표 전체)', '실계좌 소계', '모의·가상 소계')
+    for label, (amount, missing) in zip(labels, totals_for_rows(results)):
+        coverage = f' · 손익 미확인 {missing}건 제외' if missing else ''
+        totals.markdown(report_markup(f'**{label}** {won(amount)}{coverage}'))
+    st.caption('평균가는 수량 가중입니다. 실현손익은 각 행에서 원 단위로 반올림한 뒤 합산합니다. 표 전체는 실계좌와 모의·가상 장부를 포함하며, 수수료와 세금은 반영하지 않습니다.')
+    panel = st.expander('종목별 매수·매도 분봉 차트', icon=':material/candlestick_chart:', on_change='rerun', key='journal_report_trades')
+    if panel.open:
+        with panel:
+            _trade_picker(record, _fills_by_symbol(record), names, key='journal_report_trade')
 
 
 STAR_COLORS = {5: '#ef4444', 4: '#f97316', 3: '#eab308', 2: '#64748b', 1: '#475569'}
@@ -362,10 +438,12 @@ def flows_section(record):
         import toss_data
         import broker_data_view as broker_view
         st.markdown('**기관 세부·기타법인** (토스증권, 순매수 억 원)')
-        st.dataframe([{'시장': name, **{k: (d.get('institution_detail') or {}).get(k) for k in toss_data.INSTITUTION_KINDS.values()},
-                       '기관 계': d.get('기관'), '기타법인': d.get('기타법인'), '기준 시각': broker_view.stamp(d.get('updated_at'))}
-                      for name, d in details.items()], hide_index=True, width='stretch', alt='기관 세부·기타법인 순매수',
-                     column_config={k: st.column_config.NumberColumn(format='%+,.0f') for k in [*toss_data.INSTITUTION_KINDS.values(), '기관 계', '기타법인']})
+        columns = [*toss_data.INSTITUTION_KINDS.values(), '기관 계', '기타법인']
+        detail_frame = pd.DataFrame([{'시장': name, **{k: (d.get('institution_detail') or {}).get(k) for k in toss_data.INSTITUTION_KINDS.values()},
+                                     '기관 계': d.get('기관'), '기타법인': d.get('기타법인'), '기준 시각': broker_view.stamp(d.get('updated_at'))}
+                                    for name, d in details.items()])
+        st.dataframe(broker_view.signed_cells(detail_frame, columns), hide_index=True, width='stretch', alt='기관 세부·기타법인 순매수',
+                     column_config={k: st.column_config.NumberColumn(format='%+,.0f') for k in columns})
     stocks = flows.get('stocks') or {}
     if stocks:
         names = tj.stock_names(set(stocks))
@@ -396,11 +474,27 @@ def flows_section(record):
                '미등록 외국인 포함이라 네이버 합계와 다를 수 있음). 당일 종목 수급은 다음 날 확정 전까지 잠정치입니다.')
 
 
-def report_view(key, auto, kind='day'):
+def report_view(key, auto, kind='day', record=None):
     """A journal's report (day or period): the written analysis (reviews/journal-<key>.md) when there is one, checked
     against the template, and the report assembled from the record."""
     written = tj.REVIEWS / f'journal-{key}.md'
     text = written.read_text(encoding='utf-8') if written.exists() else None
+    auto = format_report_markdown(auto)
+    trades = (lambda: trade_summary(record)) if kind == 'day' and record and record.get('books') else None
+    if kind != 'day' and record and record.get('days'):
+        chart = st.expander('기간 복기 흐름도', icon=':material/account_tree:', on_change='rerun', key='journal_period_flow')
+        if chart.open:
+            span = f"{record.get('first') or '—'} ~ {record.get('last') or '—'}"
+            books = record.get('books') or {}
+            nodes = ' '.join([
+                _node('days', f"일지 {record['days']}일\n{span}", INFO),
+                _node('books', f'계좌별 집계\n{len(books)}개 장부', BUY),
+                _node('routes', f"진입 경로\n{len(record.get('routes') or {})}개", GUARD),
+                _node('next', '복기·보완\n다음 기간 확인 항목', WAIT),
+                'days -> books -> routes -> next;',
+            ])
+            with chart:
+                THEME.graphviz(_dot(nodes, 'LR'), width='stretch')
     author = '평일 16:40 "매매일지 작성"' if kind == 'day' else '"기간 매매일지 작성"(분기 첫날 17:10 또는 요청 시)'
     left, right = st.columns(2)
     left.download_button('데이터 리포트 내려받기 (.md)', auto, file_name=f'trading-journal-{key}.md', mime='text/markdown',
@@ -408,20 +502,21 @@ def report_view(key, auto, kind='day'):
     if not text:
         right.caption(f'분석 리포트는 {author}이 씁니다. 아래는 기록으로 만든 데이터 리포트입니다(같은 템플릿).')
         with st.container(border=True):
-            st.markdown(auto)
+            render_report_body(auto, journal=True, trade_section=trades)
         return
+    text = format_report_markdown(tj._md_links_safe(text))
     right.download_button('분석 리포트 내려받기 (.md)', text, file_name=f'trading-journal-analysis-{key}.md',
                           mime='text/markdown', key=f'journal_dl_written_{key}', width='stretch')
     problems = T.check(text, 'day' if kind == 'day' else 'period', written=True)
     if problems:
         st.warning('분석 리포트가 템플릿과 다릅니다: ' + ' · '.join(problems), icon=':material/rule:')
-    written_tab, auto_tab = st.tabs(['분석 리포트', '데이터 리포트 (자동)'])
-    with written_tab:
-        with st.container(border=True):
-            st.markdown(for_streamlit(tj._md_links_safe(text)))
-    with auto_tab:
-        with st.container(border=True):
-            st.markdown(auto)
+    written_tab, auto_tab = st.tabs(['분석 리포트', '데이터 리포트 (자동)'], key=f'journal_report_variant_{key}', on_change='rerun')
+    if written_tab.open:
+        with written_tab, st.container(border=True):
+            render_report_body(text, journal=True, trade_section=trades, chart_fallback=lambda: auto)
+    if auto_tab.open:
+        with auto_tab, st.container(border=True):
+            render_report_body(auto, journal=True, trade_section=trades)
 
 
 def book_detail(book):
@@ -471,41 +566,73 @@ def market_detail(record):
         st.info('이날 지표를 모으지 않았습니다.')
 
 
-def system_detail(record):
-    s = record.get('system') or {}
-    if s.get('errors'):
+def system_detail(record, *, show_fixes=True):
+    from entry_reasons import ENTRY
+
+    system = record.get('system') or {}
+    if not system:
+        st.caption('이날 저장된 시스템 기록이 없습니다.')
+        return
+    if system.get('errors'):
         st.markdown('**오류·결함 기록**')
-        dialogs.table_frame([{'종류': k, '횟수': v} for k, v in s['errors'].items()])
-    if s.get('entry_gates'):
-        st.markdown('**진입하지 않은 이유** :gray[· 상위]')
-        dialogs.table_frame([{'이유': k, '횟수': v} for k, v in list(s['entry_gates'].items())[:12]])
-    if s.get('restriction_blocks'):
-        st.caption('제한 규칙이 막은 횟수: ' + ' · '.join(f'{k} {v}' for k, v in s['restriction_blocks'].items()))
+        errors = sorted(system['errors'].items(), key=lambda item: -item[1])
+        dialogs.table_frame([{'종류': kind, '횟수': count} for kind, count in errors], alt='시스템 오류 유형과 횟수')
+    if system.get('entry_gates'):
+        st.markdown('**진입 판단 기록** :gray[· 횟수 상위]')
+        entries = sorted(system['entry_gates'].items(), key=lambda item: -item[1])[:12]
+        dialogs.table_frame([{'판단': ENTRY.get(kind, kind), '횟수': count} for kind, count in entries], alt='진입 판단 유형과 횟수')
+    if system.get('restriction_blocks'):
+        with st.expander('제한 규칙별 차단 횟수', icon=':material/shield:'):
+            entries = sorted(system['restriction_blocks'].items(), key=lambda item: -item[1])
+            dialogs.table_frame([{'제한 규칙': ENTRY.get(kind, kind), '횟수': count} for kind, count in entries], alt='제한 규칙별 차단 횟수')
     fixes = (record.get('perspective') or {}).get('system_improvements') or []
-    if fixes:
-        st.markdown('**시스템 결함·보완 사항**\n' + '\n'.join(f'- {tj._md_links_safe(x)}' for x in fixes))
-    if s.get('health'):
+    if show_fixes and fixes:
+        st.markdown(report_markup('**시스템 결함·보완 사항**\n\n' + '\n\n'.join(f'- {tj._md_links_safe(x)}' for x in fixes)))
+    if system.get('health'):
         with st.expander('실행기 상태 원본'):
-            st.json(s['health'], expanded=False)
-    if s.get('improvement_report'):
+            st.json(system['health'], expanded=False)
+    if system.get('improvement_report'):
         with st.expander('장 마감 개선안 보고서 (16:15)'):
-            st.markdown(for_streamlit(s['improvement_report']))
+            st.markdown(report_markup(format_report_markdown(system['improvement_report'])))
 
 
 RETRO = (('retrospective', '복기·회고'), ('strategy_improvements', '매매 전략 보완'), ('system_improvements', '시스템 개선'),
          ('engine_notes', '다음 날 엔진 참고 메모'), ('watch_next', '다음 날 지켜볼 것'))
 
 
-def retro_detail(record):
+def retro_detail(record, *, show_summary=True):
     view = record.get('perspective') or {}
     if not view:
         st.info('이날의 회고·관점 정리는 아직 없습니다. 평일 16:40 예약 작업 "매매일지 작성"이 씁니다.')
         return
-    if view.get('summary'):
-        st.info(tj._md_links_safe(view['summary']), icon=':material/edit_note:')
+    if show_summary and view.get('summary'):
+        st.markdown(report_markup(tj._md_links_safe(view['summary'])))
     for key, title in RETRO:
-        if view.get(key):
-            st.markdown(f'**{title}**\n' + '\n'.join(f'- {tj._md_links_safe(x)}' for x in view[key]))
+        items = view.get(key) or []
+        if items:
+            with st.expander(f'{title} · {len(items)}건', expanded=key == 'retrospective', icon=':material/notes:'):
+                st.markdown(report_markup('\n\n'.join(f'- {tj._md_links_safe(x)}' for x in items)))
+
+
+def system_retro_view(record):
+    system = record.get('system') or {}
+    view = record.get('perspective') or {}
+    error, blocked, reviews = st.columns(3, gap='small')
+    error.metric('오류·결함', f"{sum((system.get('errors') or {}).values()):,}건" if 'errors' in system else '기록 없음')
+    blocked.metric('규칙 차단', f"{sum((system.get('restriction_blocks') or {}).values()):,}건"
+                   if 'restriction_blocks' in system else '기록 없음')
+    reviews.metric('회고·보완', f'{sum(len(view.get(key) or []) for key, _ in RETRO):,}건' if view else '작성 전')
+    if view.get('summary'):
+        with st.container(border=True):
+            st.markdown('**핵심 회고**')
+            st.markdown(report_markup(tj._md_links_safe(view['summary'])))
+    system_tab, retro_tab = st.tabs(['시스템 기록', '회고와 보완'], key='journal_system_retro', on_change='rerun')
+    if system_tab.open:
+        with system_tab:
+            system_detail(record, show_fixes=False)
+    if retro_tab.open:
+        with retro_tab:
+            retro_detail(record, show_summary=False)
 
 
 def _index_card(record, name, label):
@@ -551,10 +678,18 @@ def context_items(record, issues):
             detail(retro, '회고·개선', retro_detail, record)]
 
 
+def account_summary(record, db=None):
+    from journal_account_view import render
+
+    db = Path(db or tj.DB)
+    render(record, runtime=db.parent.parent, db=db)
+
+
 def day_view(record):
     sc.inject()
     books = record.get('books') or {}
     heads, issues = tj.rank_issues(record)
+    account_summary(record)
     if books:
         kpi_row([detail({'label': b['label'], 'value': won(b['performance']['realized_krw']), 'icon': BOOK_ICONS.get(k, 'account_balance'),
                          'tone': sc.signed(b['performance']['realized_krw'] or 0),
@@ -573,13 +708,13 @@ def day_view(record):
     tabs = st.tabs(['매매관점 리포트', '매매·차트', '시장·수급', '이슈·뉴스', '시스템·회고', '장기투자'], key='journal_day_tab', on_change='rerun')
     if tabs[0].open:
         with tabs[0]:
-            report_view(record['day'], tj.report_md(record))
+            report_view(record['day'], tj.report_md(record), record=record)
     if tabs[1].open:
         with tabs[1]:
             charts_section(record)
             traded = [b for b in books.values() if b['fills']]
-            for i, book in enumerate(traded):
-                with st.expander(f"{book['label']} · 체결 {len(book['fills'])}건 · 실현 {won(book['performance']['realized_krw'])}", expanded=i == 0):
+            for book in traded:
+                with st.expander(report_markup(f"{book['label']} · 체결 {len(book['fills'])}건 · 실현 {won(book['performance']['realized_krw'])}")):
                     book_detail(book)
             if not traded:
                 st.caption('이날은 체결이 없습니다.')
@@ -593,13 +728,7 @@ def day_view(record):
             issues_detail(record)
     if tabs[4].open:
         with tabs[4]:
-            left, right = st.columns(2, gap='medium')
-            with left:
-                st.markdown('##### 시스템')
-                system_detail(record)
-            with right:
-                st.markdown('##### 회고·개선')
-                retro_detail(record)
+            system_retro_view(record)
     if tabs[5].open:  # 2026-11-17: the masters' macro view, the long-term journal and the day's strategy report
         with tabs[5]:
             import longterm_journal_view
@@ -657,7 +786,7 @@ def period_view(records, title, period=None):
             record = tj.load_period(key) or tj.build_period(kind, key)
             st.caption(f"{record['label']} · 일지 {record['days']}일 · 모은 시각 {str(record.get('built', ''))[:16].replace('T', ' ')} · "
                        f"기간 회고 {'작성됨' if record.get('perspective') else '작성 전'} · 일지가 쌓일 때마다 장 마감 뒤 다시 모읍니다")
-            report_view(key, tj.period_report_md(record), kind)
+            report_view(key, tj.period_report_md(record), kind, record=record)
     if tabs[2].open:
         with tabs[2]:
             import longterm_journal_view

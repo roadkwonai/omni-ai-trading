@@ -6,6 +6,8 @@ description: 국내 장전 상세 분석(reviews/premarket-YYYY-MM-DD.md)을 공
 저장소 루트 `.agents/skills/premarket-analysis/SKILL.md`를 읽고 따른다. Codex와 Claude가 같은 절차·템플릿을 쓰도록 그 문서와 `references/template.md`가 공통 원본이고, 절 구성의 원본은 `scripts/premarket_template.py`다.
 
 ## HTML 가독성 문법 (2026-11-17)
+
+공통 발행 기준과 장전 분석의 표는 `scripts/report_templates/markdown-authoring.md`를 읽고 적용한다. 원본 검사에는 `scripts/ro report_quality.py check premarket <거래일> --file <Markdown 파일>`을 쓴다.
 이 리포트는 HTML 페이지(GitHub Pages)로도 발행된다. 템플릿 절 제목·순서는 그대로 두고, 필요한 곳에만 다음을 쓴다(자세한 규칙: `.claude/skills/report-html-publisher/references/report-syntax.md`).
 - 절 결론은 `> [!SUMMARY]`, 꼭 알아야 할 사실은 `> [!IMPORTANT]`, 조건부 위험은 `> [!WARNING]`, 손실·오류는 `> [!CAUTION]` 콜아웃으로(한 절에 하나까지).
 - 꼭 기억할 한 구절은 `==형광펜==`(리포트 전체 2~4개), 핵심 숫자·종목은 `**굵게**`.

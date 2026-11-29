@@ -22,14 +22,18 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import math
 import re
 import sqlite3
 import statistics
+import threading
 import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -189,16 +193,42 @@ def market(day):
     return out
 
 
+NEWS_REQUEST_GAP = 0.5
+NEWS_RATE_LIMIT_WAIT = 60
+_news_lock = threading.Lock()
+_news_next_request = 0.0
+_news_retry_after = 0.0
+
+
 def headlines(query, day, limit=6, timeout=8):
     """[{'title', 'publisher'}] of one Google News search restricted to `day` (Korean); None when it could not be asked."""
     d = date.fromisoformat(day)
     url = ('https://news.google.com/rss/search?q=' + quote(f'{query} after:{d - timedelta(days=1)} before:{d + timedelta(days=1)}')
            + '&hl=ko&gl=KR&ceid=KR:ko')
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=timeout) as response:
-            root = ET.fromstring(response.read(400_000))
-    except Exception:
-        return None
+    global _news_next_request, _news_retry_after
+    with _news_lock:
+        now = time.monotonic()
+        if now < _news_retry_after:
+            return None
+        time.sleep(max(0.0, _news_next_request - now))
+        _news_next_request = time.monotonic() + NEWS_REQUEST_GAP
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=timeout) as response:
+                root = ET.fromstring(response.read(400_000))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                retry_after = exc.headers.get('Retry-After') if exc.headers else None
+                try:
+                    wait = max(0.0, float(retry_after))
+                except (TypeError, ValueError):
+                    try:
+                        wait = max(0.0, (parsedate_to_datetime(retry_after) - datetime.now(KST)).total_seconds())
+                    except (TypeError, ValueError, OverflowError):
+                        wait = NEWS_RATE_LIMIT_WAIT
+                _news_retry_after = time.monotonic() + (wait if math.isfinite(wait) and wait > 0 else NEWS_RATE_LIMIT_WAIT)
+            return None
+        except Exception:
+            return None
     out = []
     for item in root.findall('./channel/item'):
         title, publisher = (item.findtext('title') or '').strip(), (item.findtext('source') or '').strip()
@@ -211,13 +241,13 @@ def headlines(query, day, limit=6, timeout=8):
     return out
 
 
-ISSUE_RETRY_WAIT = 30  # seconds before the topics Google refused (429) are asked once more
+ISSUE_RETRY_WAIT = 30
 
 
 def issues(day):
     found = {name: headlines(query, day) for name, query in ISSUES.items()}
     failed = [name for name, items in found.items() if items is None]
-    if failed:
+    if failed and time.monotonic() >= _news_retry_after:
         time.sleep(ISSUE_RETRY_WAIT)
         found.update({name: headlines(ISSUES[name], day) for name in failed})
     return {name: items or [] for name, items in found.items()}
@@ -523,7 +553,21 @@ def perspective(day):
         data = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return None
-    return clean_perspective(data) if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    from report_quality import JOURNAL_MARKDOWN_HASH, journal_markdown_hash
+
+    if JOURNAL_MARKDOWN_HASH in data:
+        try:
+            text = path.with_suffix('.md').read_text(encoding='utf-8')
+        except (OSError, UnicodeError):
+            return None
+        if data.pop(JOURNAL_MARKDOWN_HASH) != journal_markdown_hash(text):
+            return None
+    from journal_trade_results import VERSION_FIELD
+
+    data.pop(VERSION_FIELD, None)
+    return clean_perspective(data)
 
 
 LIST_FIELDS = ('retrospective', 'strategy_improvements', 'system_improvements', 'engine_notes', 'watch_next')
@@ -588,7 +632,7 @@ def store(record, db=DB):
     with sqlite3.connect(db, timeout=10) as conn:
         conn.execute('CREATE TABLE IF NOT EXISTS days (day TEXT PRIMARY KEY, data TEXT, updated TEXT)')
         conn.execute('INSERT OR REPLACE INTO days VALUES (?, ?, ?)',
-                     (record['day'], json.dumps(record, ensure_ascii=False, default=str), datetime.now(KST).isoformat(timespec='seconds')))
+                     (record['day'], json.dumps(record, ensure_ascii=False, default=str), datetime.now(KST).isoformat()))
     db.chmod(0o600)
     return record['day']
 
@@ -652,6 +696,11 @@ def merge(day, db=DB):
     collected in full first: merging into a bare record would store a day without market, news or charts."""
     record = load(day, db) or build(day)
     refill_issues(record)
+    return _save_analysis(record, db)
+
+
+def _save_analysis(record, db):
+    day = record['day']
     record['perspective'] = perspective(day)
     # The learning watcher stores the day at ~15:29, before the 16:15 improvement report exists; take it now.
     report = improvement_report(day)
@@ -661,6 +710,53 @@ def merge(day, db=DB):
     store(record, db)
     update_periods(day, db)  # the day's written lessons reach its month, quarter, half and year
     return day
+
+
+def merge_draft(key, markdown_path, json_path, db=DB):
+    """Validate a complete journal pair before making it available to the publisher and merging it."""
+    import report_pages
+    import report_quality
+    import journal_trade_results as trade_results
+    from config_store import write_text
+
+    unit = T.kind_of(key)
+    kind = 'journal' if unit == 'day' else 'journal-period'
+    markdown = report_quality.prepare(kind, key, Path(markdown_path).read_text(encoding='utf-8'))
+    issues = report_quality.check_source(kind, key, markdown)
+    if markdown.splitlines()[:1] != [T.title(unit, key)]:
+        issues.append('매매일지 제목의 날짜 또는 기간이 요청한 키와 다릅니다.')
+    if issues:
+        raise ValueError('매매일지 검사 실패: ' + ' / '.join(issues))
+    perspective_text = Path(json_path).read_text(encoding='utf-8')
+    perspective_data = json.loads(perspective_text)
+    if not isinstance(perspective_data, dict) or not isinstance(perspective_data.get('summary'), str) or not perspective_data['summary'].strip():
+        raise ValueError('매매일지 JSON에 요약이 필요합니다.')
+    identity = 'day' if unit == 'day' else 'period'
+    if perspective_data.get(identity) != key:
+        raise ValueError(f'매매일지 JSON의 {identity}가 요청한 날짜 또는 기간과 다릅니다.')
+    if unit == 'day':
+        record = load(key, db)
+        if record is None:
+            raise ValueError('병합할 일별 데이터가 없습니다. 먼저 일지를 수집하세요.')
+        recovered = record.get('issues') if refill_issues(record) else None
+    elif not days(*T.bounds(unit, key), db=db):
+        raise ValueError('병합할 기간의 일별 데이터가 없습니다.')
+    with report_pages.locked():
+        if unit == 'day':
+            latest = load(key, db)
+            if latest is None:
+                raise ValueError('병합할 일별 데이터가 없습니다. 먼저 일지를 수집하세요.')
+            if recovered:
+                topics = latest['issues'] = latest.get('issues') or {}
+                topics.update({name: items for name, items in recovered.items() if items and not topics.get(name)})
+            markdown = report_quality.prepare(kind, key, trade_results.install(markdown, latest))
+            if issues := trade_results.check(markdown, required=True):
+                raise ValueError('체결 요약 검사 실패: ' + ' / '.join(issues))
+            perspective_data[trade_results.VERSION_FIELD] = trade_results.VERSION
+        perspective_data[report_quality.JOURNAL_MARKDOWN_HASH] = report_quality.journal_markdown_hash(markdown)
+        write_text(REVIEWS / f'journal-{key}.json', json.dumps(perspective_data, ensure_ascii=False, indent=2) + '\n')
+        write_text(REVIEWS / f'journal-{key}.md', markdown)
+        return _save_analysis(latest, db) if unit == 'day' else merge_period(key, db)
 
 
 def load(day, db=DB):
@@ -812,6 +908,8 @@ def main():
     parser.add_argument('--day', help='YYYY-MM-DD (default today, Asia/Seoul)')
     parser.add_argument('--backfill', type=int, help='build the last N weekdays')
     parser.add_argument('--merge', action='store_true', help='only attach reviews/journal-DAY.json to the stored day')
+    parser.add_argument('--draft-md', help='검수 뒤 병합할 Markdown 초안')
+    parser.add_argument('--draft-json', help='Markdown과 함께 병합할 분석 JSON 초안')
     parser.add_argument('--no-network', action='store_true')
     parser.add_argument('--period', choices=list(T.KINDS), help='a period journal (month/quarter/half/year) from the stored days')
     parser.add_argument('--key', help='the period key (2026-11, 2026-Q4, 2026-H2, 2026); default the period holding --day')
@@ -821,11 +919,13 @@ def main():
     parser.add_argument('--status', action='store_true', help='trading day? collected? written? merged? (with --day)')
     parser.add_argument('--week', action='store_true', help='the week so far up to --day, pooled per book')
     args = parser.parse_args()
+    if bool(args.draft_md) != bool(args.draft_json) or (args.draft_md and not args.merge):
+        parser.error('--draft-md와 --draft-json은 --merge와 함께 사용해야 합니다.')
     day = args.day or datetime.now(KST).strftime('%Y-%m-%d')
     if args.period:
         key = args.key or T.key_of(args.period, day)
         if args.merge:
-            print(json.dumps({'merged': merge_period(key)}))
+            print(json.dumps({'merged': merge_draft(key, args.draft_md, args.draft_json) if args.draft_md else merge_period(key)}))
             return
         record = store_period(build_period(args.period, key))
         if args.report:
@@ -851,7 +951,7 @@ def main():
         print(report_md({**record, 'perspective': None} if args.blank else record))
         return
     if args.merge:
-        print(json.dumps({'merged': merge(day)}))
+        print(json.dumps({'merged': merge_draft(day, args.draft_md, args.draft_json) if args.draft_md else merge(day)}))
         return
     targets = [day]
     if args.backfill:
@@ -984,6 +1084,17 @@ def report_md(record):
     if not books:
         lines.append('| — | 체결 없음 | — | — | — | — | — | — |')
     lines += ['', '_체결가 기준 · 수수료·세금 미반영_', '']
+    fills = (books.get('paper') or {}).get('fills') or []
+    running, points = 0, []
+    for trade in sorted(fills, key=lambda item: str(item.get('time') or '')):
+        pnl, stamp = trade.get('pnl'), str(trade.get('time') or '')
+        if trade.get('side') == 'SELL' and type(pnl) in (int, float) and math.isfinite(pnl) and stamp:
+            running += pnl
+            points.append([stamp[11:16] if len(stamp) >= 16 else stamp, running])
+    if points:
+        chart = {'type': 'line', 'title': '모의 계좌 누적 실현손익', 'unit': '원',
+                 'series': [{'name': '모의 (Jev)', 'points': points}]}
+        lines += ['```chart', json.dumps(chart, ensure_ascii=False), '```', '']
     trips = [(book['label'], t) for book in books.values() for t in book.get('round_trips') or []]
     lines += [f"## {H['trades']}", '']
     if not trips:
@@ -1132,7 +1243,9 @@ def report_md(record):
     if not any(system.get(k) for k in ('errors', 'entry_gates', 'restriction_blocks')):
         lines.append('- 오류·진입 차단 기록이 없습니다.')
     lines.append('')
-    return '\n'.join(lines + written_sections(view, T.DAY)).rstrip() + '\n'
+    from report_figures import format_report_markdown
+    from journal_trade_results import install
+    return format_report_markdown(install('\n'.join(lines + written_sections(view, T.DAY)).rstrip() + '\n', record))
 
 
 def written_sections(view, template, extra=None):
@@ -1311,7 +1424,7 @@ def store_period(record, db=DB):
     with sqlite3.connect(db, timeout=10) as conn:
         conn.execute('CREATE TABLE IF NOT EXISTS periods (key TEXT PRIMARY KEY, kind TEXT, data TEXT, updated TEXT)')
         conn.execute('INSERT OR REPLACE INTO periods VALUES (?, ?, ?, ?)',
-                     (record['key'], record['kind'], json.dumps(record, ensure_ascii=False, default=str), datetime.now(KST).isoformat(timespec='seconds')))
+                     (record['key'], record['kind'], json.dumps(record, ensure_ascii=False, default=str), datetime.now(KST).isoformat()))
     db.chmod(0o600)
     return record
 
@@ -1392,6 +1505,13 @@ def period_report_md(record):
         lines += [f"| {head} | " + ' | '.join(labels) + ' |', '|---|' + '---|' * len(labels)]
         lines += [f'| {k} | ' + ' | '.join(_won(v.get(label)) for label in labels) + ' |' for k, v in rows]
         lines.append('')
+    paper = books.get('paper') or {}
+    cumulative = paper.get('cumulative') or []
+    points = [[str(day), pnl] for day, pnl in cumulative if type(pnl) in (int, float) and math.isfinite(pnl)]
+    if points:
+        chart = {'type': 'line', 'title': '기간 모의 계좌 누적 실현손익', 'unit': '원',
+                 'series': [{'name': '모의 (Jev)', 'points': points}]}
+        lines += ['```chart', json.dumps(chart, ensure_ascii=False), '```', '']
     for b in books.values():
         p = b['performance']
         best, worst = b.get('best_day'), b.get('worst_day')
@@ -1475,7 +1595,8 @@ def period_report_md(record):
              'strategy_improvements': [f'- {d} · {_md_links_safe(x)}' for d, x in lessons.get('strategy_improvements') or []],
              'system_improvements': [f'- {d} · {_md_links_safe(x)}' for d, x in lessons.get('system_improvements') or []]}
     extra = {k: ['_기간 분석 작성 전 — 일별 일지에서 모은 내용입니다._', ''] + v for k, v in extra.items() if v}
-    return '\n'.join(lines + written_sections(view, T.PERIOD, extra)).rstrip() + '\n'
+    from report_figures import format_report_markdown
+    return format_report_markdown('\n'.join(lines + written_sections(view, T.PERIOD, extra)).rstrip() + '\n')
 
 
 if __name__ == '__main__':

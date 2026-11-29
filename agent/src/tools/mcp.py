@@ -721,12 +721,23 @@ class MCPServerAdapter:
             if pre_reserve_check is not None:
                 checked(pre_reserve_check)
             fingerprint = guard.before(remote_name, arguments, order_intent_id) if guard else None
+            paper_buy = (guard and guard.mode == 'paper' and remote_name == 'call_api'
+                         and arguments.get('operationId') == 'krstockOrderCashBuy')
+
+            def not_paused():
+                from src.tools.nh_buy_pause import buy_paused
+                return not (paper_buy and buy_paused(arguments['input'].get('iem_cd')))
+
             if pre_send_check is None:
-                result = _run_sync(lambda: self._call_tool(remote_name, arguments))
+                result = _run_sync(lambda: self._call_tool(remote_name, arguments,
+                                   pre_send_check=lambda: checked(not_paused)) if paper_buy
+                                   else self._call_tool(remote_name, arguments))
             else:
+                def order_still_allowed():
+                    return not_paused() and pre_send_check() is True
                 transport_args = {**arguments, 'order_guard': guarded_request}
                 result = _run_sync(lambda: self._call_tool('call_api_guarded', transport_args,
-                                                           pre_send_check=lambda: checked(pre_send_check)))
+                                                           pre_send_check=lambda: checked(order_still_allowed)))
             if guarded_request is not None and isinstance(result.structured_content, dict) and '_nh_order_guard' in result.structured_content:
                 structured = result.structured_content
                 marker = structured.get('_nh_order_guard')

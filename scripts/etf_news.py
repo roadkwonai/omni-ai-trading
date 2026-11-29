@@ -61,13 +61,24 @@ def cache_path() -> Path:
 def _read_cache() -> dict:
     try:
         data = json.loads(cache_path().read_text(encoding='utf-8'))
-        return {'fetched': datetime.fromisoformat(data['fetched']), 'rows': list(data['rows']),
-                'retry_after': datetime.fromisoformat(data['retry_after']) if data.get('retry_after') else None,
+        fetched = _cache_time(data['fetched'])
+        if fetched is None or not isinstance(data['rows'], list):
+            return {}
+        return {'fetched': fetched, 'rows': data['rows'],
+                'retry_after': _cache_time(data.get('retry_after')),
                 'next': int(data.get('next') or 0) % len(SOURCES), 'error': data.get('error'),
-                'seen': list(data.get('seen') or []),
-                'topped': datetime.fromisoformat(data['topped']) if data.get('topped') else None}
+                'seen': data['seen'] if isinstance(data.get('seen'), list) else [],
+                'topped': _cache_time(data.get('topped'))}
     except (OSError, ValueError, KeyError, TypeError):
         return {}
+
+
+def _cache_time(value):
+    try:
+        at = datetime.fromisoformat(value)
+        return at if at.utcoffset() is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _write_cache(fetched: datetime, rows: list, retry_after: datetime | None = None, next_source: int = 0,
@@ -102,14 +113,18 @@ def _rest_path() -> Path:
 def _rests() -> dict:
     try:
         data = json.loads(_rest_path().read_text(encoding='utf-8'))
-        return {k: datetime.fromisoformat(v) for k, v in data.items()}
+        return {k: at for k, v in data.items() if (at := _cache_time(v)) is not None}
     except (OSError, ValueError, TypeError, AttributeError):
         return {}
 
 
+def _rest_source(source):
+    return {'daum_stock_news': 'daum_finance_news', 'kis_market_news': 'kis_stock_news'}.get(source, source)
+
+
 def resting(source: str, now: datetime) -> bool:
     """Whether a program found this source refusing or down a moment ago (shared: one refusal spares every caller)."""
-    until = _rests().get(source)
+    until = _rests().get(_rest_source(source))
     return until is not None and now < until
 
 
@@ -117,9 +132,14 @@ def rest(source: str, now: datetime, exc: Exception) -> None:
     if isinstance(exc, ValueError) and not isinstance(exc, OSError):
         return  # it answered; only the content was unusable
     from config_store import write_json
+    from stock_material import cache_lock
+    source = _rest_source(source)
     until = now + (REST_REFUSED if getattr(exc, 'code', None) in (429, 403) else REST_DOWN)
     try:
-        write_json(_rest_path(), {k: v.isoformat() for k, v in {**_rests(), source: until}.items() if v > now}, indent=None)
+        with cache_lock(_rest_path().with_suffix('.lock')):
+            rests = _rests()
+            rests[source] = max(until, rests.get(source, until))
+            write_json(_rest_path(), {k: v.isoformat() for k, v in rests.items() if v > now}, indent=None)
     except OSError:
         pass  # an unwritten rest only costs another try
 
@@ -202,6 +222,22 @@ def headlines7(now: datetime) -> list[dict[str, str]]:
     """The recent, relevant headlines (within RECENT; shared cache, see FRESH and SOURCES); fails closed with none."""
     if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         raise ValueError('news observation time requires timezone')
+    from contextlib import ExitStack
+    from stock_material import cache_lock
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(cache_lock(cache_path().with_suffix('.refresh.lock'), blocking=False))
+        except OSError:
+            cached = _read_cache()
+            if cached and cached['fetched'] <= now:
+                usable = _merge([*cached['rows'], *cached['seen']], now)
+                if usable:
+                    return usable
+            raise OSError('market news refresh lock unavailable') from None
+        return _refresh_market_news(now)
+
+
+def _refresh_market_news(now):
     cached = _read_cache()
     if cached and cached['fetched'] > now:  # written by a clock ahead of this one
         cached = {}
@@ -335,7 +371,15 @@ LISTS = {'naver_finance_news': lambda **kw: _naver(**kw), 'daum_finance_news': l
 def _items(source: str, topic: str, query: str, shared: dict, *, timeout=None):
     if source in LISTS:  # one list serves every topic
         if source not in shared:
-            shared[source] = list(LISTS[source](timeout=timeout))
+            if source == 'daum_finance_news' and 'news_slot' in shared:
+                from stock_material import daum_batch
+                shared[source] = daum_batch(shared['news_slot'])
+            elif source == 'hankyung_rss' and 'news_slot' in shared:
+                rows = _publisher_rows(shared)
+                shared[source] = ([_publisher_item(row) for row in rows['한국경제'] or []]
+                                  if '한국경제' in rows else list(_hankyung(timeout=timeout)))
+            else:
+                shared[source] = list(LISTS[source](timeout=timeout))
         return shared[source]
     if source == 'bing_news_rss':
         url = ('https://www.bing.com/news/search?q=' + quote(re.sub(r' when:\d+[dh]', '', query)) +
@@ -343,6 +387,17 @@ def _items(source: str, topic: str, query: str, shared: dict, *, timeout=None):
     else:
         url = 'https://news.google.com/rss/search?q=' + quote(query) + '&hl=ko&gl=KR&ceid=KR:ko'
     return _rss(url) if timeout is None else _rss(url, timeout=timeout)
+
+
+def _publisher_rows(shared):
+    if 'publisher_rows' not in shared:
+        from stock_material import publisher_batch
+        shared['publisher_rows'] = publisher_batch(shared['news_slot'])
+    return shared['publisher_rows']
+
+
+def _publisher_item(row):
+    return row['title'], row['publisher'], datetime.fromisoformat(row['published']), row.get('link')
 
 
 def _topic_rows(items, now, topic, keywords, source, recent, links=False):
@@ -421,7 +476,7 @@ def _fetch7(now: datetime, order=SOURCES, feeds=FEEDS, recent=RECENT, links=Fals
     long-term news (longterm_news) asks its own topics over a day and keeps each story's link; the runners' defaults stay.
     failed: filled with {source: its error}."""
     observed = now.astimezone(timezone.utc)
-    found, error, shared = {}, None, {}
+    found, error, shared = {}, None, {'news_slot': int(now.timestamp()) // 300} if combined else {}
     for source in order:
         primary = combined and (source not in FALLBACK or source == 'daum_finance_news')
         for topic, query, keywords in feeds:
@@ -442,8 +497,8 @@ def _fetch7(now: datetime, order=SOURCES, feeds=FEEDS, recent=RECENT, links=Fals
         if len(found) == len(feeds) and not combined:
             return [row for topic, _, _ in feeds for row in found[topic]]
     if combined and 'hankyung_rss' in SOURCES:
-        from stock_material import broker_news, publisher_batch
-        batch = publisher_batch(int(now.timestamp()) // 300)
+        from stock_material import broker_news
+        batch = _publisher_rows(shared)
         extra = [('publisher_rss', [row for rows in batch.values() for row in rows or []])]
         if not resting('kis_market_news', now):
             try:
@@ -451,7 +506,7 @@ def _fetch7(now: datetime, order=SOURCES, feeds=FEEDS, recent=RECENT, links=Fals
             except OSError as exc:
                 rest('kis_market_news', now, exc)
         for source, rows in extra:
-            items = [(r['title'], r['publisher'], datetime.fromisoformat(r['published']), r.get('link')) for r in rows]
+            items = [_publisher_item(r) for r in rows]
             for topic, _, keywords in feeds:
                 if kept := _topic_rows(items, observed, topic, keywords, source, recent, links):
                     found.setdefault(topic, []).extend(kept)

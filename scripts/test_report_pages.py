@@ -54,6 +54,14 @@ def setup(tmp_path, monkeypatch, **cfg):
     monkeypatch.setattr(rp, 'ensure_assets', lambda site=None: None)
     monkeypatch.setattr(rp, 'LOCK', tmp_path / 'report-pages.lock')  # never the live watcher's lock
     rt = runtime(tmp_path)
+    reviews = rt / rp.REVIEWS
+    before, body = JOURNAL.split('## 1. 숫자로 보는 하루\n', 1)
+    written_day = before + '\n'.join(f'## {heading}\n\n' + (body if heading == '1. 숫자로 보는 하루'
+                                                            else '본문 [출처](https://example.com/a)\n')
+                                     for heading in JT.headings('day'))
+    (reviews / 'journal-2026-11-17.md').write_text(written_day)
+    (reviews / 'premarket-2026-11-17.md').write_text(finished_premarket('2026-11-17'))
+    (reviews / 'journal-2026-11.md').write_text(finished_period('month', '2026-11'))
     site, db = tmp_path / 'site', tmp_path / 'rp.sqlite3'
     return rt, site, db, {**CFG, **cfg}
 
@@ -108,7 +116,7 @@ def test_generate_once_then_only_on_change(tmp_path, monkeypatch):
         assert rp.scan(con, cfg, site, rt) == []  # unchanged: nothing rewritten
         row = con.execute("SELECT * FROM reports WHERE id='journal:2026-11-17'").fetchone()
         assert row['send_status'] == 'pending' and row['url'] == 'https://me.github.io/reports/reports/journal/2026-11-17.html'
-        (rt / 'nhplug/shared-etf-paper/reviews/premarket-2026-11-17.md').write_text('# 장전\n\n고친 본문')
+        (rt / 'nhplug/shared-etf-paper/reviews/premarket-2026-11-17.md').write_text(finished_premarket('2026-11-17') + '\n고친 본문\n')
         assert rp.scan(con, cfg, site, rt) == ['premarket:2026-11-17']
     data = json.loads((site / 'reports/reports.json').read_text())
     assert {r['kind'] for r in data} == {'journal', 'premarket', 'journal-period'} and data[0]['date'] >= data[-1]['date']
@@ -120,6 +128,35 @@ def test_generate_once_then_only_on_change(tmp_path, monkeypatch):
     assert 'href="../assets/report.css' in index and 'src="../assets/index.js' in index and 'src="../assets/mascot.png' in index
     page = (site / 'reports/journal/2026-11-17.html').read_text()
     assert 'href="../../reports/index.html">전체 리포트' in page and 'class="brandmark" href="../../index.html"' in page
+
+def test_scan_reuses_unchanged_source_and_checks_sidecar_changes(tmp_path, monkeypatch):
+    rt, site, db, cfg = setup(tmp_path, monkeypatch)
+    raw = rp.read_source
+    reads = []
+
+    def read(path):
+        reads.append(path.name)
+        return raw(path)
+
+    monkeypatch.setattr(rp, 'read_source', read)
+    with rp.connect(db) as con:
+        assert rp.scan(con, cfg, site, rt)
+        reads.clear()
+        assert rp.scan(con, cfg, site, rt) == []
+        assert reads == []
+        path = rt / rp.REVIEWS / 'journal-2026-11-17.json'
+        path.write_text('{}', encoding='utf-8')
+        assert 'journal:2026-11-17' in rp.scan(con, cfg, site, rt)
+        assert reads == ['journal-2026-11-17.md']
+
+
+def test_reading_uninitialized_ledger_does_not_create_schema(tmp_path):
+    empty = tmp_path / 'reports.sqlite3'
+    assert rp.records(empty) == rp.history(empty) == []
+    assert not empty.exists()
+    empty.touch()
+    assert rp.records(empty) == rp.history(empty) == []
+    assert empty.stat().st_size == 0
 
 
 def test_generate_failure_is_recorded(tmp_path, monkeypatch):
@@ -176,6 +213,27 @@ def test_send_waits_for_live_page_then_sends_link(tmp_path, monkeypatch):
         assert row['send_status'] == 'waiting_live' and '15분' in row['send_error'] and len(log) == n
 
 
+def test_cycle_throttles_page_checks_across_runs_but_manual_send_is_immediate(tmp_path, monkeypatch):
+    rt, site, db, cfg = setup(tmp_path, monkeypatch)
+    with rp.connect(db) as con:
+        rp.scan(con, cfg, site, rt)
+        rid = 'premarket:2026-11-17'
+        rp.update(con, rid, publish_status='ok', published_at=rp.now_iso())
+    checks = []
+    urls = {'realtime': 'http://rt'}
+    live = lambda url: checks.append(url) or False  # noqa: E731
+    rp.cycle(urls, cfg=cfg, db=db, site=site, runtime=rt, live=live)
+    rp.cycle(urls, cfg=cfg, db=db, site=site, runtime=rt, live=live)
+    assert len(checks) == 1
+    rp.retry('send', rid, urls, cfg={**cfg, 'ready': True}, db=db, live=live)
+    assert len(checks) == 2
+    with rp.connect(db) as con:
+        old = (datetime.now(rp.KST) - timedelta(minutes=rp.LIVE_CHECK_INTERVAL_MIN + 1)).isoformat(timespec='seconds')
+        con.execute('UPDATE live_checks SET checked_at=? WHERE report_id=?', (old, rid))
+    rp.cycle(urls, cfg=cfg, db=db, site=site, runtime=rt, live=live)
+    assert len(checks) == 3
+
+
 def test_cycle_sends_only_new_published_reports(tmp_path, monkeypatch):
     rt, site, db, cfg = setup(tmp_path, monkeypatch)
     bare = tmp_path / 'remote.git'
@@ -183,6 +241,7 @@ def test_cycle_sends_only_new_published_reports(tmp_path, monkeypatch):
     log = []
     sender = lambda url, text: (log.append(text), (True, 0, False))[1]  # noqa: E731
     reviews = rt / 'nhplug/shared-etf-paper/reviews'
+    (reviews / 'journal-2026-11-17.md').write_text(JOURNAL)
     (reviews / 'premarket-2026-11-17.md').write_text(finished_premarket('2026-11-17'))
     (reviews / 'journal-2026-11.md').write_text(finished_period('month', '2026-11'))
     out = rp.cycle({'realtime': 'http://rt', 'longterm': 'http://lt'},
@@ -190,8 +249,11 @@ def test_cycle_sends_only_new_published_reports(tmp_path, monkeypatch):
                    api=fake_github([], exists=True))
     assert out['publish'] == 'ok' and set(out['sent']) == {'premarket:2026-11-17', 'journal-period:2026-11'}
     assert len(log) == 2
-    with rp.connect(db) as con:  # the day journal does not follow its template: not linked yet
-        assert con.execute("SELECT send_status FROM reports WHERE id='journal:2026-11-17'").fetchone()[0] == 'draft'
+    with rp.connect(db) as con:  # an incomplete report cannot get into the public index or git push
+        row = con.execute("SELECT gen_status, send_status FROM reports WHERE id='journal:2026-11-17'").fetchone()
+        assert tuple(row) == ('draft', 'draft')
+    assert not (site / rp.page_path('journal', '2026-11-17')).exists()
+    assert {r['kind'] for r in json.loads((site / 'reports/reports.json').read_text())} == {'premarket', 'journal-period'}
 
 
 def test_clean_error_hides_secrets():
@@ -271,7 +333,8 @@ def test_push_off_passes_do_not_touch_git_and_failures_back_off(tmp_path, monkey
         assert rp.publish(con, {**cfg, 'push': True}, site, fake_github([], exists=True), force=True) == 'ok'
 
 
-def test_requeue_retries_transient_failures_and_returned_webhooks():
+def test_requeue_retries_transient_failures_and_returned_webhooks(monkeypatch):
+    import discord_notify
     import sqlite3
     con = sqlite3.connect(':memory:')
     con.row_factory = sqlite3.Row
@@ -282,7 +345,13 @@ def test_requeue_retries_transient_failures_and_returned_webhooks():
         con.execute("INSERT INTO reports (id, channel, gen_status, send_status, send_error, send_attempts) VALUES (?,?,?,?,?,?)",
                     (rid, 'longterm' if rid == 'c' else 'realtime', 'ok', 'failed', err, tries))
         con.execute('INSERT INTO events VALUES (?,?,?,?,?)', (old, rid, 'send', 0, err))
-    rp.requeue(con, {'realtime': 'http://rt', 'longterm': 'http://lt'})
+    urls = {'realtime': 'http://rt', 'longterm': 'http://lt'}
+    monkeypatch.setattr(discord_notify, 'destination_waiting', lambda address: address == 'http://rt')
+    rp.requeue(con, urls)
+    assert dict(con.execute('SELECT id, send_status FROM reports').fetchall()) == {
+        'a': 'failed', 'b': 'failed', 'c': 'pending', 'd': 'failed'}
+    monkeypatch.setattr(discord_notify, 'destination_waiting', lambda address: False)
+    rp.requeue(con, urls)
     states = dict(con.execute('SELECT id, send_status FROM reports').fetchall())
     assert states == {'a': 'pending', 'b': 'failed', 'c': 'pending', 'd': 'failed'}
 

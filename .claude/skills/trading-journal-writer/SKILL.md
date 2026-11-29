@@ -25,7 +25,7 @@ key 형식:
 | 반기 | `2026-H2` | 〃 | 〃 |
 | 년 | `2026` | 〃 | 〃 |
 
-임시 파일을 따로 만들지 말고 자동 틀을 `R/journal-<key>.md`에 바로 받아 고친다. 그 파일 이름이라야 검사기가 하루인지 기간인지 안다.
+초안은 `.scratch/journal-<key>.md`와 `.scratch/journal-<key>.json`에 작성한다. 검수와 병합이 끝나면 최종 파일이 리포트 폴더에 저장된다. 이미 작성된 일지는 기존 내용을 먼저 읽고 초안에 반영한다.
 
 ## 하루 매매일지
 
@@ -37,16 +37,16 @@ key 형식:
    - 이미 모았는데 지난 날짜라 다시 모아야 하면 `--day D --rebuild`를 쓴다. 그날만 잡히는 프로그램 매매·시장 맥락·촘촘한 분봉을 지킨다.
    - 지난 날짜에 `--day D`를 다시 쓰지 않는다. 데이터 없이 `--merge`부터 하지 않는다.
 3. **이미 쓴 일지인지 본다.** `written`이 `true`면 기존 json·md를 먼저 읽는다. 바뀐 데이터와 요청받은 부분만 고치고, 근거가 유효한 `sources`·`top_issues` 링크는 지킨다.
-   새로 쓸 때는 틀을 받는다: `scripts/ro trading_journal.py --day D --report --blank > R/journal-D.md`
+   새로 쓸 때는 틀을 받는다: `scripts/ro --out .scratch/journal-D.md trading_journal.py --day D --report --blank`
    `--blank`는 이미 병합된 분석을 빼고 자리표시만 있는 틀을 준다. "처음부터 다시 써줘"일 때도 이것을 쓴다.
 4. **리서치하고 분석한다.** 레코드는 `trading_journal.load('D')`로 읽는다. 매매 복기(시장·진입·비중·청산의 의사결정)는 `danswer-market-trading` 스킬의 `cheatsheet.md`와 7장 복기 기준을 함께 본다(사용자 2026-11-18). 절별로 무엇을 더할지는 `references/day.md`를 따른다. 그날의 장 마감 개선안은 레코드의 `system.improvement_report`에 있다.
 5. **금요일이면** `scripts/ro trading_journal.py --day D --week`로 이번 주 수치를 받는다. 그리고 `retrospective`에 이번 주 흐름 한 항목을 더한다.
    형식 예: "이번 주(11/09~11/13) 모의 +1,819원, 매매일 3·이익일 1, 최고 11/13 +9,996원·최저 11/12 −8,152원, 손실은 005930에 몰림"
-6. `R/journal-D.json`을 쓴다(스키마는 `references/day.md`).
-7. `R/journal-D.md`를 완성한다. 모든 `##` 절을 순서대로 두고, `_작성 전 — …_` 자리표시를 모두 실제 분석으로 바꾼다.
-8. **검사한다.** `scripts/ro journal_template.py --check R/journal-D.md`
+6. `.scratch/journal-D.json`을 쓴다(스키마는 `references/day.md`).
+7. `.scratch/journal-D.md`를 완성한다. 모든 `##` 절을 순서대로 두고, `_작성 전 — …_` 자리표시를 모두 실제 분석으로 바꾼다.
+8. **검사한다.** `scripts/ro report_quality.py check journal D --file .scratch/journal-D.md`
    "템플릿과 일치합니다."가 나올 때까지 고친다. 절 제목·순서·요약·출처 링크와 남은 자리표시를 함께 본다.
-9. **병합한다.** `scripts/ro trading_journal.py --day D --merge`
+9. **병합한다.** `scripts/ro trading_journal.py --day D --merge --draft-md .scratch/journal-D.md --draft-json .scratch/journal-D.json`
    - 일지 DB, 그 날이 속한 월·분기·반기·년 일지, 대시보드, 엔진 참고 입력에 들어간다.
    - 두 파일 권한은 600으로 맞춰진다.
    - 여러 번 실행해도 안전하다.
@@ -59,12 +59,12 @@ key 형식:
 2. **기간 일지를 모은다.** `scripts/ro trading_journal.py --period <kind> --key <key>`
    출력의 `days`가 0이면 "기록 없음"으로 보고하고, 그 기간의 json·md는 쓰지 않는다.
 3. **틀을 받는다.** 이미 쓴 일지면 하루 3단계처럼 기존 파일을 먼저 읽는다.
-   새로 쓸 때는 `scripts/ro trading_journal.py --period <kind> --key <key> --report --blank > R/journal-<key>.md`
+   새로 쓸 때는 `scripts/ro --out .scratch/journal-<key>.md trading_journal.py --period <kind> --key <key> --report --blank`
 4. **리서치하고 분석한다.** 레코드는 `trading_journal.load_period('<key>')`로 읽는다. 절별 안내는 `references/period.md`를 따른다.
    하루 일지의 판단을 다시 하지 말고 기간에 걸쳐 반복된 패턴을 찾는다.
-5. `R/journal-<key>.json`을 쓰고 `R/journal-<key>.md`를 완성한다. 자리표시는 남기지 않는다.
-6. **검사한다.** `scripts/ro journal_template.py --check R/journal-<key>.md`
-7. **병합한다.** `scripts/ro trading_journal.py --period <kind> --key <key> --merge`
+5. `.scratch/journal-<key>.json`을 쓰고 `.scratch/journal-<key>.md`를 완성한다. 자리표시는 남기지 않는다.
+6. **검사한다.** `scripts/ro report_quality.py check journal-period <key> --file .scratch/journal-<key>.md`
+7. **병합한다.** `scripts/ro trading_journal.py --period <kind> --key <key> --merge --draft-md .scratch/journal-<key>.md --draft-json .scratch/journal-<key>.json`
 
 ## 쓰는 법
 
@@ -85,11 +85,12 @@ key 형식:
   - ★3: 업종·종목 영향
   - ★1~2: 참고
 - 금액은 `+12,345원`, 비율은 `+1.23%` 형식이다. "체결가 기준, 수수료·세금 미반영"을 한 번 밝힌다.
+- 일별 `3. 종목별 차트로 본 매매`의 모의·가상 체결 요약과 합계는 최종 저장 명령이 다시 만든다. 자동 블록 다음에 해석을 쓰고, 실계좌 잔고와 실계좌가 섞인 표 전체 합계는 대시보드에서 확인한다.
 
 ## 지켜야 할 것
 
 - 읽기 전용이다. 주문, 설정 변경, 서비스 조작, 코드 수정, 원장·이벤트 수정과 삭제를 하지 않는다.
-- 쓰는 파일은 `R/journal-<key>.json`·`.md`뿐이다. 위 명령으로 일지 DB를 갱신하는 것은 허용된다.
+- 쓰는 파일은 `.scratch/journal-<key>.json`·`.md` 초안과 병합 명령이 저장하는 `R/journal-<key>.json`·`.md`다. 위 명령으로 일지 DB를 갱신하는 것은 허용된다.
 - 계좌번호와 인증키를 출력하지 않는다.
 - `engine_notes`는 판단 참고용 맥락이다. 매매 규칙이나 숫자 지시를 쓰지 않는다.
   - 쓰지 않는 예: "X를 사라", "손절을 3%로"
@@ -107,6 +108,8 @@ key 형식:
 - 대시보드에서 보는 곳: '매매일지' 탭의 일 보기. 기간 일지는 월·분기·반기·년 보기의 '기간 매매일지 리포트' 탭이다.
 
 ## HTML 가독성 문법 (2026-11-17)
+
+공통 작성 기준은 `scripts/report_templates/markdown-authoring.md`를 따른다. 발행 전 검사에는 `scripts/ro report_quality.py check <journal 또는 journal-period> <키> --file <Markdown 파일>`을 쓴다.
 이 리포트는 HTML 페이지(GitHub Pages)로도 발행된다. 템플릿 절 제목·순서는 그대로 두고, 필요한 곳에만 다음을 쓴다(자세한 규칙: `.claude/skills/report-html-publisher/references/report-syntax.md`).
 - 절 결론은 `> [!SUMMARY]`, 꼭 알아야 할 사실은 `> [!IMPORTANT]`, 조건부 위험은 `> [!WARNING]`, 손실·오류는 `> [!CAUTION]` 콜아웃으로(한 절에 하나까지).
 - 꼭 기억할 한 구절은 `==형광펜==`(리포트 전체 2~4개), 핵심 숫자·종목은 `**굵게**`.

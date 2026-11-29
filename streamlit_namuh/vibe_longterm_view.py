@@ -1274,6 +1274,8 @@ def report_tab(root):
         st.info('아직 전략 리포트가 없습니다. 평일 08:50 예약 작업(longterm-strategy-writer 스킬)이 매일 씁니다. '
                 '지금 쓰려면 Claude에게 "오늘 장기투자 전략 리포트 써줘"라고 요청하세요.', icon=':material/description:')
         return
+    if (linked_report := st.query_params.pop('report', None)) in days:
+        st.session_state['lt_report_day'] = linked_report
     day = st.selectbox('리포트', days, key='lt_report_day')
     from longterm_journal_view import read_report  # the journal's long-term tab reads the same two files
     text, obj = read_report(day, folder)

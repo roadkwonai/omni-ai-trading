@@ -19,7 +19,8 @@ from sqlite_ro import ro_connect
 from src.tools.nhplug_calendar import shifted_time
 
 KST = ZoneInfo('Asia/Seoul')
-EVENTS = ('jev_shadow', 'v2_entry_gate', 'v2_execution_gate', 'submitted', 'v2_stopped', 'stopped')
+EVENTS = ('jev_shadow', 'v2_entry_gate', 'v2_execution_gate', 'submitted', 'v2_stopped', 'stopped',
+          'entry_market_check', 'market_context', 'decision')
 DATABASES = ('trading-ledger.sqlite3', 'market-research.sqlite3', 'orders.sqlite3')
 
 
@@ -78,6 +79,8 @@ def read_events(db, day):
         item = json.loads(raw)
         if item.get('event') in ('v2_stopped', 'stopped'):
             stopped = True
+        if item.get('event') in ('market_context', 'decision') and 'market_tone_v1' not in item:
+            continue
         if item.get('cycle_id'):
             cycles[item['cycle_id']].append(item)
     return cycles, stopped
@@ -175,7 +178,11 @@ def study_day(ledger, research, orders, day, source):
             cycle_rows.append({'cycle_id': cid, 'execution_status': execution, 'response_time': raw_time, 'model_choice': selected,
                                'model_second_symbol': ranked[1][0] if len(ranked) > 1 else None,
                                'input_digest': digest, 'input_linked': matched, 'gates': gates,
-                               'submissions': submissions, 'intents': intents[cid], 'fills': fills[cid]})
+                               'submissions': submissions, 'intents': intents[cid], 'fills': fills[cid],
+                               'market_checks': [e for e in events if e.get('event') == 'entry_market_check'],
+                               'market_tone_v1': next((e['market_tone_v1'] for e in events
+                                                       if e.get('event') in ('market_context', 'decision')
+                                                       and 'market_tone_v1' in e), None)})
             rank = 0
             for model_rank, (symbol, value) in enumerate(ranked, 1):
                 if symbol == selected or symbol in final_symbols:

@@ -13,6 +13,8 @@ from __future__ import annotations
 import html as htmllib
 import json
 import re
+from functools import lru_cache
+from unicodedata import category
 
 CALLOUTS = {'NOTE': ('note', '참고'), 'TIP': ('tip', '팁'), 'IMPORTANT': ('important', '중요'), 'WARNING': ('warning', '주의'),
             'CAUTION': ('caution', '위험'), 'SUMMARY': ('summary', '요약'),
@@ -28,6 +30,132 @@ ICONS = {  # 24px stroke icons, one per callout kind
 }
 CHANGE_HEADER = re.compile(r'등락|수익률|손익|변화|증감|매수 대비|대비|change', re.I)
 NUMBER = re.compile(r'([+−-])?\s?(\d[\d,]*(?:\.\d+)?)')
+_STRONG = re.compile(r'(?P<mark>\\\*\\\*|(?<![\\*])\*\*(?!\*))(?P<label>\S(?:[^*\n]*?\S)?)(?P=mark)(?!\*)')
+_INLINE_LITERAL = re.compile(r'(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|https?://[^\s<>()]+')
+_MOVE_NUMBER = r'(?<![\d.+−-])(?P<sign>[+−-])(?P<number>\d+(?:,\d{3})*(?:\.\d+)?)'
+_MOVE_UNIT = r'[ \t]*(?:%p?|[조억만](?:[ \t]*원)?|원|주(?=[\s),|*;]|$))'
+_MOVE = re.compile(_MOVE_NUMBER + _MOVE_UNIT)
+_TABLE_MOVE = re.compile(_MOVE_NUMBER + rf'(?:{_MOVE_UNIT}|(?=$|[\s|,);*]))')
+_MOVE_LITERAL = re.compile(r'!?\[[^\]\n]*\]\([^\n)]*\)|' + _INLINE_LITERAL.pattern)
+_WORD_BOUNDARY = '&#8203;'
+
+
+@lru_cache(maxsize=1)
+def markdown_parser():
+    from markdown_it import MarkdownIt
+
+    return MarkdownIt('commonmark', {'html': False, 'linkify': False, 'typographer': False}).enable(['table', 'strikethrough'])
+
+
+def normalize_emphasis(text):
+    """Repair paired escaped bold and CommonMark punctuation next to Korean particles, outside code."""
+    if '**' not in text and r'\*\*' not in text:
+        return text
+    code_lines = {line for token in markdown_parser().parse(text) if token.type in {'code_block', 'fence'} and token.map
+                  for line in range(*token.map)}
+
+    def punct(char):
+        return bool(char) and (category(char).startswith('P') or char in r'$+<=>^`|~')
+
+    def line_markup(line):
+        literal = [m.span() for m in _INLINE_LITERAL.finditer(line)]
+
+        def repair(match):
+            if any(first <= match.start() < last or first < match.end() <= last for first, last in literal):
+                return match[0]
+            label = match['label']
+            before = line[match.start() - 1] if match.start() else ''
+            after = line[match.end()] if match.end() < len(line) else ''
+            prefix = _WORD_BOUNDARY if before and not before.isspace() and not punct(before) and punct(label[0]) else ''
+            suffix = _WORD_BOUNDARY if after and not after.isspace() and not punct(after) and punct(label[-1]) else ''
+            return f'{prefix}**{label}**{suffix}'
+
+        return _STRONG.sub(repair, line)
+
+    return ''.join(line if index in code_lines else line_markup(line)
+                   for index, line in enumerate(text.splitlines(keepends=True)))
+
+
+def inline_text(text):
+    markup = markdown_parser().renderInline(normalize_emphasis(text))
+    return htmllib.unescape(re.sub(r'<[^>]+>', '', markup)).replace('\u200b', '').strip()
+
+
+@lru_cache(maxsize=64)
+def color_report_moves(text):
+    """Color signed changes; table headings may carry the unit instead of each cell."""
+    if not _TABLE_MOVE.search(text):
+        return text
+    tokens = markdown_parser().parse(text)
+    code_lines = {line for token in tokens if token.type in {'code_block', 'fence'} and token.map
+                  for line in range(*token.map)}
+    table_lines = {line for token in tokens if token.type == 'tbody_open' and token.map for line in range(*token.map)}
+
+    def color(m):
+        if not float(m['number'].replace(',', '')):
+            return m[0]
+        tone = 'red' if m['sign'] == '+' else 'blue'
+        return f':{tone}[{m[0]}]'
+
+    def prose(line, pattern):
+        parts, end = [], 0
+        for match in _MOVE_LITERAL.finditer(line):
+            parts.extend((pattern.sub(color, line[end:match.start()]), match[0]))
+            end = match.end()
+        return ''.join([*parts, pattern.sub(color, line[end:])])
+
+    return ''.join(line if i in code_lines else prose(line, _TABLE_MOVE if i in table_lines else _MOVE)
+                   for i, line in enumerate(text.splitlines(keepends=True)))
+
+
+@lru_cache(maxsize=32)
+def format_report_markdown(text):
+    """A formatted report copy with one divider between top-level sections."""
+    text = normalize_emphasis(text)
+    lines = text.splitlines(keepends=True)
+    section_seen = False
+    dividers = []
+    tokens = markdown_parser().parse(text)
+    for index, token in enumerate(tokens):
+        if token.type == 'heading_open' and token.tag == 'h2' and token.level == 0 and token.map:
+            if section_seen and tokens[index - 1].type != 'hr':
+                dividers.append(token.map[0])
+            section_seen = True
+    for line in reversed(dividers):
+        lines.insert(line, '\n---\n\n')
+    return ''.join(lines)
+
+
+def has_literal_emphasis(html):
+    prose = re.sub(r'<(pre|code)\b[^>]*>.*?</\1>', '', html, flags=re.S)
+    return any(_STRONG.search(htmllib.unescape(text)) for text in re.findall(r'>([^<]+)<', prose))
+
+
+def table_rows(text):
+    """Yield parsed header and data cells from each Markdown table."""
+    rows = []
+    table = False
+    for token in markdown_parser().parse(text):
+        if token.type == 'table_open':
+            table, rows = True, []
+        elif table and token.type == 'tr_open':
+            rows.append([])
+        elif table and token.type == 'inline':
+            rows[-1].append(inline_text(token.content))
+        elif token.type == 'table_close':
+            yield rows[0], rows[1:]
+            table = False
+
+
+@lru_cache(maxsize=32)
+def scenario_steps(text):
+    """Read an explicit scenario/condition/response table for the dashboard diagram."""
+    if '시나리오' in text and '확인 조건' in text:
+        for header, rows in table_rows(text):
+            if header == ['시나리오', '확인 조건', '대응']:
+                steps = tuple((row[0], row[2]) for row in rows if len(row) == 3 and row[0] and row[2])
+                return steps if 2 <= len(steps) <= 6 else ()
+    return ()
 
 
 def callouts(body):
@@ -126,7 +254,7 @@ def line_svg(series, unit='', title=''):
 
 
 def figure(svg, title):
-    return f'<figure class="figure">' + (f'<p class="figure-title">{esc(title)}</p>' if title else '') + f'{svg}</figure>'
+    return '<figure class="figure">' + (f'<p class="figure-title">{esc(title)}</p>' if title else '') + f'{svg}</figure>'
 
 
 def chart_block(source):
@@ -183,6 +311,6 @@ def for_streamlit(text):
         kind, label = CALLOUTS.get(key.upper()) or CALLOUTS.get(key) or ('note', '참고')
         title = m.group(2).strip()
         return f"> **:{STREAMLIT_TONE[kind]}[{label}{' · ' + title if title else ''}]**  "
-    text = re.sub(r'^>\s*\[!([A-Za-z]+|참고|팁|중요|주의|위험|요약)\]([^\n]*)$', callout, str(text or ''), flags=re.M)
+    text = re.sub(r'^>\s*\[!([A-Za-z]+|참고|팁|중요|주의|위험|요약)\]([^\n]*)$', callout, normalize_emphasis(str(text or '')), flags=re.M)
     text = re.sub(r'```[ \t]*(chart|archify-[a-z]+)[ \t]*\n.*?```', lambda m: '> :gray[도식·차트는 HTML 리포트에서 그려집니다.]', text, flags=re.S)
     return re.sub(r'==(?=\S)(.+?)(?<=\S)==', r':orange-background[\1]', text)

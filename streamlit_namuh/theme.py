@@ -59,6 +59,12 @@ def ink(dark='#e2e8f0'):
     return '#334155' if is_light() else dark
 
 
+def market_table_tones():
+    """Cell text styles for Korean market up/down colors in the active theme."""
+    red, blue = ('#b91c1c', '#1d4ed8') if is_light() else ('#fca5a5', '#93c5fd')
+    return f'color:{red}', f'color:{blue}'
+
+
 CHART = {'dark': {'background': '#101827', 'text': '#d4dbea', 'grid': '#253043', 'line': '#e2e8f0'},
          'light': {'background': '#ffffff', 'text': '#334155', 'grid': '#e2e8f0', 'line': '#334155'}}
 

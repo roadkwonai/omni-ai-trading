@@ -69,10 +69,17 @@ def _daily(path, now, answer):
     The cache only saves a refetch, so an unwritable folder never hides the answer (the dashboard crashed on it once)."""
     try:
         cache = json.loads(Path(path).read_text(encoding='utf-8'))
+        if not isinstance(cache, dict):
+            cache = {}
     except (OSError, ValueError):
         cache = {}
     day, checked = now.strftime('%Y%m%d'), cache.get('checked')
-    if not (cache.get('day') == day and (cache.get('ok') or (checked and now - datetime.fromisoformat(checked) < RETRY))):
+    try:
+        age = now - datetime.fromisoformat(checked)
+        recent = timedelta(0) <= age < RETRY
+    except (TypeError, ValueError):
+        recent = False
+    if not (cache.get('day') == day and (cache.get('ok') or recent)):
         cache = {'day': day, 'checked': now.isoformat(), **answer(now)}
         try:
             write_json(path, cache, indent=None)
@@ -106,6 +113,54 @@ def recent(root, now, fetcher=fetch, fallback=_toss_recent):
 
 
 UPCOMING_FILE = 'upcoming-listings.json'
+VERIFIED_FILE = 'ipo-preopen.json'
+OFFER_URL = 'https://kind.krx.co.kr/listinvstg/pubprcCmpStkprcByIssue.do'
+
+
+def offer_prices(now):
+    import requests
+    result = requests.post(OFFER_URL, data={'method': 'pubprcCmpStkprcByIssueSub',
+                           'forward': 'pubprcCmpStkprcByIssue_sub', 'currentPageSize': '100', 'pageIndex': '1',
+                           'fromDate': (now - timedelta(days=LOOKBACK_DAYS)).date().isoformat(),
+                           'toDate': now.date().isoformat()}, headers={'User-Agent': 'Mozilla/5.0'}, timeout=6)
+    result.raise_for_status()
+    if '공모가' not in result.text:
+        raise ValueError('KIND offer table unavailable')
+    offers = {}
+    for row in re.findall(r'<tr[^>]*>(.*?)</tr>', result.text, re.S | re.I):
+        cells = [re.sub(r'<[^>]+>', '', v).strip() for v in re.findall(r'<t[dh][^>]*>(.*?)</t[dh]>', row, re.S | re.I)]
+        if len(cells) >= 4 and re.fullmatch(r'\d{4}-\d{2}-\d{2}', cells[2]):
+            price = cells[3].replace(',', '')
+            if price.isdigit() and int(price) > 0:
+                offers[(cells[0], cells[2].replace('-', ''))] = int(price)
+    return offers
+
+
+def prepare_preopen(root, now, *, get_listings=None, get_offers=offer_prices):
+    """Keep the preopen snapshot separate from the order path's listing cache."""
+    def answer(at):
+        try:
+            listings = get_listings(root, at) if get_listings else {'ok': True, 'rows': fetch(at)}
+        except (OSError, ValueError):
+            return {'ok': False, 'offer_status': 'unavailable', 'rows': []}
+        try:
+            offers = get_offers(at) if listings.get('rows') else {}
+            offer_status = 'checked'
+        except (OSError, ValueError):
+            offers, offer_status = {}, 'unavailable'
+        return {'ok': bool(listings.get('ok') and offer_status == 'checked'), 'offer_status': offer_status,
+                'rows': [{**row, 'offer_price': offers.get((row['name'], row['listed'])),
+                          'listing_source': 'KRX KIND' if listings.get('ok') else listings.get('source')}
+                         for row in listings.get('rows', [])]}
+    return _daily(Path(root) / VERIFIED_FILE, now, answer)
+
+
+def preopen_rows(root, now):
+    try:
+        data = json.loads((Path(root) / VERIFIED_FILE).read_text(encoding='utf-8'))
+        return data['rows'] if data.get('day') == now.strftime('%Y%m%d') else []
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
 
 
 def _toss_scheduled(now):

@@ -57,6 +57,8 @@ def render(root):
                 '금 17:40에 주간 감사, 매월 1일 17:45에 월간 감사를 씁니다. 아침 08:50 전략 리포트는 계획, 저녁 보고서는 복기입니다. '
                 '지금 쓰려면 Claude에게 "오늘 장기투자 복기해줘"라고 요청하세요.', icon=':material/fact_check:')
         return
+    if (linked_report := st.query_params.pop('report', None)) in keys:
+        st.session_state['lt_audit_key'] = linked_report
     key = st.selectbox('복기·감사 보고서', keys, key='lt_audit_key', format_func=lambda k: f"{k} · {A.LABEL[A.kind_of(k)]}")
     text = A.path(root, key).read_text(encoding='utf-8')
     if problems := A.check(text, key):

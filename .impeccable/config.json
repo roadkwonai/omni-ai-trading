@@ -1,0 +1,14 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "design-system-font",
+        "value": "menlo",
+        "createdAt": "2026-11-28T23:40:59.495Z",
+        "reason": "기존 터미널과 설치 명령 표시의 고정폭 글꼴 대체값"
+      }
+    ]
+  }
+}

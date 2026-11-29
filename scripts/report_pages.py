@@ -35,10 +35,12 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -56,6 +58,7 @@ TEMPLATES = Path(__file__).resolve().parent / 'report_templates'
 REVIEWS = 'nhplug/shared-etf-paper/reviews'
 DAY = r'\d{4}-\d{2}-\d{2}'
 LIVE_WAIT_MIN = 15  # a published page that still does not answer after this long is a failed send
+LIVE_CHECK_INTERVAL_MIN = 2
 
 R = lambda key, name, icon, channel, folder, pattern, when, job, template='report.html', note='': {  # noqa: E731
     'key': key, 'name': name, 'icon': icon, 'channel': channel, 'folder': folder, 'pattern': re.compile(pattern), 'when': when,
@@ -80,7 +83,7 @@ NOT_PUBLISHED = [  # shown on the dashboard so it is clear what is not a page an
     {'name': '장중 진행 보고 · 장 마감 후 보고', 'channel': '—', 'how': '예약 작업 대화 보고', 'why': '파일로 남지 않음'},
 ]
 CHANNELS = {'realtime': 'Discord REALTIME (Jev)', 'longterm': 'Discord LONGTERM (장기투자)'}
-STATUS_KO = {'backoff': '잠시 뒤 재시도', 'draft': '작성 중(템플릿 검사 전)', 'ok': '완료', 'failed': '실패', 'pending': '대기', 'not_configured': '설정 없음', 'sent': '발송됨', 'skipped': '건너뜀',
+STATUS_KO = {'backoff': '잠시 뒤 재시도', 'draft': '작성 중(원본 검수 필요)', 'ok': '완료', 'failed': '실패', 'pending': '대기', 'not_configured': '설정 없음', 'sent': '발송됨', 'skipped': '건너뜀',
              'sent_text': '텍스트로 발송됨', 'waiting_live': '게시 확인 중', 'off': '푸시 꺼짐'}
 SECRET_TEXT = [(re.compile(r'(?<![0-9a-fA-F])[0-9a-f]{16,}(?![0-9a-fA-F])'), '••••'),  # account hashes (before the digit rule)
                (re.compile(r'(?<![\d/=%.#])\d{10,}(?!\d)'), '••••'),  # account-number-like digit runs, also next to Hangul
@@ -277,6 +280,7 @@ CREATE TABLE IF NOT EXISTS reports (
   sent_at TEXT, send_status TEXT, send_error TEXT, send_attempts INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS events (time TEXT, report_id TEXT, action TEXT, ok INTEGER, detail TEXT);
 CREATE INDEX IF NOT EXISTS events_report ON events(report_id);
+CREATE TABLE IF NOT EXISTS live_checks (report_id TEXT PRIMARY KEY, checked_at TEXT NOT NULL);
 """
 
 
@@ -301,18 +305,32 @@ def update(con, report_id, **fields):
     con.execute(f"UPDATE reports SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?", (*fields.values(), report_id))
 
 
+def _read_rows(db, sql, args=()):
+    from sqlite_ro import ro_connect
+
+    path = Path(db or DB)
+    if not path.is_file():
+        return []
+    try:
+        with ro_connect(path) as con:
+            con.row_factory = sqlite3.Row
+            return [dict(row) for row in con.execute(sql, args)]
+    except sqlite3.OperationalError as exc:
+        if 'no such table' in str(exc):
+            return []
+        raise
+
+
 def records(db=None):
-    with connect(db) as con:
-        return [dict(r) for r in con.execute('SELECT * FROM reports ORDER BY key DESC, kind')]
+    return _read_rows(db, 'SELECT * FROM reports ORDER BY key DESC, kind')
 
 
 def history(db=None, action=None, limit=2000):
-    with connect(db) as con:
-        sql = 'SELECT e.rowid AS n, e.*, r.title, r.kind, r.key, r.channel FROM events e LEFT JOIN reports r ON r.id = e.report_id'
-        args = ()
-        if action:
-            sql, args = sql + ' WHERE e.action=?', (action,)
-        return [dict(r) for r in con.execute(sql + ' ORDER BY e.rowid DESC LIMIT ?', (*args, limit))]
+    sql = 'SELECT e.rowid AS n, e.*, r.title, r.kind, r.key, r.channel FROM events e LEFT JOIN reports r ON r.id = e.report_id'
+    args = ()
+    if action:
+        sql, args = sql + ' WHERE e.action=?', (action,)
+    return _read_rows(db, sql + ' ORDER BY e.rowid DESC LIMIT ?', (*args, limit))
 
 
 @contextmanager
@@ -377,10 +395,6 @@ def sources(runtime=None):
     return out
 
 
-def file_hash(path):
-    return hashlib.sha1(Path(path).read_bytes()).hexdigest()[:16]
-
-
 def period_label(kind, key):
     if re.fullmatch(DAY, key):
         d = datetime.strptime(key, '%Y-%m-%d')
@@ -409,8 +423,9 @@ def sort_date(key):
 
 # ---------- rendering ----------
 def markdown(text):
-    from markdown_it import MarkdownIt
-    return MarkdownIt('commonmark', {'html': False, 'linkify': False, 'typographer': False}).enable(['table', 'strikethrough']).render(text)
+    from report_figures import markdown_parser, normalize_emphasis
+
+    return markdown_parser().render(normalize_emphasis(text))
 
 
 def mask_text(html_text):
@@ -453,6 +468,8 @@ def decorate(body):
 
 def split_title(text):
     """(title from the first '# ' line, markdown without it, lede = the first quote or paragraph)."""
+    from report_figures import inline_text
+
     lines = text.splitlines()
     title, rest = '', lines
     for i, line in enumerate(lines):
@@ -466,8 +483,7 @@ def split_title(text):
             lede = re.sub(r'^>\s?', '', block, flags=re.M)
             break
     lede = re.sub(r'^\[![^\]]+\][ \t]*', '', lede.strip())  # a callout as the opening quote: its text, not the marker
-    lede = re.sub(r'[*_`]|\[([^\]]*)\]\([^)]*\)', lambda m: m.group(1) or '', lede).strip()
-    lede = re.sub(r'==(?=\S)(.+?)(?<=\S)==', r'\1', lede)  # highlight marks are for the body; the summary is plain text
+    lede = inline_text(re.sub(r'==(?=\S)(.+?)(?<=\S)==', r'\1', lede))
     body = '\n'.join(rest).lstrip('\n')
     if body.startswith('>'):  # the opening quote is the summary the hero already shows
         body = body.split('\n\n', 1)[1] if '\n\n' in body else ''
@@ -551,26 +567,30 @@ def blocks(md, key, out_dir):
     return FENCE.sub(one, md), made
 
 
-def render(kind, key, path, url='', out_dir=None):
+def render(kind, key, path, url='', out_dir=None, *, snapshot=None):
     """(html, meta) of one report. meta: title, summary, text (plain, for search), toc. `out_dir` is where archify
     diagrams are written beside the page (None: diagrams are only named)."""
     import report_figures as F
     spec = BY_KEY[kind]
-    text = Path(path).read_text(encoding='utf-8', errors='replace')
+    path = Path(path)
+    text, raw_extra = snapshot if snapshot is not None else read_source(path)[0]
+    if kind == 'journal':
+        from journal_trade_results import without_markers
+
+        text = without_markers(text)
     title, rest, lede = split_title(text)
     rest, figures = blocks(rest, key, out_dir)
     extra = {}
-    sibling = Path(path).with_suffix('.json')
-    if sibling.exists():
+    if raw_extra:
         try:
-            extra = json.loads(sibling.read_text(encoding='utf-8'))
-        except ValueError:
+            extra = json.loads(raw_extra)
+        except (ValueError, UnicodeError):
             extra = {}
     extra = extra if isinstance(extra, dict) else {}
-    html_body = markdown(rest)
+    html_body = F.markdown_parser().render(F.format_report_markdown(rest))
     figures_out = source_figures(html_body)
     public = lambda v: public_text(v, figures_out)  # noqa: E731
-    summary = public(str(extra.get('summary') or lede or '').strip())
+    summary = public(F.inline_text(str(extra['summary'])) if extra.get('summary') else lede)
     listed = lambda name: extra.get(name) if isinstance(extra.get(name), list) else []  # noqa: E731 - a string is not a list of items
     extra = {'top_issues': [{k: public(v) for k, v in i.items()} for i in listed('top_issues') if isinstance(i, dict) and i.get('title')],
              'watch_next': [public(w) for w in listed('watch_next') if isinstance(w, (str, int, float))],
@@ -584,7 +604,7 @@ def render(kind, key, path, url='', out_dir=None):
     body = F.table_charts(F.marks(F.callouts(hide_outside_links(hide_sources(hide_live(body)), figures_out))))  # hidden before the bars are drawn from the table
     for token, html_figure in figures.items():
         body = body.replace(f'<p>{token}</p>', html_figure)
-    title = public(title or f"{spec['name']} · {period_label(kind, key)}")
+    title = public(F.inline_text(title) if title else f"{spec['name']} · {period_label(kind, key)}")
     page = environment().get_template(spec['template']).render(
         title=title, description=summary or title, summary=summary, body=body, toc=toc, extra=extra, url=url,
         kind_name=spec['name'], period_label=period_label(kind, key), channel_label=CHANNELS[spec['channel']],
@@ -602,6 +622,8 @@ def page_path(kind, key):
 
 def check(html_text):
     """Problems with a generated page ([] when it passes): head tags, structure, privacy."""
+    from report_figures import has_literal_emphasis
+
     issues = []
     for need, why in (('<html lang="ko">', 'lang 속성'), ('name="viewport"', 'viewport'), ('name="description"', 'description'),
                       ('<title>', 'title'), ('name="robots" content="noindex', 'noindex'), ('id="main"', '본문 랜드마크'),
@@ -619,6 +641,8 @@ def check(html_text):
         issues.append('토큰·웹훅 주소가 들어 있음')
     if len(re.findall(r'<h1', html_text)) != 1:
         issues.append('h1은 하나여야 함')
+    if has_literal_emphasis(html_text):
+        issues.append('본문에 굵게 표시하는 마크다운 기호가 남아 있음')
     if re.search(r'<script(?![^>]*src=)', html_text) and 'index.js' not in html_text:
         issues.append('인라인 스크립트가 있음')
     return issues
@@ -656,28 +680,68 @@ def build_index(con, site=None):
     write_text(site / 'index.html', page)
 
 
+def read_source(path):
+    body = path.read_bytes()
+    try:
+        extra = path.with_suffix('.json').read_bytes()
+    except FileNotFoundError:
+        extra = None
+    md_hash = hashlib.sha1(body).hexdigest()[:16]
+    digest = md_hash + (hashlib.sha1(extra).hexdigest()[:16] if extra is not None else '')
+    return (body.decode('utf-8-sig', errors='replace').replace('\r\n', '\n'), extra), digest
+
+
+def _source_revision(path):
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=256)
+def _cached_source(path, markdown_revision, json_revision):
+    return read_source(path)
+
+
 def generate(kind, key, path, con, cfg=None, site=None, force=False):
     """Write one page if it is new or its source changed (or `force`). Returns the record id."""
+    import report_quality
+
+    path = Path(path)
     site = Path(site or SITE)
     cfg = cfg or settings()
     report_id = f'{kind}:{key}'
-    row = con.execute('SELECT * FROM reports WHERE id=?', (report_id,)).fetchone()
-    digest = file_hash(path) + (file_hash(Path(path).with_suffix('.json')) if Path(path).with_suffix('.json').exists() else '')
+    row = con.execute('SELECT source_hash, url, send_status FROM reports WHERE id=?', (report_id,)).fetchone()
     rel = page_path(kind, key)
     url = cfg['url'] + rel if cfg.get('url') else ''
-    if row and row['source_hash'] == digest and (row['url'] or '') == url and not force:
-        return report_id  # a failed source is not retried every pass: it waits for an edit or 'force'
     if not row:
         con.execute('INSERT INTO reports (id, kind, key, channel, source, created_at, send_status) VALUES (?,?,?,?,?,?,?)',
                     (report_id, kind, key, BY_KEY[kind]['channel'], str(path), now_iso(), 'pending'))
+    digest = None
     try:
-        page, meta = render(kind, key, path, url, out_dir=site / Path(rel).parent)
-        issues = check(page)
-        if issues:
-            raise ValueError('검사 실패: ' + ', '.join(issues))
-        out = site / rel
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(page, encoding='utf-8')
+        (text, extra), digest = (read_source(path) if force else
+                                 _cached_source(path, _source_revision(path), _source_revision(path.with_suffix('.json'))))
+        if row and row['source_hash'] == digest and (row['url'] or '') == url and not force:
+            return report_id  # the same draft or failure waits for an edit
+        text = report_quality.prepare(kind, key, text)
+        if problems := report_quality.check_source(kind, key, text, extra=extra):
+            reason = clean_error('원본 검사: ' + ' / '.join(problems))
+            send_status = row['send_status'] if row and row['send_status'] in ('sent', 'sent_text', 'skipped') else 'draft'
+            update(con, report_id, gen_status='draft', gen_error=reason, generated_at=now_iso(),
+                   send_status=send_status, source=str(path), source_hash=digest, url=url)
+            event(con, report_id, 'generate', False, reason)
+            return report_id
+        with TemporaryDirectory(prefix='report-render-') as temp:
+            stage = Path(temp)
+            page, meta = render(kind, key, path, url, out_dir=stage, snapshot=(text, extra))
+            if issues := check(page):
+                raise ValueError('검사 실패: ' + ', '.join(issues))
+            out = site / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            for asset in stage.glob(f'{key}.d*.html'):
+                write_text(out.parent / asset.name, asset.read_text(encoding='utf-8'))
+            write_text(out, page)
     except Exception as exc:  # noqa: BLE001 - the reason is shown on the dashboard
         update(con, report_id, gen_status='failed', gen_error=clean_error(f'{type(exc).__name__}: {exc}'), generated_at=now_iso(),
                source=str(path), source_hash=digest, url=url)
@@ -890,6 +954,8 @@ def send(con, report_id, urls, sender=None, live=page_live, require_live=True, n
         late = now - published >= timedelta(minutes=LIVE_WAIT_MIN)  # user 2026-11-18: never the text instead, keep waiting for the link
         update(con, report_id, send_status='waiting_live',
                send_error=f'Pages 주소가 {LIVE_WAIT_MIN}분 넘게 열리지 않음(링크가 열리면 보냄)' if late else None)
+        con.execute('INSERT INTO live_checks (report_id, checked_at) VALUES (?, ?) '
+                    'ON CONFLICT(report_id) DO UPDATE SET checked_at=excluded.checked_at', (report_id, now_iso()))
         return 'waiting'
     # each destination once: one that already took this link (an earlier partial pass) is not sent again
     done = {d for (d,) in con.execute("SELECT detail FROM events WHERE report_id=? AND action='send' AND ok=1", (report_id,))}
@@ -929,20 +995,15 @@ def test_send(urls, con, sender=None):
 
 # ---------- the watcher's pass ----------
 def unfinished(kind, key, source):
-    """The writer's own template problems with a report's source ([] when it passes; reports without a template check
-    are written once, after their writer's check). Review 4 (2026-11-19): the journal is filled in place, and a pass
-    between the writer's edits linked the skeleton ('작성 전 — 자동 요약입니다…') to Discord."""
-    if kind not in ('journal', 'journal-period', 'premarket'):
-        return []
+    """Recheck a pending link against the same writing rules before sending."""
+    import report_quality
+
     try:
-        text = Path(source).read_text(encoding='utf-8')
-    except (OSError, TypeError):
+        (text, extra), _ = read_source(Path(source))
+        text = report_quality.prepare(kind, key, text)
+        return report_quality.check_source(kind, key, text, extra=extra)
+    except (OSError, TypeError, ValueError):
         return ['원본 파일을 읽지 못함']
-    if kind == 'premarket':
-        import premarket_template
-        return premarket_template.check(text, written=True, day=key)
-    import journal_template
-    return journal_template.check(text, 'day' if kind == 'journal' else 'period', written=True)
 
 
 def cycle(urls, cfg=None, sender=None, live=page_live, db=None, site=None, runtime=None, api=None):
@@ -955,8 +1016,11 @@ def cycle(urls, cfg=None, sender=None, live=page_live, db=None, site=None, runti
         results = {}
         # user 2026-11-18: no report goes to Discord as plain text. Until Pages is deployed (push off, repo or token
         # missing, a failing push) reports stay 'pending' and go out as links once their page is published and opens.
-        for row in con.execute("SELECT id, kind, key, source FROM reports WHERE gen_status='ok' AND publish_status='ok' "
-                               "AND send_status IN ('pending','waiting_live')").fetchall():
+        cutoff = (datetime.now(KST) - timedelta(minutes=LIVE_CHECK_INTERVAL_MIN)).isoformat(timespec='seconds')
+        for row in con.execute("SELECT id, kind, key, source FROM reports r WHERE gen_status='ok' AND publish_status='ok' "
+                               "AND (send_status='pending' OR (send_status='waiting_live' AND NOT EXISTS "
+                               "(SELECT 1 FROM live_checks c WHERE c.report_id=r.id AND c.checked_at>?)))",
+                               (cutoff,)).fetchall():
             problems = unfinished(row['kind'], row['key'], row['source'])
             if problems:  # a draft waits for the source to change (generate puts it back to 'pending')
                 update(con, row['id'], send_status='draft', send_error=f'작성 중: {problems[0]}')
@@ -971,12 +1035,18 @@ def requeue(con, urls, now=None):
     at most 5 tries) and a webhook that was missing but is set now. A 4xx rejection waits for a manual resend."""
     import discord_notify as dn
     now = now or datetime.now(KST)
-    for row in con.execute("SELECT * FROM reports WHERE send_status='failed' AND gen_status='ok'").fetchall():
+    rows = con.execute("""SELECT id, channel, send_error, send_attempts,
+                             (SELECT max(time) FROM events WHERE report_id=r.id AND action='send') AS last_send
+                          FROM reports r WHERE send_status='failed' AND gen_status='ok'""").fetchall()
+    for row in rows:
         error, tries = row['send_error'] or '', row['send_attempts'] or 0
-        last = con.execute("SELECT max(time) FROM events WHERE report_id=? AND action='send'", (row['id'],)).fetchone()[0]
+        last = row['last_send']
         quiet = not last or now - datetime.fromisoformat(last) >= timedelta(minutes=RETRY_SEND_MIN)
-        webhook_back = '미설정' in error and dn.as_targets(urls.get(row['channel']))
-        if webhook_back or ('연결 실패' in error and tries < RETRY_SEND_MAX and quiet):
+        targets = dn.as_targets(urls.get(row['channel']))
+        webhook_back = '미설정' in error and targets
+        transient = ('연결 실패' in error and tries < RETRY_SEND_MAX and quiet
+                     and not any(dn.destination_waiting(address) for _, address in targets))
+        if webhook_back or transient:
             update(con, row['id'], send_status='pending', send_error=None)
             event(con, row['id'], 'requeue', True, '자동 재시도 대기열로 되돌림(' + ('웹훅 설정됨' if webhook_back else f'{tries}회 실패 뒤 {RETRY_SEND_MIN}분') + ')')
 

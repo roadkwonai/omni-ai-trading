@@ -141,6 +141,9 @@ def _execute(adapter, guard, credentials, op, fields, *, replacement_of=None, pr
         guard.mark_send_attempted(fingerprint)
         raise LiveOrderBlocked('live kill switch active after reserve; reconcile intent')
     def pre_send_check():
+        from src.tools.nh_buy_pause import buy_paused
+        if op == 'krstockOrderCashBuy' and buy_paused(symbol):
+            return False
         if op != 'krstockOrderCancel':
             verify_order_market(op, symbol, fields.get('orr_pr'), datetime.now(KST),
                                 snapshots['quote'], snapshots['previous_quote'])

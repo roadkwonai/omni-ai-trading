@@ -447,6 +447,13 @@ def build(day, days=10):
     except Exception:  # the vibe book is optional context
         vibe = []
     gates = Counter(e.get('reason') for e in events if e.get('event') == 'v2_entry_gate')
+    inverse_review = None
+    if any(e.get('observation_only_symbols') == ['114800'] for e in events):
+        from inverse_observation import day_review
+        try:
+            inverse_review = day_review(root / 'trading-ledger.sqlite3', day)
+        except (OSError, sqlite3.Error):
+            inverse_review = {'status': 'ledger_unavailable'}
     review = None
     try:
         from research_store import history as research_history
@@ -466,6 +473,7 @@ def build(day, days=10):
         'late_entries_after_1400': [f"{t['symbol']} {t['open']} {t['pnl']:+,}" for t in trips if t['open'] >= '14:00:00'],
         'undersized_buys': undersized_buys(buys, tranche, events),
         'entry_gates': dict(gates.most_common()),
+        'inverse_observation': inverse_review,
         'restriction_blocks': {k: v for k, v in counts(events, day).items() if v},
         'guard': guard_usage(day, events),
         'health': runner_health(events, root, day),

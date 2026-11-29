@@ -3,8 +3,9 @@ happened to each one: browse every generated page (search, kind, year/month/day)
 resend a failed one with the stored reason. Reads scripts/report_pages.py records; buttons call its retry()."""
 from __future__ import annotations
 
+from base64 import b64encode
 from datetime import date
-from pathlib import Path
+import re
 
 import pandas as pd
 import streamlit as st
@@ -18,7 +19,17 @@ ACTIONS = {'generate': 'HTML 생성', 'publish': 'Pages 게시', 'send': 'Discor
 
 @st.cache_data(ttl=20, show_spinner=False)
 def load():
-    return rp.records(), rp.history(limit=3000)
+    return rp.records()
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def load_history():
+    return rp.history(limit=3000)
+
+
+def _clear_records():
+    load.clear()
+    load_history.clear()
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -64,15 +75,30 @@ def filtered(frame, query, kinds, year, month, day):
 
 
 def preview(row):
-    """The local page with its stylesheet inlined (the iframe cannot follow ../../assets)."""
+    """Inline the generated page's local assets for the preview iframe."""
     path = rp.SITE / (row['html_path'] or '')
+    assets = rp.SITE / 'assets'
     try:
         page = path.read_text(encoding='utf-8')
-        css = (rp.SITE / 'assets' / 'report.css').read_text(encoding='utf-8')
+        css = (assets / 'report.css').read_text(encoding='utf-8')
     except OSError:
         return None
-    import re
-    return re.sub(r'<link rel="stylesheet" href="[^"]*report\.css[^"]*">', lambda _: f'<style>{css}</style>', page)
+    page = re.sub(r'<link rel="stylesheet" href="[^"]*report\.css[^"]*">', lambda _: f'<style>{css}</style>', page)
+    page = re.sub(r'<link rel="(?:preconnect|stylesheet)" href="https://cdn\.jsdelivr\.net[^\"]*"[^>]*>', '', page)
+    try:
+        theme = (assets / 'theme.js').read_text(encoding='utf-8')
+    except OSError:
+        theme = ''
+    page = re.sub(r'<script src="(?:\.\./)*assets/theme\.js[^\"]*"></script>', lambda _: f'<script>{theme}</script>', page)
+
+    def embedded_image(match):
+        try:
+            encoded = b64encode((assets / match['name']).read_bytes()).decode('ascii')
+        except OSError:
+            return ''
+        return f'{match[1]}="data:image/png;base64,{encoded}"'
+
+    return re.sub(r'(src|href)="(?:\.\./)*assets/(?P<name>logo\.png|favicon\.png)"', embedded_image, page)
 
 
 def detail(row, settings):
@@ -93,27 +119,32 @@ def detail(row, settings):
         if a.button('다시 생성', icon=':material/refresh:', key=f"rp_gen_{row['id']}", width='stretch',
                     help='원본 .md·.json에서 HTML을 다시 만들고 목록 페이지를 갱신합니다.'):
             st.toast(f"다시 생성: {rp.retry('generate', row['id'])}")
-            load.clear()
+            _clear_records()
             st.rerun()
         if b.button('다시 게시', icon=':material/cloud_upload:', key=f"rp_pub_{row['id']}", width='stretch',
                     disabled=bool(settings['missing']), help='사이트를 커밋하고 REPORT_PAGES_PUSH=on이면 GitHub Pages로 푸시합니다.'):
             st.toast(f"다시 게시: {rp.retry('publish', row['id'])}")
-            load.clear()
+            _clear_records()
             st.rerun()
         if c.button('다시 발송', icon=':material/send:', key=f"rp_send_{row['id']}", width='stretch',
-                    disabled=settings['ready'] and row['publish_status'] != 'ok' or row['gen_status'] != 'ok',
-                    help='Pages가 켜져 있으면 게시된 페이지 링크를, 꺼져 있으면 리포트 본문을 Discord에 다시 보냅니다.'):
+                    disabled=row['publish_status'] != 'ok' or row['gen_status'] != 'ok',
+                    help='Pages에서 열리는 링크를 확인한 뒤 설정된 발송처로 다시 보냅니다.'):
             st.toast(f"다시 발송: {rp.retry('send', row['id'])}")
-            load.clear()
+            _clear_records()
             st.rerun()
         if row['url'] and row['publish_status'] == 'ok':
             d.link_button('Pages에서 열기', row['url'], icon=':material/open_in_new:', width='stretch')
         else:
             d.button('Pages에서 열기', icon=':material/open_in_new:', disabled=True, key=f"rp_open_{row['id']}", width='stretch',
                      help='아직 게시되지 않았습니다. 아래 미리보기로 확인하세요.')
-        if row['gen_status'] == 'ok' and (page := preview(row)):
-            with st.expander('HTML 미리보기', icon=':material/visibility:'):
-                st.components.v1.html(page, height=820, scrolling=True)
+        if row['gen_status'] == 'ok':
+            panel = st.expander('HTML 미리보기', icon=':material/visibility:', key=f"rp_preview_{row['id']}", on_change='rerun')
+            if panel.open:
+                if page := preview(row):
+                    with panel:
+                        st.components.v1.html(page, height=820, scrolling=True)
+                else:
+                    panel.caption('저장된 HTML을 읽을 수 없습니다.')
 
 
 def schedule_rows(records):
@@ -130,12 +161,15 @@ def schedule_rows(records):
 
 def render(runtime):
     settings = pages_settings()
-    records, events = load()
+    if linked_report := st.query_params.pop('report', None):
+        st.session_state['rp_linked_report'] = linked_report
     head, refresh = st.columns([5, 1], vertical_alignment='bottom')
     head.subheader('리포트 발행')
     if refresh.button('새로고침', icon=':material/refresh:', width='stretch', key='rp_refresh'):
-        load.clear()
+        _clear_records()
         pages_settings.clear()
+        settings = pages_settings()
+    records = load()
     st.caption('리포트(.md)가 생기거나 바뀌면 디스코드 알림 서비스(30초 주기)가 HTML을 만들고 → GitHub Pages에 올린 뒤 → 페이지가 열리는 것을 확인하고 '
                'Discord에 제목·요약·링크를 보냅니다. 체결·주문 계획·NAV 같은 짧은 매매 알림은 지금처럼 텍스트로 바로 갑니다.')
     failures = [r for r in records if 'failed' in (r['gen_status'], r['publish_status'], r['send_status'])]
@@ -152,50 +186,73 @@ def render(runtime):
                   '그 전에는 HTML을 로컬에서만 만들고 아래 미리보기로 봅니다. GitHub Pages는 공개 주소라 링크를 아는 사람은 볼 수 있습니다(검색 노출은 막음).',
                 icon=':material/info:')
 
-    browse, history_tab, plan_tab = st.tabs(['리포트 목록', '발송·작업 이력', '발행 대상·일정'])
-    with browse:
-        frame = table(records)
-        years = sorted({d[:4] for d in frame['날짜']}, reverse=True) if not frame.empty else []
-        q, k = st.columns([2, 2])
-        query = q.text_input('검색어', placeholder='제목·요약·본문', key='rp_q')
-        kinds = k.multiselect('종류', [s['name'] for s in rp.REPORTS], key='rp_kinds', placeholder='모든 종류')
-        y, m, d = st.columns(3)
-        year = y.selectbox('연도', ['전체', *years], key='rp_year')
-        month = m.selectbox('월', ['전체', *[str(i) for i in range(1, 13)]], key='rp_month', format_func=lambda v: v if v == '전체' else f'{v}월')
-        day = d.date_input('날짜', value=None, key='rp_day', min_value=date(2026, 1, 1), format='YYYY-MM-DD')
-        shown = filtered(frame, query, kinds, year, month, day)
-        st.caption(f'{len(shown)}개 / 전체 {len(frame)}개 · 행을 고르면 아래에 상태·실패 사유·다시 생성/게시/발송·미리보기가 나옵니다.')
-        if shown.empty:
-            st.caption('조건에 맞는 리포트가 없습니다.')
-            return_row = None
-        else:
-            picked = st.dataframe(shown.drop(columns=['검색', 'id']), hide_index=True, width='stretch', key='rp_table', on_select='rerun',
-                                  selection_mode='single-row', alt='HTML 리포트 목록',
-                                  column_config={'링크': st.column_config.LinkColumn('링크', display_text='열기'),
-                                                 '제목': st.column_config.TextColumn(width='large'), '사유': st.column_config.TextColumn(width='medium')})
-            rows = picked.selection.rows if picked and picked.selection else []
-            return_row = shown.iloc[rows[0]]['id'] if rows else None
-        if return_row:
-            detail(next(r for r in records if r['id'] == return_row), settings)
+    for key in ('rp_q', 'rp_kinds', 'rp_year', 'rp_month', 'rp_day', 'rp_hist'):
+        if key in st.session_state:
+            st.session_state[key] = st.session_state[key]
+    browse, history_tab, plan_tab = st.tabs(['리포트 목록', '발송·작업 이력', '발행 대상·일정'],
+                                            key='rp_section', on_change='rerun')
+    if browse.open:
+        with browse:
+            browse_reports(records, settings)
+    if history_tab.open:
+        with history_tab:
+            show_history()
+    if plan_tab.open:
+        with plan_tab:
+            show_plan(records, settings)
 
-    with history_tab:
-        kind = st.segmented_control('보기', ['Discord 발송', '실패만', '전체 작업'], default='Discord 발송', key='rp_hist') or 'Discord 발송'
-        rows = [e for e in events if (kind == '전체 작업') or (kind == '실패만' and not e['ok'])
-                or (kind == 'Discord 발송' and e['action'] in ('send', 'send_test'))]
-        if rows:
-            st.dataframe([{'시각': e['time'][5:19].replace('T', ' '), '리포트': e['title'] or e['report_id'], '작업': ACTIONS.get(e['action'], e['action']),
-                           '결과': '성공' if e['ok'] else '실패', '내용': e['detail']} for e in rows],
-                         hide_index=True, width='stretch', alt='리포트 발송·작업 이력',
-                         column_config={'내용': st.column_config.TextColumn(width='large')})
-            st.caption('최근 3,000건. 실패한 리포트는 "리포트 목록"에서 골라 다시 생성·게시·발송할 수 있습니다. 내용에는 토큰·웹훅 주소·긴 숫자를 남기지 않습니다.')
-        else:
-            st.caption('기록이 없습니다.')
 
-    with plan_tab:
-        st.markdown('##### HTML로 만들어 링크를 보내는 리포트')
-        st.dataframe(schedule_rows(records), hide_index=True, width='stretch', alt='HTML 발행 대상과 일정')
-        st.markdown('##### HTML로 만들지 않는 것')
-        st.dataframe([{'항목': n['name'], 'Discord': n['channel'], '처리': n['how'], '이유': n['why']} for n in rp.NOT_PUBLISHED],
-                     hide_index=True, width='stretch', alt='HTML 대상이 아닌 알림')
-        st.caption(f"Pages: {settings['url'] or '주소 미정(REPORT_PAGES_REPO 설정 뒤 자동)'} · 브랜치 {settings['branch']} · 사이트 폴더 {rp.SITE} · "
-                   f"기록 {rp.DB} · 페이지가 {rp.LIVE_WAIT_MIN}분 넘게 열리지 않으면 발송 실패로 남깁니다.")
+def browse_reports(records, settings):
+    frame = table(records)
+    years = sorted({d[:4] for d in frame['날짜']}, reverse=True) if not frame.empty else []
+    q, k = st.columns([2, 2])
+    query = q.text_input('검색어', placeholder='제목·요약·본문', key='rp_q')
+    kinds = k.multiselect('종류', [s['name'] for s in rp.REPORTS], key='rp_kinds', placeholder='모든 종류')
+    y, m, d = st.columns(3)
+    year = y.selectbox('연도', ['전체', *years], key='rp_year')
+    month = m.selectbox('월', ['전체', *[str(i) for i in range(1, 13)]], key='rp_month', format_func=lambda v: v if v == '전체' else f'{v}월')
+    day = d.date_input('날짜', value=None, key='rp_day', min_value=date(2026, 1, 1), format='YYYY-MM-DD')
+    shown = filtered(frame, query, kinds, year, month, day)
+    st.caption(f'{len(shown)}개 / 전체 {len(frame)}개 · 행을 고르면 아래에 상태·실패 사유·다시 생성/게시/발송·미리보기가 나옵니다.')
+    if shown.empty:
+        st.caption('조건에 맞는 리포트가 없습니다.')
+    else:
+        picked = st.dataframe(shown.drop(columns=['검색', 'id']), hide_index=True, width='stretch', key='rp_table', on_select='rerun',
+                              selection_mode='single-row', alt='HTML 리포트 목록',
+                              column_config={'링크': st.column_config.LinkColumn('링크', display_text='열기'),
+                                             '제목': st.column_config.TextColumn(width='large'), '사유': st.column_config.TextColumn(width='medium')})
+        rows = picked.selection.rows if picked and picked.selection else []
+        if rows and rows[0] < len(shown):
+            st.session_state['rp_selected_report'] = shown.iloc[rows[0]]['id']
+    report_id = st.session_state.get('rp_selected_report')
+    if shown.empty or report_id not in shown['id'].values:
+        report_id = st.session_state.get('rp_linked_report')
+    selected = next((r for r in records if r['id'] == report_id), None)
+    if selected:
+        detail(selected, settings)
+
+
+def show_history():
+    events = load_history()
+    kind = st.segmented_control('보기', ['Discord 발송', '실패만', '전체 작업'], default='Discord 발송', key='rp_hist') or 'Discord 발송'
+    rows = [e for e in events if (kind == '전체 작업') or (kind == '실패만' and not e['ok'])
+            or (kind == 'Discord 발송' and e['action'] in ('send', 'send_test'))]
+    if rows:
+        st.dataframe([{'시각': e['time'][5:19].replace('T', ' '), '리포트': e['title'] or e['report_id'], '작업': ACTIONS.get(e['action'], e['action']),
+                       '결과': '성공' if e['ok'] else '실패', '내용': e['detail']} for e in rows],
+                     hide_index=True, width='stretch', alt='리포트 발송·작업 이력',
+                     column_config={'내용': st.column_config.TextColumn(width='large')})
+        st.caption('최근 3,000건. 실패한 리포트는 "리포트 목록"에서 골라 다시 생성·게시·발송할 수 있습니다. 내용에는 토큰·웹훅 주소·긴 숫자를 남기지 않습니다.')
+    else:
+        st.caption('기록이 없습니다.')
+
+
+def show_plan(records, settings):
+    st.markdown('##### HTML로 만들어 링크를 보내는 리포트')
+    st.dataframe(schedule_rows(records), hide_index=True, width='stretch', alt='HTML 발행 대상과 일정')
+    st.markdown('##### HTML로 만들지 않는 것')
+    st.dataframe([{'항목': n['name'], 'Discord': n['channel'], '처리': n['how'], '이유': n['why']} for n in rp.NOT_PUBLISHED],
+                 hide_index=True, width='stretch', alt='HTML 대상이 아닌 알림')
+    st.caption(f"Pages: {settings['url'] or '주소 미정(REPORT_PAGES_REPO 설정 뒤 자동)'} · 브랜치 {settings['branch']} · 사이트 폴더 {rp.SITE} · "
+               f"기록 {rp.DB} · 페이지가 열릴 때까지 문서별 {rp.LIVE_CHECK_INTERVAL_MIN}분 간격으로 확인합니다. "
+               f"{rp.LIVE_WAIT_MIN}분이 넘으면 대기 사유를 표시합니다.")

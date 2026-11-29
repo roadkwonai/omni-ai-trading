@@ -361,6 +361,21 @@ def test_live_quick_buy_accepts_an_amount_and_retains_quantity_selection():
     assert unavailable.button(key='qs_buy_114800').disabled
 
 
+def test_inverse_buy_pause_is_visible_and_only_blocks_inverse_buys(tmp_path, monkeypatch):
+    monkeypatch.setenv('VIBE_TRADING_HOME', str(tmp_path))
+    marker = tmp_path / 'nhplug' / 'PAUSE_BUY_114800'
+    marker.parent.mkdir()
+    marker.touch()
+    ui = AppTest.from_function(_quick_sell_page, args=(True, True, True)).run()
+    ui.number_input(key='qs_buy_amount_114800').set_value(50_000).run()
+    assert ui.button(key='qs_buy_114800').disabled
+    assert any('인버스 매수 보류' in item.value for item in ui.caption)
+    assert not ui.button(key='qs_sell_114800').disabled
+    assert not ui.button(key='qs_sellall_114800').disabled
+    ui.radio(key='qs_buy_unit_005930').set_value('수량').run()
+    assert not ui.button(key='qs_buy_005930').disabled
+
+
 def test_live_buy_amount_request_keeps_legacy_quantity_and_submission_day(tmp_path):
     from nh_live_follow import manual_buy_requests
 
@@ -1562,7 +1577,7 @@ def test_desk_sale_button_selects_profit_chart():
     with patch('src.config.loader.load_agent_config', return_value=configs), \
          patch('src.tools.mcp.MCPServerAdapter', side_effect=[Adapter(), Adapter()] * 10), \
          patch.object(trading_positions, 'snapshot', return_value=states), \
-         patch.object(app, 'stock_names', return_value={'347850': '디앤디파마텍'}), \
+         patch('stock_names.load', return_value={'347850': '디앤디파마텍'}), \
          patch.object(app, 'period_bars', return_value=[]), \
          patch.object(app, 'investor_panel'):
         ui = app_test('트레이딩 현황').run()
@@ -1571,7 +1586,8 @@ def test_desk_sale_button_selects_profit_chart():
         assert not ui.exception
         assert '347850' in ui.selectbox(key='paper_desk_chart_symbol').value
         assert ui.session_state['etf_desk_tab'] == 'Jev 판단 근거'
-        assert any('디앤디파마텍 · Jev 판단 상세' in row.value for row in ui.markdown)
+        assert any('디앤디파마텍 · Jev 판단 상세' in row.value for row in ui.markdown), [
+            row.value for row in ui.markdown if '판단 상세' in row.value]
         assert not any(metric.label == '정규 판단에서 선택한 후보' for metric in ui.metric)
 
 

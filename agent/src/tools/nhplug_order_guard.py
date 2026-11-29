@@ -228,6 +228,9 @@ class NHOrderGuard:
         symbol = fields.get('iem_cd')
         if not isinstance(symbol, str) or not re.fullmatch(r'[0-9][0-9A-Z]{5}', symbol):  # KRX codes may carry a letter since 2024
             raise NHOrderBlocked('A six-digit domestic symbol is required')
+        from src.tools.nh_buy_pause import buy_paused
+        if op == 'krstockOrderCashBuy' and buy_paused(symbol):
+            raise NHOrderBlocked('symbol buy paused by operator')
         cancel = op == 'krstockOrderCancel'
         if not cancel:
             self.check_owner()

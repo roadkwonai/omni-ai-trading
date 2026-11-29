@@ -172,6 +172,39 @@ def test_signal_expiring_during_client_connection_aborts_without_transport(tmp_p
     assert adapter(next_broker).call_tool('call_api', BUY, order_intent_id='b' * 32)['status'] == 'ok'
 
 
+def test_inverse_pause_activated_during_connection_aborts_before_transport(tmp_path):
+    import sqlite3
+    from src.tools.nh_buy_pause import pause_path
+    class BrokerPausesDuringConnect(Broker):
+        async def __aenter__(self):
+            pause_path().parent.mkdir(parents=True, exist_ok=True)
+            pause_path().touch()
+            return self
+    broker = BrokerPausesDuringConnect(result({'Output_0': {'mkt_orr_no': 42}}))
+    order = {**BUY, 'input': {**BUY['input'], 'iem_cd': '114800'}}
+    response = adapter(broker).call_tool('call_api', order, order_intent_id='a' * 32,
+                                        pre_reserve_check=lambda: True, pre_send_check=lambda: True,
+                                        order_guard_deadline_ms=2000000000000)
+    assert response['order_safety']['state'] == 'aborted_no_send'
+    assert broker.sent == []
+    with sqlite3.connect(tmp_path / 'nhplug' / 'orders.sqlite3') as db:
+        assert db.execute('select count(*) from pre_send_aborts').fetchone() == (1,)
+
+
+def test_manual_paper_inverse_pause_is_checked_after_connection(tmp_path):
+    from src.tools.nh_buy_pause import pause_path
+    class BrokerPausesDuringConnect(Broker):
+        async def __aenter__(self):
+            pause_path().parent.mkdir(parents=True, exist_ok=True)
+            pause_path().touch()
+            return self
+    broker = BrokerPausesDuringConnect(result({'Output_0': {'mkt_orr_no': 42}}))
+    order = {**BUY, 'input': {**BUY['input'], 'iem_cd': '114800'}}
+    response = adapter(broker).call_tool('call_api', order)
+    assert response['order_safety']['state'] == 'aborted_no_send'
+    assert broker.sent == []
+
+
 def test_signal_expiring_during_buy_preflight_never_reserves_or_sends(monkeypatch, tmp_path):
     clock = [59]
     def slow_preflight(*args):

@@ -971,10 +971,14 @@ def _step(reader, account, credentials, record, *, execute_orders, root, now, ke
             quotes = {}  # Jev took seconds (up to 45): every order of this cycle reads a fresh quote (review 3 M4)
 
     today = now.strftime('%Y-%m-%d')
+    from src.tools.nh_buy_pause import buy_paused as symbol_buy_paused
     can_buy, mirrored, basis = {}, {}, {}  # shares each code may buy now; the mirror's own part of that
     chase = Decimal(str(rules['chase_pct'])) / 100
     for code, shares in target.items():
         have, pos = owned.get(code, 0), (book or {}).get(code)
+        if shares > have and symbol_buy_paused(code):
+            info.setdefault('symbol_buy_paused', []).append(code)
+            continue
         if shares <= have:
             continue
         hand_held, waiting = max(manual['offsets'].get(code, 0), 0), manual['left'].get(code, 0)

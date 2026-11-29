@@ -145,7 +145,8 @@ def test_market_shows_summary_and_indicators_together_without_selection():
                for code, name in market_context.INDICES.items()}
     data = {'time': '2026-11-16T08:23:00+09:00', 'indices': indices,
             'themes': {'groups': [{'group': '반도체', 'change_pct': 1.0}],
-                       'top': [{'name': '반도체', 'change_pct': 1.0, 'rise': 2, 'fall': 1}]},
+                       'top': [{'name': '반도체', 'change_pct': 1.0, 'rise': 2, 'fall': 1}],
+                       'bottom': [{'name': '금융', 'change_pct': 0.1, 'rise': 1, 'fall': 0}]},
             'global': {'나스닥100': {'date': '2026-11-13', 'price': 100, 'change_pct': 0.5}}}
     with patch.object(market_context, 'load', return_value=data), patch.object(premarket, 'load', return_value=None):
         result = AppTest.from_function(_market).run()
@@ -155,7 +156,11 @@ def test_market_shows_summary_and_indicators_together_without_selection():
                                            '시장 자료 수집', '국내 지수·수급', '테마 강세·약세', '해외 지표'))
     assert sum('집계 대기' in node.value for node in result.caption) == 2
     assert '### 코스피 100.00' in text and '### 코스닥 100.00' in text
-    assert any('반도체' in frame.value.to_string() for frame in result.dataframe)
+    themes = next(frame for frame in result.dataframe if frame.proto.alt == '강세·약세 테마')
+    assert themes.value['테마'].tolist() == ['반도체', '금융']
+    styles = themes.proto.arrow_data.styler.styles
+    assert 'row0_col0' in styles and 'row0_col2' in styles
+    assert 'row1_col0' in styles and 'row1_col2' in styles
     assert any('나스닥100' in node.value and '2026-11-13' in node.value for node in result.caption)
     assert any('100.00' in node.value and '+0.50%' in node.value for node in result.markdown)
     assert any('오늘 수집된 장전 분석이 없습니다' in node.value for node in result.info)

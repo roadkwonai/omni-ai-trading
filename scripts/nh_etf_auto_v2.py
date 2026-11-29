@@ -299,6 +299,7 @@ def _etf7_inputs(bars, news, news_required=True, *, require_etfs=True):
 
 def _etf7_decision(bars, news, *, symbol=None, avg=None, bid=None, stock_context=None):
     from etf_universe import SYMBOLS as universe, DETAILS
+    from src.tools.nh_buy_pause import buy_paused
     _etf7_inputs(bars, news)
     holding = symbol is not None
     if holding and ((symbol not in universe.values() and symbol not in bars) or type(avg) not in (int, float)
@@ -317,6 +318,7 @@ def _etf7_decision(bars, news, *, symbol=None, avg=None, bid=None, stock_context
         question = 'position_action'
         instructions = '보유 중인 모의 ETF를 유지하거나 매도할지 선택하라. 불확실하면 HOLD를 선택하라.'
     else:
+        universe = {name: code for name, code in universe.items() if not buy_paused(code)}
         choices = [{'value': 'WAIT', 'description': '관망 또는 근거 부족'}]
         choices.extend({'value': name, 'description': DETAILS[name]} for name in universe)
         question = 'action'
@@ -537,9 +539,11 @@ def _jev7_question(bars, news, question, criteria, position=None, investor=None,
 def jev7(bars, news, investor=None, candidates=None, extra_state=None):
     """candidates: extra stock choices {6-digit code: description}; each needs bars under the same code."""
     from etf_universe import SYMBOLS as universe, DETAILS
-    extra = {code: text for code, text in (candidates or {}).items() if code in bars}
+    from src.tools.nh_buy_pause import buy_paused
+    extra = {code: text for code, text in (candidates or {}).items() if code in bars and not buy_paused(code)}
     return _jev7_question(bars, news, 'candidate',
-                          {'WAIT': 'insufficient evidence or wait', **{name: DETAILS[name] for name in universe}, **extra},
+                          {'WAIT': 'insufficient evidence or wait',
+                           **{name: DETAILS[name] for name, code in universe.items() if not buy_paused(code)}, **extra},
                           investor=investor, extra_state=extra_state)
 
 

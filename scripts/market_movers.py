@@ -421,6 +421,8 @@ def wait_for_open(now, sleep=time.sleep, prepare=None):
     if now.weekday() >= 5 or now.strftime('%H:%M') >= '09:00':
         return False
     threading.Thread(target=refresh_cases, daemon=True).start()  # ~100 Yahoo reads; must never delay the open
+    from new_listings import prepare_preopen
+    threading.Thread(target=prepare_preopen, args=(ROOT, now), daemon=True).start()
     if prepare is not None:  # in its own thread: it must never delay the open
         threading.Thread(target=prepare, daemon=True).start()
     collect_context()

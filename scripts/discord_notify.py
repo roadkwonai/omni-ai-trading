@@ -17,8 +17,10 @@ failure at one never resends to another and a failed send keeps the item unsent 
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import http.client
 import json
+from math import isfinite
 import re
 import sqlite3
 import sys
@@ -542,20 +544,35 @@ def post(url, text, timeout=10):
         if exc.code == 429:
             try:
                 wait = float(json.loads(exc.read()).get('retry_after', 2))
-            except (ValueError, OSError):
+            except (TypeError, ValueError, OSError, AttributeError):
                 wait = 2.0
-            return False, min(wait, 30.0), False
+            return False, wait if isfinite(wait) and wait > 0 else 2.0, False
         return False, 0, 400 <= exc.code < 500
     except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError):  # a broken reply or webhook URL
         return False, 0, False
 
 
+_SEND_READY_AT = {}
+
+
+def destination_waiting(address):
+    key = sha256(repr(address).encode()).hexdigest()
+    return time.time() < _SEND_READY_AT.get(key, 0)
+
+
 def send_all(url, texts, sender=post, sleep=time.sleep):
     """Send every piece in order; (ok, permanent) where permanent means a non-429 4xx (do not retry forever)."""
+    if destination_waiting(url):
+        return False, False
+    key = sha256(repr(url).encode()).hexdigest()
+    _SEND_READY_AT.pop(key, None)
     for index, piece in enumerate(texts):
-        for _ in range(3):  # 429 retries
+        for attempt in range(3):
             ok, wait, permanent = sender(url, piece)
             if ok or not wait:
+                break
+            if wait > 30 or attempt == 2:
+                _SEND_READY_AT[key] = time.time() + wait
                 break
             sleep(wait)
         if not ok:
@@ -589,7 +606,8 @@ def _http(url, body, retry_after, timeout):
         return True, 0, False
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
-            return False, min(retry_after(exc), 30.0), False
+            wait = retry_after(exc)
+            return False, wait if isfinite(wait) and wait > 0 else 2.0, False
         return False, 0, 400 <= exc.code < 500
     except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError):
         return False, 0, False
@@ -751,10 +769,22 @@ def run_once(urls, dry_run=False, sender=post, sleep=time.sleep, state_path=None
         for channel, _, text in items:
             print(f'[{channel}]\n{text[:500]}\n')
         return items
-    deliver(items, state, urls, sender, sleep, save=lambda: write_json(state_path or STATE, state))
-    write_json(state_path or STATE, state)
+    for key, deadline in (state.get('destination_retry_at') or {}).items():
+        if type(deadline) in (int, float) and deadline > time.time():
+            _SEND_READY_AT[key] = max(deadline, _SEND_READY_AT.get(key, 0))
+
+    def save():
+        for key in [key for key, deadline in _SEND_READY_AT.items() if deadline <= time.time()]:
+            del _SEND_READY_AT[key]
+        state['destination_retry_at'] = dict(_SEND_READY_AT)
+        write_json(state_path or STATE, state)
+
+    deliver(items, state, urls, sender, sleep, save=save)
+    save()
     if documents:
         documents(urls)
+        if _SEND_READY_AT != state['destination_retry_at']:
+            save()
     return items
 
 
@@ -787,4 +817,5 @@ def main():
 
 
 if __name__ == '__main__':
+    sys.modules.setdefault('discord_notify', sys.modules[__name__])
     main()

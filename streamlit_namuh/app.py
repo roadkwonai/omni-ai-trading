@@ -1525,7 +1525,13 @@ def market_indicators(data):
         rows = [{'구분': label, '테마': t['name'], '등락률 (%)': t['change_pct'], '상승 / 하락': f"{t['rise']} / {t['fall']}"}
                 for label, key in [('강세', 'top'), ('약세', 'bottom')] for t in themes.get(key, [])]
         if rows:
-            st.dataframe(rows, hide_index=True, alt='강세·약세 테마',
+            from theme import market_table_tones
+
+            strong, weak = market_table_tones()
+            frame = pd.DataFrame(rows)
+            tones = frame['구분'].map({'강세': strong, '약세': weak})
+            styled = frame.style.apply(lambda column: tones, subset=['구분', '등락률 (%)'])
+            st.dataframe(styled, hide_index=True, alt='강세·약세 테마',
                          column_config={'등락률 (%)': st.column_config.NumberColumn(format='%+.2f')})
     else:
         st.info('테마 자료가 없습니다.')
@@ -5120,6 +5126,7 @@ def quick_sell_panel(items, pending, sell, buy, key, note, *, buy_amount_limit=N
         # asks for a confirm in its own popover
         from vibe_longterm import ASSETS, RESERVOIRS
         from yeo_method import EXTRA
+        from src.tools.nh_buy_pause import buy_paused
 
         known_names = {code: name for code, name, *_ in (*ASSETS.values(), *EXTRA.values())} | RESERVOIRS
         labeled = []
@@ -5134,6 +5141,9 @@ def quick_sell_panel(items, pending, sell, buy, key, note, *, buy_amount_limit=N
             n = int(size.number_input('수량 (주)', min_value=1, max_value=max(qty, 1_000_000), value=min(qty, max(1, qty // 2)),
                                       step=1, key=f'{key}_qty_{code}', help=f'매도는 보유 {qty:,}주 안에서 팝니다.'))
             busy = code in pending
+            paused = buy_paused(code)
+            if paused:
+                label.caption('인버스 매수 보류')
             sell_open = manual_amount_open_options(f'{key}_sell', code, amount_price_lookup, sell_amount_limit)
             sell_label = '일부 매도' if sell_amount_limit is not None else f'{min(n, qty):,}주 매도'
             with sell_col.popover(sell_label, icon=':material/remove_shopping_cart:', width='stretch', disabled=busy, **sell_open):
@@ -5146,12 +5156,12 @@ def quick_sell_panel(items, pending, sell, buy, key, note, *, buy_amount_limit=N
                     filed(lambda: sell(code, sell_size))
             buy_label = '추가 매수' if buy_amount_limit is not None else f'{n:,}주 추가 매수'
             amount_key = f'{key}_buy_amount_{code}'
-            popup_options = manual_amount_open_options(f'{key}_buy', code, amount_price_lookup, buy_amount_limit)
-            with buy_col.popover(buy_label, icon=':material/add_shopping_cart:', width='stretch', disabled=busy, **popup_options):
+            popup_options = {} if paused else manual_amount_open_options(f'{key}_buy', code, amount_price_lookup, buy_amount_limit)
+            with buy_col.popover(buy_label, icon=':material/add_shopping_cart:', width='stretch', disabled=busy or paused, **popup_options):
                 if show_order_type:
                     st.caption('주문 유형 · 보통가(지정가)')
                 size_request = n
-                confirm_disabled = busy
+                confirm_disabled = busy or paused
                 mode = '수량'
                 if buy_amount_limit is not None:
                     mode = st.radio('매수 단위', ['금액', '수량'], horizontal=True, key=f'{key}_buy_unit_{code}')
@@ -5163,7 +5173,7 @@ def quick_sell_panel(items, pending, sell, buy, key, note, *, buy_amount_limit=N
                     st.caption('실행기가 매도호가로 살 수 있는 정수 주식 수를 계산합니다. 1주 미만이면 주문하지 않습니다. 수수료는 별도입니다.')
                     if not buy_amount_supported:
                         st.caption('금액 매수는 실행기가 새 버전으로 기동한 뒤 사용할 수 있습니다.')
-                    confirm_disabled = busy or not buy_amount_supported or not amount
+                    confirm_disabled = confirm_disabled or not buy_amount_supported or not amount
                 else:
                     st.write(f'{name} {n:,}주를 추가 매수합니다. 주문 가드의 한도가 적용됩니다.')
                 if st.button('매수 확인', type='primary', key=f'{key}_buy_{code}', width='stretch',
@@ -5884,6 +5894,12 @@ def prefs_form():
         dlg.services_dialog(processes())
 
 
+def dashboard_tab_changed():
+    if st.session_state.get('main_tab') != PREFS.REPORT_LIBRARY and st.query_params.get('library') == '1':
+        import report_library_view
+        report_library_view.clear_url()
+
+
 def main():
     logo = Path(__file__).with_name('assets') / 'logo.png'
     st.set_page_config(page_title='Omni AI Trading', page_icon=str(logo) if logo.is_file() else None, layout='wide',
@@ -5894,30 +5910,58 @@ def main():
         st.logo(str(logo), size='large')
     prefs_view()
     apply_font_scale(st.session_state.prefs['font_scale'])
-    sc.inject()
     apply_theme()
+    linked_view = st.query_params.pop('view', None)
+    linked = PREFS.place(st.query_params.pop('tab', None) or '', linked_view)
+    if linked:
+        st.session_state['main_tab'] = linked[0]
+        if linked[1]:
+            st.session_state[linked[1]] = linked[2]
+        dashboard_tab_changed()
+    elif st.query_params.get('library') == '1':
+        st.session_state['main_tab'] = PREFS.REPORT_LIBRARY
+    in_library = st.session_state.get('main_tab', st.session_state['prefs']['start_tab']) == PREFS.REPORT_LIBRARY
+    sc.inject()
     title, controls = st.columns([3, 2], vertical_alignment='bottom')
     controls = controls.container(horizontal=True, horizontal_alignment='right', vertical_alignment='center')  # side by side
     title.title('Omni AI Trading')
-    controls.toggle(f'{refresh_s()}초 자동 갱신', value=st.session_state['prefs']['quotes_auto'], key='auto_all',
-                    help='모든 화면(시세·트레이딩 현황·실계좌·전략 구조)의 자동 갱신을 한 번에 켜고 끕니다. 간격과 처음 켜짐 여부는 화면 설정에서 정합니다.')
-    import api_status_view
-    if api_status_view.credentials().get('LINER_API_KEY'):
-        if controls.button('AI 검색', icon=':material/search:', key='quick_liner',
-                           help='종목·시장 이슈를 찾고 투자 용어나 서비스 사용법을 질문하는 창을 엽니다. 창 안에서 사용 가이드를 볼 수 있습니다.'):
-            st.session_state.pop('quick_liner_suggestions', None)
-            st.session_state.pop('ai_float_open', None)
-            st.session_state['quick_liner_open'] = True
-        if st.session_state.get('quick_liner_open'):
-            api_status_view.open_liner_search()
-        import ai_float
-        ai_float.render()  # 'AI에게 묻기', bottom right of every screen
-    dialogs.keep_open()
+    if not in_library:
+        controls.toggle(f'{refresh_s()}초 자동 갱신', value=st.session_state['prefs']['quotes_auto'], key='auto_all',
+                        help='모든 화면(시세·트레이딩 현황·실계좌·전략 구조)의 자동 갱신을 한 번에 켜고 끕니다. 간격과 처음 켜짐 여부는 화면 설정에서 정합니다.')
+        import api_status_view
+        if api_status_view.credentials().get('LINER_API_KEY'):
+            if controls.button('AI 검색', icon=':material/search:', key='quick_liner',
+                               help='종목·시장 이슈를 찾고 투자 용어나 서비스 사용법을 질문하는 창을 엽니다. 창 안에서 사용 가이드를 볼 수 있습니다.'):
+                st.session_state.pop('quick_liner_suggestions', None)
+                st.session_state.pop('ai_float_open', None)
+                st.session_state['quick_liner_open'] = True
+            if st.session_state.get('quick_liner_open'):
+                api_status_view.open_liner_search()
+            import ai_float
+            ai_float.render()
+        dialogs.keep_open()
+    elif 'auto_all' in st.session_state:
+        st.session_state['auto_all'] = st.session_state['auto_all']
     with controls.popover('화면 설정', icon=':material/settings:'):
         prefs_form()
     st.caption('모의·실계좌 구분 · 한국시간 · 자동매매는 별도 실행기가 하며 이 화면은 실주문을 내지 않습니다')
     import disclaimer
     disclaimer.top_line(st)  # investment disclaimer on every tab (user 2026-11-19)
+    (summary_tab, market_tab, strategy_tab, etf_tab, trade_history_tab, journal_tab, library_tab,
+     compare_tab, accounts_tab, longterm_tab, live_tab, ops_tab) = st.tabs(
+        PREFS.TABS, key='main_tab', default=st.session_state['prefs']['start_tab'], on_change=dashboard_tab_changed)
+    if not trade_history_tab.open and 'trade_history_query_lease' in st.session_state:
+        import trade_history_view
+        trade_history_view.release_snapshot()
+    if library_tab.open:
+        import sidebar
+        import report_library_view
+        with st.sidebar:
+            sidebar.render_navigation(PREFS.TABS)
+        with library_tab:
+            report_library_view.render(get_runtime_root(), Path(__file__).resolve().parents[1])
+        return
+    reading_reports = journal_tab.open or (ops_tab.open and st.session_state.get('ops_view') == '리포트 발행')
     try:
         configs = load_agent_config().mcp_servers
         read = MCPServerAdapter('nhplug_readonly', configs['nhplug_readonly'])
@@ -5954,9 +5998,12 @@ def main():
                               format_func=lambda k: f"{records[k].get('label', k)} {records[k].get('masked', '')}".strip(),
                               help='좌측 관심종목과 "트레이딩 현황" 탭이 이 계좌를 따릅니다.')
         st.subheader('관심종목 시세')
-        @st.fragment(run_every=live_every())
+        @st.fragment(run_every=None if reading_reports else live_every())
         def market():
             fresh = st.button('시세 새로고침')
+            if reading_reports and not fresh:
+                st.caption('리포트와 매매일지를 읽는 동안 시세는 요청할 때만 조회합니다.')
+                return
             targets = sidebar_watchlist(account_watchlist(picked), watchlist_snapshot() or {}, datetime.now(KST))
             position_status = {}
             live_balance_unavailable = False
@@ -6021,16 +6068,6 @@ def main():
         quotes_slot = st.container()  # filled at the end of main(): the tabs no longer wait for a dozen quote calls
         with st.expander(f"관심종목 편집 · {records[picked].get('label', picked)}"):
             watchlist_editor(picked)
-    linked = PREFS.place(st.query_params.pop('tab', None) or '', st.query_params.pop('view', None))  # ?tab=&view= deep links, old names included
-    if linked:
-        st.session_state['main_tab'] = linked[0]
-        if linked[1]:
-            st.session_state[linked[1]] = linked[2]
-    summary_tab, market_tab, strategy_tab, etf_tab, trade_history_tab, journal_tab, compare_tab, accounts_tab, longterm_tab, live_tab, ops_tab = st.tabs(
-        PREFS.TABS, key='main_tab', default=st.session_state['prefs']['start_tab'], on_change='rerun')  # keyed: a save or any rerun keeps the tab the user is on
-    if not trade_history_tab.open and 'trade_history_query_lease' in st.session_state:
-        import trade_history_view
-        trade_history_view.release_snapshot()
     if summary_tab.open:  # only the tab on screen runs (on_change="rerun"); the others cost nothing
         with summary_tab:
             help_row('summary')
@@ -6045,11 +6082,22 @@ def main():
     if journal_tab.open:
         with journal_tab:
             import journal_view
+            if day := st.query_params.pop('day', None):
+                if re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
+                    try:
+                        datetime.strptime(day, '%Y-%m-%d')
+                    except ValueError:
+                        pass
+                    else:
+                        st.session_state[journal_view.GOTO] = day
+                        st.session_state['journal_day_tab'] = '매매·차트'
             journal_view.render()
     if longterm_tab.open:
         with longterm_tab:
             help_row('longterm')
             import vibe_longterm_view
+            if linked and linked[0] == '장기투자' and linked_view in {'전략 리포트', '감사·개선안'}:
+                vibe_longterm_view.goto(st.session_state, linked_view)
             vibe_longterm_view.render(get_runtime_root() / 'nhplug' / 'vibe-longterm', chart=tradingview_chart)
     if market_tab.open:
         with market_tab:

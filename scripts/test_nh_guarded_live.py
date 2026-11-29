@@ -68,6 +68,28 @@ def test_expired_ai_after_authentication_never_sends_order(tmp_path,monkeypatch)
  with pytest.raises(LiveOrderBlocked,match='before send'):
   x._transport({'APP_KEY':'fake','APP_SECRET':'fake'},'krstockOrderCashBuy',FIELDS,pre_send_check=lambda:False)
 
+
+def test_inverse_pause_activated_after_reservation_aborts_before_send(tmp_path, monkeypatch):
+ monkeypatch.setenv('VIBE_TRADING_HOME', str(tmp_path / 'runtime'))
+ monkeypatch.setattr(x, 'halt_flag_set', lambda *_: False)
+ monkeypatch.setattr(x, 'datetime', type('Clock', (), {'now': staticmethod(lambda _: NOW)}))
+ snapshots = __import__('nh_live_broker').collect_snapshots(FakeReader(), A, NOW, sleep=lambda _: None)
+ monkeypatch.setattr(x, 'collect_snapshots', lambda *_, **__: snapshots)
+ from src.tools.nh_buy_pause import pause_path
+ def token(*_):
+  pause_path().parent.mkdir(parents=True, exist_ok=True)
+  pause_path().touch()
+  return 'fake-token'
+ monkeypatch.setattr(x, '_token', token)
+ class Opener:
+  def open(self, *_args, **_kwargs): pytest.fail('paused order reached transport')
+ monkeypatch.setattr(x.urllib.request, 'build_opener', lambda *_: Opener())
+ guard = LiveOrderGuard(A, tmp_path / 'guard')
+ with pytest.raises(LiveOrderBlocked, match='before send'):
+  x.execute(FakeReader(), guard, {'APP_KEY': 'fake', 'APP_SECRET': 'fake'}, 'krstockOrderCashBuy', FIELDS)
+ with guard._db() as db:
+  assert db.execute('select count(*) from live_pre_send_aborts').fetchone()[0] == 1
+
 @pytest.mark.parametrize('operation', ['krstockOrderCashBuy', 'krstockOrderCashSell'])
 def test_market_expiry_after_reservation_aborts_before_order_transport(tmp_path, monkeypatch, operation):
  monkeypatch.setenv('VIBE_TRADING_HOME', str(tmp_path / 'runtime'))

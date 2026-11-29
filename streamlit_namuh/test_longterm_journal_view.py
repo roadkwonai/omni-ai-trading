@@ -74,8 +74,19 @@ def test_journal_metrics_and_fills_read_like_the_dashboard():
         J.journal_view(data, books)
     at = AppTest.from_function(view).run()
     assert not at.exception
-    assert [(m.label, m.value, m.delta) for m in at.metric] == [('실제(가상 계좌)', '100,500,000원', '+0원'), ('적립 누계', '1,000,000원', '+1,000,000원')]
+    text = '\n'.join(m.value for m in at.markdown)
+    assert '100,500,000원' in text
+    assert '원금·적립 대비' in text and '-500,000원' in text
+    assert '직전 기록 대비' in text and '+0원' in text
+    assert '1,000,000원' in '\n'.join(c.value for c in at.caption)
     assert at.dataframe[-1].value['종목'][0] == 'KODEX 미국나스닥100 (379810)'
+
+
+def test_longterm_live_accounts_use_the_selected_journal_roles_even_without_fills():
+    books = {'live-1': {'label': '실계좌 1', 'fills': [{'side': 'SELL'}]},
+             'live-2': {'label': '실계좌 2 (장기투자)', 'fills': []},
+             'longterm': {'label': '장기투자 가상', 'fills': []}}
+    assert J.longterm_live_accounts(books) == ('live-2',)
 
 
 def test_period_reports_are_found_without_probing_every_day(tmp_path, monkeypatch):

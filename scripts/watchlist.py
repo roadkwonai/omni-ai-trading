@@ -95,13 +95,18 @@ def stock_news_cache_path():
 
 
 def fresh_stock_news(code, name, now, fetch=None, *, diagnostics=None):
-    from stock_material import cache_lock
+    from stock_material import cache_lock, read_cache
     if not isinstance(code, str) or not re.fullmatch(CODE_PATTERN, code):
         return None
     path = stock_news_cache_path()
     try:
-        with cache_lock(path.with_suffix(f'.{code}.lock')):
+        with cache_lock(path.with_suffix(f'.{code}.lock'), blocking=False):
             return _fresh_stock_news(path, code, name, now, fetch, diagnostics)
+    except BlockingIOError:
+        entry = read_cache(path).get(code)
+        if diagnostics is not None:
+            diagnostics.update(status='refresh_in_progress', cache=bool(entry))
+        return entry.get('rows') if isinstance(entry, dict) else None
     except OSError:
         if diagnostics is not None:
             diagnostics['status'] = 'cache_unavailable'
@@ -286,9 +291,13 @@ def select(read, candidates, now, preopen=False):
     from nh_etf_auto_v2 import _jev7_question
     from nh_paper_isolated import SPLIT_TRANCHE_KRW, recent_stock_headlines
     from stock_material import disclosures
+    from market_context import load_cached, summary as market_summary
+    from market_tone import FIELD, snapshot
+    from src.tools.nh_buy_pause import buy_paused
     from concurrent.futures import ThreadPoolExecutor
     # A stock whose single share costs more than one buy tranche could never be bought; don't spend a slot on it.
-    affordable = {c: d for c, d in candidates.items() if type(d.get('price')) in (int, float) and 0 < d['price'] <= SPLIT_TRANCHE_KRW}
+    affordable = {c: d for c, d in candidates.items() if not buy_paused(c)
+                  and type(d.get('price')) in (int, float) and 0 < d['price'] <= SPLIT_TRANCHE_KRW}
     stocks, bars = enrich(read, affordable, now, preopen)
     if not stocks:
         raise ValueError('no candidate with fresh data')
@@ -317,6 +326,7 @@ def select(read, candidates, now, preopen=False):
         overnight = None
     criteria = {'NONE': 'no stock is suitable to trade today',
                 **{code: f"{s['name']} ({s.get('index')}): {', '.join(s.get('reasons') or [])}" for code, s in stocks.items()}}
+    tone = snapshot(market_summary(load_cached(ROOT / 'market-context.json'), now), now, stocks)
     answer = _jev7_question(bars, news, 'watchlist', criteria,
                             instructions=('Which one Korean stock is the best candidate to trade today in a paper account, '
                                           'judging momentum and liquidity on the chart, its own news, investor flows, valuation '
@@ -326,6 +336,7 @@ def select(read, candidates, now, preopen=False):
                                                            'news': recent_stock_headlines(s.get('news'), now, limit=3)}
                                                     for code, s in stocks.items()},
                                          'market_etf_change_pct': market,
+                                         FIELD: tone,
                                          **({'overnight_material': overnight} if overnight else {}),
                                          'note': 'Charts labelled by 6-digit code are the candidate stocks; the others are market ETFs. '
                                                  'News coverage is a retrieval check, not a market signal. Disclosure dates may lack an exact publication time.'
@@ -336,7 +347,8 @@ def select(read, candidates, now, preopen=False):
     ranked = sorted((code for code in stocks if code in probabilities), key=lambda c: probabilities[c], reverse=True)
     return {'time': datetime.now(KST).isoformat(), 'selected': ranked[:SIZE], 'jev_choice': verdict['choice'],
             'jev_confidence': verdict['confidence'], 'probabilities': probabilities, 'stocks': stocks,
-            'market': market, 'market_news': news, 'overnight': overnight, 'chart_sha256': answer['chart_sha256']}
+            'market': market, 'market_news': news, 'overnight': overnight, 'chart_sha256': answer['chart_sha256'],
+            'input_digest': answer.get('input_digest'), FIELD: tone}
 
 
 def due(now, path=ROOT / 'watchlist.json'):

@@ -11,6 +11,26 @@ FILLS = [('모의 (Jev)', {'time': '2026-11-16T09:00:20+09:00', 'symbol': 'X', '
 
 
 class ChartTests(unittest.TestCase):
+    def test_trade_realized_totals_include_only_sell_results_and_note_missing(self):
+        from journal_trade_results import totals
+
+        record = {'books': {'paper': {'fills': [{'side': 'BUY', 'pnl': 99}, {'side': 'SELL', 'pnl': -8}]},
+                            'longterm': {'fills': [{'side': 'BUY', 'pnl': None}]},
+                            'live-1': {'fills': [{'side': 'SELL', 'pnl': 20}, {'side': 'SELL', 'pnl': None}]}}}
+        for book in record['books'].values():
+            for fill in book['fills']:
+                fill['symbol'] = '005930'
+        self.assertEqual(totals(record), ((12, 1), (20, 1), (-8, 0)))
+
+    def test_focus_chart_uses_nearby_candles_without_restarting_vwap(self):
+        data = {**DATA, 'bars': [[f'{9 + i // 60:02d}:{i % 60:02d}', 100, 101 + i, 99, 100, 10] for i in range(90)]}
+        full = jv.bar_frame('2026-11-16', data)
+        fills = [(account, {**fill, 'time': fill['time'].replace('T09:00', 'T09:30').replace('T09:01', 'T09:32')})
+                 for account, fill in FILLS]
+        window = jv.trade_window(full, jv.fill_frame(fills), '1m')
+        self.assertEqual([window['t'].iloc[0], window['t'].iloc[-1]], ['09:18', '09:44'])
+        self.assertEqual(window['vwap'].iloc[0], full['vwap'].iloc[18])
+
     def test_vwap_and_fill_minutes(self):
         frame = jv.bar_frame('2026-11-16', DATA)
         self.assertAlmostEqual(frame['vwap'].iloc[0], (102 + 99 + 101) / 3)
