@@ -45,6 +45,78 @@ def test_switch_preserves_schedule_and_requires_native_pause(schedule):
     assert D.route_rows(runtime)[0] == {}
 
 
+def test_due_does_not_recheck_a_claimed_slot(schedule):
+    job, _, runtime = schedule
+    job['enabled'] = False
+    D.set_route(runtime, TASK, 'Codex', 'gpt-6.2-sol')
+    slot = datetime(2030, 4, 1, 9, 20, tzinfo=KST)
+    route, _ = D._due(runtime, slot)[0]
+    assert D._claim(runtime, route, slot)
+    assert D._due(runtime, slot + timedelta(seconds=15)) == []
+    with closing(D._open(runtime, write=True)) as db, db:
+        db.execute("UPDATE runs SET status='실패' WHERE task=? AND slot=?", (TASK, slot.isoformat()))
+    assert D._due(runtime, slot + timedelta(seconds=30)) == []
+    assert D._due(runtime, slot + timedelta(days=1))[0][1] == slot + timedelta(days=1)
+
+
+def test_failed_login_is_recorded_once_for_the_slot(schedule, monkeypatch):
+    import schedule_migration
+
+    job, _, runtime = schedule
+    job['enabled'] = False
+    D.set_route(runtime, TASK, 'Codex', 'gpt-6.2-sol')
+    slot = datetime(2030, 4, 1, 9, 20, tzinfo=KST)
+    route, _ = D._due(runtime, slot)[0]
+    checks = []
+
+    def reject(*_):
+        checks.append(slot)
+        raise ValueError('authentication failed')
+
+    monkeypatch.setattr(schedule_migration, 'bound_profile', reject)
+    D._run(runtime, route, slot)
+    D._run(runtime, route, slot)
+    assert checks == [slot]
+    run, = D.route_history(runtime, TASK)
+    assert run['status'] == '실패'
+    assert D._due(runtime, slot + timedelta(seconds=15)) == []
+
+
+def test_watcher_queues_same_provider_together_and_keeps_other_providers_independent(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+
+    submitted = {}
+
+    class Pool:
+        def __init__(self, max_workers):
+            assert max_workers == 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def submit(self, _, runtime, route, slot):
+            submitted[route['task']] = self
+            return Future()
+
+    monkeypatch.setattr(D, 'ThreadPoolExecutor', Pool)
+    monkeypatch.setattr(D, '_due', lambda runtime, now: [
+        ({'task': task, 'provider': provider}, now) for task, provider in
+        [('first', 'Codex'), ('second', 'Codex'), ('third', 'Claude'), ('fourth', 'Antigravity')]
+    ])
+
+    def stop(_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(D.time, 'sleep', stop)
+    with pytest.raises(KeyboardInterrupt):
+        D.watch(tmp_path)
+    assert submitted['first'] is submitted['second']
+    assert len(set(submitted.values())) == 3
+
+
 @pytest.mark.parametrize('provider', ('Claude', 'Codex'))
 def test_dispatch_uses_selected_cli_model_and_records_one_result(schedule, monkeypatch, provider):
     job, _, runtime = schedule

@@ -85,7 +85,7 @@ def _check_source(job, native, codex):
         raise ValueError(f'{key}: 원본 Claude 예약의 일시 정지 상태를 확인할 수 없습니다.')
     if entry.get('cron') != job['schedule']['cron']:
         raise ValueError(f'{key}: 원본 일정이 변경됐습니다.')
-    peer_id = dispatch.CODEX_EQUIVALENTS.get(key)
+    peer_id = dispatch.codex_migrations().get(key, {}).get('codex_id') or dispatch.CODEX_EQUIVALENTS.get(key)
     if peer_id:
         peer = codex.get(peer_id)
         if peer is None or peer.get('state') != '일시 정지':

@@ -24,6 +24,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from config_store import write_json
+from manual_requests import locked as lock_request
 from src import file_lock
 from src.config.loader import load_agent_config
 from src.config.paths import get_runtime_root
@@ -124,6 +125,8 @@ def paper_pages(adapter, operation, fields, block, clock=time.monotonic, sleep=t
         data = response.get('data')
         if response.get('status') != 'ok' or not isinstance(data, dict):
             raise ValueError('paper broker page unavailable')
+        if isinstance(data.get('raw'), str) and not data['raw'].strip():
+            raise ValueError('paper broker response body empty')
         message = data.get('rsp_msg')
         if not isinstance(message, str) or (data.get('rsp_cd'), message.strip().rstrip('.')) not in accepted:
             raise ValueError('paper broker page rejected')
@@ -541,7 +544,7 @@ TRANSIENT_READ_ERRORS = {'quote unavailable', 'invalid bid', 'quote time unavail
                          'paper broker page unavailable'}
 # user 2026-11-25: a refused or broken page (11/13 13:08) or a timeout (11/11 10:43) ended the runner at once; with no order
 # unresolved it is a read like the others. Order, ledger and account errors still stop it.
-UNSENT_READ_ERRORS = {'paper broker page rejected', 'paper page or continuation unavailable', 'contradictory pagination status',
+UNSENT_READ_ERRORS = {'paper broker response body empty', 'paper broker page rejected', 'paper page or continuation unavailable', 'contradictory pagination status',
                       'paper pagination completeness unavailable', 'paper pagination cursor invalid'}
 TRANSIENT_READ_LIMIT = setting('read_failure_limit')  # consecutive cycles; then the user is told (user 2026-11-25: it stopped before)
 
@@ -3347,19 +3350,33 @@ def direction_switch_targets(holdings, owned, buying_short, short_codes, view, r
 def request_exits(root, codes):
     """Ask to sell these codes entirely (the runner sells them through its protective path and clears each when flat)."""
     path = Path(root) / 'exit-requests.json'
-    try:
-        current = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        current = []
-    current = {c: None for c in current} if isinstance(current, list) else current if isinstance(current, dict) else {}
-    merged = {**{c: q for c, q in current.items() if isinstance(c, str)}, **{c: None for c in codes}}
-    write_requests(path, merged if any(merged.values()) else sorted(merged))  # sell-alls only: the plain list as before
+    with lock_request(path):
+        try:
+            current = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            current = []
+        current = {c: None for c in current if isinstance(c, str)} if isinstance(current, list) else current
+        current = current if isinstance(current, dict) else {}
+        merged = {**current, **{c: None for c in codes}}
+        write_requests(path, merged if any(merged.values()) else sorted(merged))
 
 
 def exit_requests(root, owned):
     """{code: shares or None (all)} the user asked to sell: a JSON list sells all, an object {code: shares} sells that
     many (user 2026-11-17). A request lapses once the journal no longer owns the symbol."""
     path = Path(root) / 'exit-requests.json'
+    requested = read_exit_requests(path)
+    active = {code: qty for code, qty in requested.items() if code in owned}
+    if active != requested:
+        with lock_request(path):
+            requested = read_exit_requests(path)
+            active = {code: qty for code, qty in requested.items() if code in owned}
+            if active != requested:
+                write_requests(path, active)
+    return active
+
+
+def read_exit_requests(path):
     try:
         requested = json.loads(path.read_text(encoding='utf-8'))
     except FileNotFoundError:
@@ -3371,10 +3388,7 @@ def exit_requests(root, owned):
     if (not isinstance(requested, dict) or not all(isinstance(code, str) and re.fullmatch(CODE_PATTERN, code) for code in requested)
             or not all(qty is None or (type(qty) is int and qty > 0) or valid_manual_amount(qty) for qty in requested.values())):
         return {}
-    active = {code: qty for code, qty in requested.items() if code in owned}
-    if active != requested:
-        write_requests(path, active)
-    return active
+    return requested
 
 
 def write_requests(path, requests):
@@ -3402,6 +3416,22 @@ def manual_buys(root):
             and ((type(q) is int and q > 0) or valid_manual_amount(q))}
 
 
+_MISSING_REQUEST = object()
+
+
+def replace_request(path, load, symbol, expected, replacement=_MISSING_REQUEST):
+    with lock_request(path):
+        current = load()
+        if current.get(symbol, _MISSING_REQUEST) != expected:
+            return False
+        if replacement is _MISSING_REQUEST:
+            current.pop(symbol)
+        else:
+            current[symbol] = replacement
+        write_requests(path, sorted(current) if replacement is None and all(q is None for q in current.values()) else current)
+        return True
+
+
 def manual_buy(db, read, broker, account, root, day, owned, execute_orders):
     """One hand-requested buy per cycle (user 2026-11-17), through the protective quote path and the order guard. The
     request is taken when the order goes to the guard (an uncertain send must never buy it twice) and kept by a dry run,
@@ -3412,9 +3442,12 @@ def manual_buy(db, read, broker, account, root, day, owned, execute_orders):
         return None
     code, qty = next(iter(requests.items()))
     path = Path(root) / 'manual-buys.json'
-    done = lambda: write_requests(path, {c: q for c, q in manual_buys(root).items() if c != code})
     cycle_id = uuid.uuid4().hex
     original_request = qty
+
+    def done():
+        return replace_request(path, lambda: manual_buys(root), code, original_request)
+
     if buy_paused(code):
         journal_event(root, 'v2_execution_gate', permitted=False, reason='symbol_buy_paused', symbol=code, source='manual', cycle_id=cycle_id)
         done()
@@ -3458,7 +3491,8 @@ def manual_buy(db, read, broker, account, root, day, owned, execute_orders):
     from etf_universe import SHORT
     if code not in owned:
         save_exit_plan(root, code, cycle_id, *entry_plan(root, read, code, code in {ETF7_SYMBOLS[n] for n in SHORT}))
-    done()
+    if not done():
+        return None
     try:
         submit(db, broker, account, day, code, 'BUY', qty, price, cycle_id=cycle_id, etf7=True, signal_check=current,
                deadline_ms=deadline_ms, allowed=set(ETF7_SYMBOLS.values()) | set(owned) | {code})
@@ -3468,7 +3502,7 @@ def manual_buy(db, read, broker, account, root, day, owned, execute_orders):
         return 'wait'  # the guard's limits will not change this minute; the user asks again
     except PaperOrderNotSent:
         journal_event(root, 'v2_execution_gate', permitted=False, reason='signal_or_session_invalid', symbol=code, source='manual', cycle_id=cycle_id)
-        write_requests(path, {**manual_buys(root), code: original_request})  # proven unsent: tried again next cycle
+        replace_request(path, lambda: manual_buys(root), code, _MISSING_REQUEST, original_request)
         return None
     journal_event(root, 'submitted', symbol=code, limit=price, qty=qty, source='manual', cycle_id=cycle_id)
     return 'buy'
@@ -3737,6 +3771,11 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
             if exit_now(symbol, average_price(symbol), bid):
                 risky.add(symbol)
         holdings.sort(key=lambda item: item[0] not in risky)
+    exit_path = Path(root) / 'exit-requests.json'
+
+    def load_exits():
+        return read_exit_requests(exit_path)
+
     for symbol, quantity in holdings:
         cycle_id = uuid.uuid4().hex
         avg = average_price(symbol)
@@ -3748,12 +3787,13 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
         if type(bid) is not int or bid <= 0:
             raise ValueError('invalid bid')
         manual = symbol in requested
+        original_request = requested.get(symbol)
         amount_request = None
         if manual and isinstance(requested[symbol], dict):
             amount_request = requested[symbol]
             count = amount_request['amount_krw'] // bid if amount_request['day'] == datetime.now(KST).date().isoformat() else 0
             if count < 1:
-                write_requests(Path(root) / 'exit-requests.json', {c: q for c, q in exit_requests(root, owned).items() if c != symbol})
+                replace_request(exit_path, load_exits, symbol, original_request)
                 journal_event(root, 'v2_execution_gate', permitted=False, reason='manual_amount_expired_or_below_one_share', symbol=symbol, cycle_id=cycle_id)
                 manual = False
             else:
@@ -3930,7 +3970,7 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
         if manual and amount_request:
             count = amount_request['amount_krw'] // price
             if count < 1:
-                write_requests(Path(root) / 'exit-requests.json', {c: q for c, q in exit_requests(root, owned).items() if c != symbol})
+                replace_request(exit_path, load_exits, symbol, original_request)
                 journal_event(root, 'v2_execution_gate', permitted=False, reason='manual_amount_below_one_share', symbol=symbol, cycle_id=cycle_id)
                 if not (flatten or exit_now(symbol, avg, price)):
                     continue
@@ -3960,6 +4000,10 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
                 return 'hold'
         if execute_orders:
             ensure_trading_open(root, day)
+            if manual and not replace_request(exit_path, load_exits, symbol, original_request):
+                if not (flatten or exit_now(symbol, avg, price)):
+                    continue
+                manual = switched = False
             if risk_exit:
                 try:
                     reason = (((plans.get(symbol) or {}).get('exiting')
@@ -4016,6 +4060,8 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
                                           allowed=set(ETF7_SYMBOLS.values()) | set(owned) if etf7 else None,
                                           deadline_ms=deadline_ms, sell_trigger=trigger)
             except PaperOrderNotSent:
+                if manual:
+                    replace_request(exit_path, load_exits, symbol, _MISSING_REQUEST, original_request)
                 if risk_exit:
                     journal_event(root, 'v2_risk_exit_error', symbol=symbol, reason='signal_or_session_invalid', cycle_id=cycle_id)
                     if etf7:
@@ -4027,10 +4073,12 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
                     continue
                 return 'hold'
             journal_event(root, 'sell_submitted', symbol=symbol, limit=price, qty=sell_qty, cycle_id=cycle_id, trigger=trigger)
-            if manual and requested.get(symbol):  # a quantity request shrinks by what was sent; the unsold rest stays asked
-                left = requested[symbol] - sell_qty
-                write_requests(Path(root) / 'exit-requests.json', {**{c: q for c, q in exit_requests(root, owned).items() if c != symbol},
-                                                                   **({symbol: left} if left > 0 else {})})
+            if manual:
+                left = None if original_request is None else requested[symbol] - sell_qty
+                if left is None or left > 0:
+                    remaining = ({**amount_request, 'amount_krw': amount_request['amount_krw'] - sell_qty * price}
+                                 if amount_request else left)
+                    replace_request(exit_path, load_exits, symbol, _MISSING_REQUEST, remaining)
             if regime_trim:  # once per position, even when the order cap sent less than half
                 import position_sizing
                 position_sizing.mark_trimmed(root, symbol)

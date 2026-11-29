@@ -23,7 +23,7 @@ SECRET = re.compile(
     r'https://(?:discord(?:app)?\.com)/api/webhooks/\S+|'
     r'(?:api[_-]?key|app[_-]?secret|access[_-]?token|password)\s*[:=]\s*["\']?[^\s"\']{12,})'
 )
-DEPENDENCY = re.compile(r'(?:\.agents|\.claude)/skills/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?')
+DEPENDENCY = re.compile(r'(?:(?:\.agents|\.claude)/skills|ops/scheduled-tasks)/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?')
 REFERENCE = re.compile(r'(?<![\w/])references/[A-Za-z0-9_./-]+\.md')
 
 
@@ -34,11 +34,11 @@ def _read(path):
         return None
 
 
-def _codex_source(key, home):
+def _codex_source(key, home, records):
     if not SAFE_ID.fullmatch(key):
         return {}
     base = home / '.codex'
-    record = schedules._codex_records(base).get(key, {})
+    record = records.get(key, {})
     try:
         entry = tomllib.loads((base / 'automations' / key / 'automation.toml').read_text(encoding='utf-8'))
     except (OSError, UnicodeError, ValueError):
@@ -50,7 +50,9 @@ def _codex_source(key, home):
 def _claude_source(key, home):
     if not SAFE_ID.fullmatch(key):
         return None
-    live = home / '.claude/scheduled-tasks' / key / 'SKILL.md'
+    from schedule_dispatch import _skill
+
+    live = _skill(key, home)
     backup = schedules.REPO / 'ops/scheduled-tasks' / key / 'SKILL.md'
     return _read(live) or _read(backup)
 
@@ -72,35 +74,47 @@ def dependency_hashes(names):
         if not path.suffix:
             path = path / 'SKILL.md'
         try:
-            if '..' not in Path(name).parts and path.is_file():
+            if _local_path(name, path):
                 hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
         except OSError:
             continue
     return hashes
 
 
+def _local_path(name, path):
+    return '..' not in Path(name).parts and path.resolve().is_relative_to(schedules.REPO.resolve()) and path.is_file()
+
+
 def _dependencies(prompt):
-    paths = set(DEPENDENCY.findall(prompt))
-    roots = {'/'.join(name.split('/')[:3]) for name in paths}
-    for root in roots:
-        paths.update(f'{root}/{ref}' for ref in REFERENCE.findall(prompt))
-    if re.search(r'\bAGENTS\.md\b', prompt):
-        paths.add('AGENTS.md')
-    return sorted(paths)
+    pending = [(prompt, None)]
+    found = set()
+    while pending:
+        text, root = pending.pop()
+        direct = {path.rstrip('.') for path in DEPENDENCY.findall(text)}
+        roots = {root} if root else {'/'.join(path.split('/')[:3]) for path in direct}
+        direct.update(f'{base}/{ref}' for base in roots for ref in REFERENCE.findall(text))
+        if re.search(r'\bAGENTS\.md\b', text):
+            direct.add('AGENTS.md')
+        for name in direct - found:
+            found.add(name)
+            path = schedules.REPO / name
+            if not path.suffix:
+                path = path / 'SKILL.md'
+            if name != 'AGENTS.md' and _local_path(name, path) and (body := _read(path)):
+                pending.append((body, '/'.join(name.split('/')[:3])))
+    return sorted(found)
 
 
 def inventory(runtime=None, home=None):
     """Return JSON-safe, source-labeled project jobs and their preserved prompt metadata."""
     home = Path(home or Path.home())
     from automation_status import processes
-    from schedule_dispatch import route_rows
     from schedule_imports import load as imported_jobs
 
     jobs = schedules.all_jobs(processes(), home=home, runtime=runtime)
     imports = imported_jobs(runtime)
     claude, _ = state_sync.app_schedules(state_sync.app_stores(home), include_model=True)
-    routes, _ = route_rows(runtime, jobs=[j for j in jobs if j['kind'] == schedules.KINDS[1]],
-                           codex=[j for j in jobs if j['kind'] == schedules.KINDS[2]])
+    records = schedules._codex_records(home / '.codex') if any(j['kind'] == schedules.KINDS[2] for j in jobs) else {}
     out = []
     for job in jobs:
         kind, key = job['kind'], job['key']
@@ -114,14 +128,14 @@ def inventory(runtime=None, home=None):
                 prompt = imported['prompt']
                 raw = {**imported['schedule'], 'reasoning_effort': imported.get('reasoning_effort')}
         elif kind == schedules.KINDS[2]:
-            raw = _codex_source(key, home)
+            raw = _codex_source(key, home, records)
             prompt = raw.get('prompt')
         source_prompt = prompt if isinstance(prompt, str) else None
         unsafe = bool(source_prompt and SECRET.search(source_prompt))
         prompt = source_prompt if not unsafe else None
         digest = hashlib.sha256(prompt.encode('utf-8')).hexdigest() if prompt is not None else None
         days = job.get('days')
-        route = routes.get(key) if kind == schedules.KINDS[1] else None
+        route = job.get('route')
         dependencies = (imports[key].get('dependencies', []) if job.get('imported') else _dependencies(source_prompt or ''))
         schedule = {
             'timezone': 'Asia/Seoul', 'when': job.get('when') or '',
@@ -145,7 +159,7 @@ def inventory(runtime=None, home=None):
             'schedule': schedule, 'when': schedule['when'],
             'prompt': prompt, 'prompt_sha256': digest,
             'prompt_status': '민감정보 확인 필요' if unsafe else '확인됨' if prompt is not None else '확인 불가',
-            'dependencies': dependencies, 'dependency_hashes': dependency_hashes(dependencies),
+            'dependencies': dependencies,
             'skill': job.get('skill') or '', 'permission_mode': job.get('mode') or '',
             'output': job.get('what') or '', 'route': dict(route) if route else None,
             'source_kind': raw.get('kind'), 'source_thread_id': raw.get('target_thread_id'),
@@ -154,6 +168,9 @@ def inventory(runtime=None, home=None):
         }
         # Route DB fields are simple scalar values. Calendar objects are never serialized.
         out.append(output)
+    hashes = dependency_hashes({name for row in out for name in row['dependencies']})
+    for row in out:
+        row['dependency_hashes'] = {name: hashes[name] for name in row['dependencies'] if name in hashes}
     return out
 
 

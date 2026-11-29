@@ -106,14 +106,18 @@ def claimed(nh, where):
 
 def rewrite(path, change):
     """Write `change(pending)` unless the runner or the dashboard wrote the file meanwhile."""
+    from manual_requests import locked
     from nh_live_follow import write_request_file
-    def raw():
-        return path.read_bytes() if path.exists() else None
-    before = raw()
-    after = change()
-    if raw() != before:
-        raise Refused('요청 파일이 방금 바뀌었습니다. 다시 계획하세요.')
-    write_request_file(path, after)
+    with locked(path):
+        if path.with_name(path.name + '.claim').exists():
+            raise Refused('미러가 지금 처리 중인 요청이 있습니다. 다음 회차 뒤 다시 하세요.')
+        def raw():
+            return path.read_bytes() if path.exists() else None
+        before = raw()
+        after = change()
+        if raw() != before:
+            raise Refused('요청 파일이 방금 바뀌었습니다. 다시 계획하세요.')
+        write_request_file(path, after)
 
 
 def wanted(code, qty, held, pending, side):
@@ -121,14 +125,57 @@ def wanted(code, qty, held, pending, side):
         raise Refused(f'보유하지 않은 종목입니다: {code}. 보유: {", ".join(sorted(held)) or "없음"}')
     if code in pending:
         raise Refused(f'{code}은 이미 대기 중인 요청이 있습니다.')
-    if side == 'sell' and qty is not None and qty > held[code]:
+    if side == 'sell' and type(qty) is int and qty > held[code]:
         raise Refused(f'{code} 보유는 {held[code]:,}주입니다.')
-    return f'{"매도" if side == "sell" else "추가 매수"} {"전량" if qty is None else f"{qty:,}주"}'
+    return f'{"매도" if side == "sell" else "추가 매수"} {request_size(qty)}'
+
+
+def request_size(qty):
+    if qty is None:
+        return '전량'
+    if isinstance(qty, dict):
+        return f"{qty['amount_krw']:,}원(실행 시 호가로 정수 수량 계산)"
+    return f'{qty:,}주'
+
+
+def amount_supported(nh, qty, side, account=None, record=None):
+    if not isinstance(qty, dict):
+        return
+    from engine_compare import account_state, latest_follow
+    from nh_paper_isolated import valid_manual_amount
+
+    if not valid_manual_amount(qty) or qty['day'] != clock().date().isoformat():
+        raise Refused('금액 요청은 오늘의 유효한 금액이어야 합니다. 다시 계획하세요.', code=5)
+    now = clock()
+    if account is None:
+        state = account_state(nh / 'shared-etf-paper', now, max_age=timedelta(minutes=10))
+        try:
+            age = now - datetime.fromisoformat(state.get('time', '')) if state else timedelta.max
+        except (ValueError, TypeError):
+            age = timedelta.max
+        if not state or state.get('manual_amount_supported') is not True or not timedelta() <= age <= timedelta(minutes=10):
+            raise Refused('모의 실행기의 금액 매매 지원을 확인하지 못했습니다.', code=5)
+        if side == 'buy' and qty['amount_krw'] > 100_000_000:
+            raise Refused('모의 추가 매수 금액은 1억원 이하여야 합니다.')
+    else:
+        from accounts import LIVE_CAPITAL_MAX, live_limits
+        event = latest_follow(nh).get(account) or {}
+        try:
+            age = now - datetime.fromisoformat(event.get('time', ''))
+        except (ValueError, TypeError):
+            age = timedelta.max
+        supported = event.get(f'manual_{side}_amount_supported') is True
+        if not supported or not timedelta() <= age <= timedelta(minutes=5):
+            raise Refused('실계좌 미러의 금액 매매 지원을 확인하지 못했습니다.', code=5)
+        maximum = live_limits(record=record)['order_max_krw'] if side == 'buy' else LIVE_CAPITAL_MAX
+        if qty['amount_krw'] > maximum:
+            raise Refused(f'금액은 {maximum:,}원 이하여야 합니다.')
 
 
 def paper_trade(side):
     def prepare(nh, a):
         service_up('shared-etf-paper', '공유 모의 실행기')
+        amount_supported(nh, a['qty'], side)
         held = paper_held(nh)
         text = wanted(a['code'], a['qty'], held, {**paper_pending(nh, 'sell'), **paper_pending(nh, 'buy')}, side)
         return [[f"모의 {a['code']}", f"보유 {held[a['code']]:,}주", text]], live_jev(nh) or ['모의계좌']
@@ -158,7 +205,8 @@ def live_mirror(nh, key):
 
 
 def live_sell_prepare(nh, a):
-    _, held = live_mirror(nh, a['account'])
+    record, held = live_mirror(nh, a['account'])
+    amount_supported(nh, a['qty'], 'sell', a['account'], record)
     text = wanted(a['code'], a['qty'], held, {**live_pending(nh, a['account'], 'sell'), **live_pending(nh, a['account'], 'buy')}, 'sell')
     return [[f"{a['account']} {a['code']}", f"미러 보유 {held[a['code']]:,}주", text]], [a['account']]
 
@@ -181,22 +229,38 @@ def cancel_prepare(nh, a):
     if claimed(nh, where):
         raise Refused('미러가 지금 처리 중인 요청이 있어 취소할 수 없습니다.')
     read = paper_pending if where == 'paper' else (lambda nh, side: live_pending(nh, where, side))
-    found = [[f'{where} {code} {"매도" if side == "sell" else "매수"} 요청', '전량' if q[code] is None else f'{q[code]:,}주', '취소'] for side in ('sell', 'buy') if code in (q := read(nh, side))]
+    current = {side: q[code] for side in ('sell', 'buy') if code in (q := read(nh, side))}
+    if '_expected' in a and a['_expected'] != current:
+        raise Refused('계획을 만든 뒤 요청이 바뀌었습니다. 다시 계획하세요.')
+    a.setdefault('_expected', current)
+    found = [[f'{where} {code} {"매도" if side == "sell" else "매수"} 요청', request_size(q), '취소']
+             for side, q in current.items()]
     if not found:
         raise Refused('대기 중인 요청이 없습니다.')
     return found, (live_jev(nh) or ['모의계좌']) if where == 'paper' else [where]
 
 
 def cancel_run(nh, a):
+    from contextlib import ExitStack
+    from manual_requests import locked
+    from nh_live_follow import write_request_file
+
     read = (lambda side: paper_pending(nh, side)) if a['where'] == 'paper' else (lambda side: live_pending(nh, a['where'], side))
-    gone = []
-    for side, path in cancel_files(nh, a['where']).items():
-        if a['code'] in read(side):
-            rewrite(path, lambda: {c: q for c, q in read(side).items() if c != a['code']})
-            gone.append(side)
-    if not gone or claimed(nh, a['where']):
-        raise Refused('실행기나 미러가 이미 가져가 취소하지 못했습니다. 주문 기록을 확인하세요.', code=1)
-    return {'cancelled': gone}
+    files = cancel_files(nh, a['where'])
+    with ExitStack() as stack:
+        for path in sorted(files.values()):
+            stack.enter_context(locked(path))
+        if claimed(nh, a['where']):
+            raise Refused('실행기나 미러가 이미 가져가 취소하지 못했습니다. 주문 기록을 확인하세요.', code=1)
+        pending = {side: read(side) for side in files}
+        current = {side: requests[a['code']] for side, requests in pending.items() if a['code'] in requests}
+        if not current:
+            raise Refused('실행기나 미러가 이미 가져가 취소하지 못했습니다. 주문 기록을 확인하세요.', code=1)
+        if current != a.get('_expected'):
+            raise Refused('계획을 만든 뒤 요청이 바뀌었습니다. 다시 계획하세요.')
+        for side in current:
+            write_request_file(files[side], {c: q for c, q in pending[side].items() if c != a['code']})
+    return {'cancelled': list(current)}
 
 
 # --- stops and services ---------------------------------------------------------------------------------------------------------
@@ -509,6 +573,7 @@ def live_buy_prepare(nh, a):
     from nh_live_follow import buy_window_end
     from src.live.halt import halt_flag_set
     record, held = live_mirror(nh, a['account'])
+    amount_supported(nh, a['qty'], 'buy', a['account'], record)
     if not buy_allowed(nh) or halt_flag_set('nhplug'):
         raise Refused('실계좌 신규 매수가 중단돼 있거나 HALT가 걸려 있습니다.')
     if clock().strftime('%H:%M') >= buy_window_end(nh):

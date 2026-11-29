@@ -110,6 +110,28 @@ def test_tasks_export_keeps_schedule_and_flags_secrets(tmp_path):
     assert entries[0]['cron'] == '0 9 * * 1-5' and entries[0]['description'] == 'desc' and warnings
 
 
+def test_tasks_export_keeps_the_original_prompt_after_codex_handoff(tmp_path):
+    src, dst = tmp_path / 'src', tmp_path / 'dst'
+    for root in (src, dst):
+        (root / 'one-time').mkdir(parents=True)
+    (src / 'one-time' / 'SKILL.md').write_text(f'---\n---\n\n{ss.CODEX_HANDOFF_NOOP}\n', encoding='utf-8')
+    original = dst / 'one-time' / 'SKILL.md'
+    original.write_text('원래 일회성 점검 절차', encoding='utf-8')
+    (dst / 'manifest.json').write_text(json.dumps([{'taskId': 'one-time', 'schedule': '2026-12-01T16:25:00+09:00'}]))
+    rows, warnings = ss.tasks_export(src, dst, stores=[])
+    assert not warnings and rows[0]['schedule'] == '2026-12-01T16:25:00+09:00'
+    assert original.read_text() == '원래 일회성 점검 절차'
+    (dst / 'codex-migration.json').write_text(json.dumps([{'source': 'one-time', 'codex_id': 'job'}]))
+    (src / 'one-time' / 'SKILL.md').write_text('이전 전 Claude 지침')
+    ss.tasks_export(src, dst, stores=[])
+    assert original.read_text() == '원래 일회성 점검 절차'
+    store = tmp_path / 'app.json'
+    store.write_text(json.dumps({'scheduledTasks': [{'id': 'another', 'cronExpression': '0 9 * * *'}]}))
+    rows, _ = ss.tasks_export(src, dst, stores=[store])
+    assert [row['taskId'] for row in rows] == ['one-time']
+    assert original.read_text() == '원래 일회성 점검 절차'
+
+
 def test_long_term_engine_state_is_backed_up(tmp_path):
     import vibe_longterm as L
     lt = tmp_path / 'nhplug' / 'vibe-longterm'

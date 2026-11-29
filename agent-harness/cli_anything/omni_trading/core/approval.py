@@ -84,7 +84,7 @@ def make(nh, group, changes, reason, title=''):
                      'reason': reason, 'title': title, 'level': level, 'affects': affects, 'reach': S.reach(nh, affects)})
 
 
-def keep(nh, body):
+def keep(nh, body, *, replace=True):
     ctx = click.get_current_context(silent=True)
     body['agent'] = (ctx.find_root().obj or {}).get('agent', 'cli') if ctx else 'cli'
     created = now().isoformat(timespec='seconds')
@@ -95,6 +95,8 @@ def keep(nh, body):
             target = lambda b: (b.get('action'), {k: v for k, v in b.get('args', {}).items() if k != 'qty'})  # noqa: E731
             for old, text_ in db.execute("SELECT id, body FROM plans WHERE status='open' AND created>=?", ((now() - PLAN_LIFE).isoformat(timespec='seconds'),)).fetchall():
                 if target(json.loads(text_)) == target(body):
+                    if not replace:
+                        raise Refused('같은 대상의 대기 중인 계획이 있습니다. 기존 계획을 먼저 확인하세요.')
                     close(db, old, 'replaced')
         db.execute('INSERT INTO plans VALUES (?,?,?,?,NULL)', (pid, created, text, 'open'))
     return view(pid, created, body, 'open')
@@ -277,7 +279,7 @@ def apply(nh, pid, code=None, agent='cli', during_market=False, phrase=None, sen
 
 # --- actions (core/actions.py): each is approved like an H setting ------------------------------------------------------------
 
-def plan_action(nh, action, reason, **args):
+def plan_action(nh, action, reason, *, replace=True, **args):
     from .actions import ACTIONS, risky
     reason = one_line(reason)
     if not reason:
@@ -287,7 +289,7 @@ def plan_action(nh, action, reason, **args):
     reach = S.reach(nh, affects)
     return keep(nh, {'type': 'action', 'action': action, 'args': args, 'reason': reason, 'title': found.title, 'level': 'H', 'affects': affects,
                      'changed': changed, 'reach': reach, 'minutes': found.minutes,
-                     'phrase': found.phrase(nh, args) if found.phrase else None, 'risk': risky(action, args) or bool(reach) and action.endswith(('_sell', '_buy', '_cancel'))})
+                     'phrase': found.phrase(nh, args) if found.phrase else None, 'risk': risky(action, args) or bool(reach) and action.endswith(('_sell', '_buy', '_cancel'))}, replace=replace)
 
 
 def act(nh, pid, body, code, phrase=None, sender=None):

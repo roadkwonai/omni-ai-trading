@@ -74,10 +74,56 @@ def market_refresh():
 
 
 @market.command('news')
+@click.option('--symbol', help='종목코드의 저장된 뉴스')
+@click.option('--start', help='기사 시작 날짜 YYYY-MM-DD')
+@click.option('--end', help='기사 종료 날짜 YYYY-MM-DD')
+@click.option('--publisher', help='언론사 또는 출처')
+@click.option('--limit', type=click.IntRange(1, 500))
 @command
-def market_news():
+def market_news(symbol, start, end, publisher, limit):
     """모든 실행기가 함께 쓰는 최근 시장 뉴스(저장된 것)"""
-    return reads.file_answer(nh() / 'news-cache.json', ['fetched', 'rows', 'error'], 600)
+    start = day_of(start) if start else None
+    end = day_of(end) if end else None
+    if start and end and start > end:
+        raise Refused('시작 날짜가 종료 날짜보다 늦습니다.', code=2)
+    if symbol:
+        code = code_of(symbol)
+        path = nh() / 'stock-news-cache.json'
+        answer = reads.file_answer(path, stale_s=600)
+        if not isinstance(answer.data, dict):
+            raise Refused('저장된 종목 뉴스 형식이 올바르지 않습니다.', code=6)
+        entry = answer.data.get(code)
+        if not isinstance(entry, dict):
+            raise Refused(f'{code}의 저장된 뉴스가 없습니다.', code=5)
+        answer.data = {'symbol': code, **entry}
+    else:
+        answer = reads.file_answer(nh() / 'news-cache.json', ['fetched', 'rows', 'error'], 600)
+    rows = answer.data.get('rows')
+    if not isinstance(rows, list):
+        raise Refused('저장된 뉴스 형식이 올바르지 않습니다.', code=6)
+    try:
+        fetched = datetime.fromisoformat(answer.data['fetched'])
+        if fetched.utcoffset() is None:
+            raise ValueError
+        elapsed = (datetime.now(KST) - fetched).total_seconds()
+        if elapsed < 0:
+            answer.warnings.append('뉴스 수집 시각이 미래로 기록되어 신선도를 확인할 수 없습니다.')
+        elif elapsed > 600:
+            answer.warnings.append('이 뉴스의 마지막 수집 기록이 오래되었습니다.')
+    except (KeyError, TypeError, ValueError):
+        answer.warnings.append('뉴스 수집 시각이 없어 신선도를 확인할 수 없습니다.')
+
+    def matches(row):
+        if not isinstance(row, dict):
+            return False
+        day = str(row.get('published') or '')[:10]
+        source_name = str(row.get('publisher') or row.get('source') or '')
+        return ((not (start or end) or bool(re.fullmatch(r'\d{4}-\d{2}-\d{2}', day)))
+                and (not start or day >= start) and (not end or day <= end)
+                and (not publisher or publisher.casefold() in source_name.casefold()))
+    filtered = [row for row in rows if matches(row)]
+    answer.data['rows'] = filtered[:limit] if limit else filtered
+    return answer
 
 
 @market.command('bars')

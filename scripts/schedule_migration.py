@@ -306,8 +306,12 @@ def create_plan(runtime, target, bundle=None, jobs=(), receipt=None, source_key=
             shape = {'always': False, 'state': '등록됨', **cron_job(row['cron'])}
             next_at = job_next_start(shape, now)
             row['next_run'] = next_at.isoformat() if next_at else None
-        if job['kind'] != KINDS[1] or job['key'] not in dispatch.TARGETS or not row['cron']:
-            row.update(status='유지', reason='원본 실행 환경 또는 별도 작업 검증이 필요합니다.')
+        if job['kind'] != KINDS[1]:
+            row.update(status='유지', reason='현재 이전 실행기는 Claude 정기 예약만 지원합니다. 원본 스케줄러에서 이 작업을 관리하세요.')
+        elif not row['cron']:
+            row.update(status='유지', reason='일회성 예약은 이 이전 실행기에서 지원하지 않습니다.')
+        elif job['key'] not in dispatch.TARGETS:
+            row.update(status='유지', reason='이 작업은 현재 이전 실행기의 실행·저장 경로에 등록되지 않았습니다.')
         elif profile['provider'] == 'Antigravity' and job['key'] not in dispatch.ANTIGRAVITY_TARGETS:
             row.update(status='대기', reason='Antigravity에 연결된 자료 수집·출력 경로가 아직 없는 작업입니다.')
         elif receipt and (row['previous_saved'] or job['key'] in imported

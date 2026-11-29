@@ -3,10 +3,12 @@ from streamlit.testing.v1 import AppTest
 
 
 import api_status_view
+from ai_search_fixture import mock_search_runtime
 
 
 @pytest.fixture(autouse=True)
 def isolate_liner_history(tmp_path, monkeypatch):
+    mock_search_runtime(tmp_path, monkeypatch)
     monkeypatch.setattr('liner_history.path', lambda: tmp_path / 'ai-search-history.sqlite3')
 
 
@@ -37,8 +39,8 @@ def test_liner_search_can_render_twice_without_widget_conflicts(monkeypatch):
 
     def app():
         import api_status_view
-        api_status_view.liner_search(True)
-        api_status_view.liner_search(True, prefix='quick_liner')
+        api_status_view.liner_search()
+        api_status_view.liner_search(prefix='quick_liner')
 
     at = AppTest.from_function(app).run()
     assert not at.exception
@@ -79,7 +81,7 @@ def test_liner_market_analysis_keeps_news_context_and_sources(tmp_path, monkeypa
 
     def app():
         import api_status_view
-        api_status_view.liner_search(True, prefix='quick_liner')
+        api_status_view.liner_search(prefix='quick_liner')
 
     at = AppTest.from_function(app).run()
     at.button(key='quick_liner_issue_0').click().run()
@@ -121,7 +123,7 @@ def test_liner_chat_accepts_a_question_without_a_search_or_news(monkeypatch):
 
     def app():
         import api_status_view
-        api_status_view.liner_search(True, prefix='quick_liner')
+        api_status_view.liner_search(prefix='quick_liner')
 
     at = AppTest.from_function(app).run()
     assert not at.exception
@@ -160,7 +162,7 @@ def test_liner_chat_keeps_internal_answers_out_of_liner_and_search_history(monke
 
     def app():
         import api_status_view
-        api_status_view.liner_search(True, prefix='quick_liner')
+        api_status_view.liner_search(prefix='quick_liner')
 
     at = AppTest.from_function(app).run()
     at.chat_input(key='quick_liner_follow_up').set_value(question).run()
@@ -240,7 +242,7 @@ def test_liner_chat_reads_live_balance_and_keeps_it_out_of_liner(tmp_path, monke
 
     def app():
         import api_status_view
-        api_status_view.liner_search(True, prefix='quick_liner')
+        api_status_view.liner_search(prefix='quick_liner')
 
     at = AppTest.from_function(app).run()
     at.chat_input(key='quick_liner_follow_up').set_value(query).run()
@@ -291,7 +293,7 @@ def test_liner_chat_grounds_service_questions_in_local_guides(monkeypatch):
 
     def app():
         import api_status_view
-        api_status_view.liner_search(True, prefix='quick_liner')
+        api_status_view.liner_search(prefix='quick_liner')
 
     at = AppTest.from_function(app).run()
     composer = at.chat_input(key='quick_liner_follow_up')
@@ -322,7 +324,7 @@ def test_liner_suggestions_and_history_replay_search_and_chat(monkeypatch):
 
     def app():
         import api_status_view
-        api_status_view.liner_search(True, prefix='quick_liner')
+        api_status_view.liner_search(prefix='quick_liner')
 
     at = AppTest.from_function(app).run()
     assert not at.exception
@@ -384,7 +386,7 @@ def test_liner_is_optional_and_only_searches_on_submit(tmp_path, monkeypatch):
         assert not at.exception
         status = at.dataframe[0].value
         assert status.loc[status['API'] == 'Liner', '상태'].item() == '미사용'
-        assert [item.key for item in at.text_input] == ['api_liner_talk_find'] and all(item.disabled for item in at.chat_input)
+        assert [item.key for item in at.text_input if item.key != 'api_liner_provider_model'] == ['api_liner_talk_find'] and all(item.disabled for item in at.chat_input)
         assert any('LINER_API_KEY' in item.value for item in at.info)
         post.assert_not_called()
 
@@ -430,7 +432,7 @@ def test_liner_guide_remains_available_while_waiting_for_an_answer(monkeypatch):
 
     def app():
         import api_status_view
-        api_status_view.liner_search(True, prefix='quick_liner')
+        api_status_view.liner_search(prefix='quick_liner')
 
     at = AppTest.from_function(app).run()
     try:
@@ -490,7 +492,7 @@ def liner_app(prefix='quick_liner'):
 
     def app():
         import api_status_view
-        api_status_view.liner_search(True, prefix='quick_liner')
+        api_status_view.liner_search(prefix='quick_liner')
     return AppTest.from_function(app).run(timeout=30)
 
 
@@ -1008,3 +1010,49 @@ def test_a_typed_in_script_does_not_mark_an_api_as_failing():
     state = lambda who: api_status_view.provider_states([row(who)], {}, now)['naver'][0]  # noqa: E731
     assert (state('market_movers'), state('-')) == ('실패', '호출 없음')
     assert api_status_view.cat.CALLERS['-'].startswith('임시')
+
+
+def test_a_question_submitted_as_the_connection_drops_stays_in_the_input(monkeypatch):
+    import ai_search
+    from unittest.mock import Mock
+
+    ask = Mock()
+    monkeypatch.setattr(api_status_view, 'ask_liner', ask)
+    at = liner_app()
+    draft = '연결이 복구되면 보낼 질문'
+    at.session_state['quick_liner_sent'] = draft
+    monkeypatch.setattr(ai_search, 'status', lambda _: ai_search.Status(False, '연결 확인 중'))
+    at.run()
+    assert at.chat_input(key='quick_liner_follow_up').disabled
+    assert at.chat_input(key='quick_liner_follow_up').value == draft
+    ask.assert_not_called()
+
+
+def test_completed_error_from_a_different_provider_is_not_shown_in_the_current_provider():
+    import ai_search
+
+    at = liner_app()
+    at.session_state['quick_liner_notice'] = ('error', '이전 제공자 요청 오류', {
+        'configured': ai_search.Selection('codex'),
+        'kind': '질문',
+        'query': '이전 요청',
+    })
+    at.run()
+    assert not any(message.value == '이전 제공자 요청 오류' for message in at.error)
+    assert not any(button.key == 'quick_liner_retry' for button in at.button)
+
+
+def test_restored_search_cache_enables_chat_in_the_same_render(monkeypatch):
+    import ai_search
+
+    restored = False
+
+    def restore(_configured):
+        nonlocal restored
+        restored = True
+
+    monkeypatch.setattr(ai_search, 'ensure_connection', restore)
+    monkeypatch.setattr(ai_search, 'status', lambda _: ai_search.Status(restored, '확인 결과'))
+    at = liner_app()
+    assert any('검색 사용 가능' in node.value for node in at.markdown)
+    assert not at.chat_input(key='quick_liner_follow_up').disabled

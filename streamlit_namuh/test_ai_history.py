@@ -6,6 +6,7 @@ from streamlit.testing.v1 import AppTest
 
 import api_status_view as view
 import liner_history
+from ai_search_fixture import mock_search_runtime
 
 PREFIX = 'quick_liner'
 
@@ -13,6 +14,7 @@ PREFIX = 'quick_liner'
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     import liner_search
+    mock_search_runtime(tmp_path, monkeypatch)
     monkeypatch.setattr('liner_history.path', lambda: tmp_path / 'ai-search-history.sqlite3')
     monkeypatch.setattr(view, 'liner_issues', lambda: ('2026-11-20', [{'title': '나스닥 급락', 'stars': 5, 'link': 'https://a.kr'}]))
     monkeypatch.setattr(liner_search, 'search', lambda q: [{'제목': f'{q} 기사', '원문 링크': 'https://example.org', '발행일': '', '요약': ''}])
@@ -30,7 +32,7 @@ def asked(monkeypatch):
 def wide():
     def app():
         import api_status_view
-        api_status_view.liner_search(True, prefix='quick_liner')
+        api_status_view.liner_search(prefix='quick_liner')
     return AppTest.from_function(app).run(timeout=30)
 
 
@@ -417,12 +419,13 @@ def test_a_failed_follow_up_can_be_retried_into_the_same_talk(monkeypatch):
     assert [t['question'] for t in liner_history.load(first)['turns']] == ['q0', '이어서'] and len(liner_history.load(other)['turns']) == 1
 
 
-def test_past_talks_are_readable_without_a_key_and_nothing_can_be_sent():
+def test_past_talks_are_readable_without_a_key_and_nothing_can_be_sent(tmp_path):
+    (tmp_path / 'search.env').unlink()
     made = talks(1)[0]
 
     def app():
         import api_status_view
-        api_status_view.liner_search(False, prefix='quick_liner')
+        api_status_view.liner_search(prefix='quick_liner')
     at = AppTest.from_function(app).run(timeout=30)
     assert any('LINER_API_KEY' in i.value for i in at.info)
     at.button(key=f'{PREFIX}_talk_{made}').click().run()

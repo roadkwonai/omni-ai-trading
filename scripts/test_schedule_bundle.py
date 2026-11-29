@@ -60,3 +60,20 @@ def test_inventory_does_not_export_prompt_with_secret(tmp_path, monkeypatch):
     assert item['prompt'] is None and item['prompt_sha256'] is None
     assert item['prompt_status'] == '민감정보 확인 필요'
     assert 'abcdefghijklmnop' not in json.dumps(item, ensure_ascii=False)
+
+
+def test_codex_prompt_tracks_the_portable_skill_and_its_references(tmp_path, monkeypatch):
+    monkeypatch.setattr(bundle.schedules, 'REPO', tmp_path)
+    task = tmp_path / 'ops/scheduled-tasks/review/SKILL.md'
+    reference = tmp_path / '.claude/skills/audit/references/day.md'
+    skill = reference.parent.parent / 'SKILL.md'
+    task.parent.mkdir(parents=True)
+    reference.parent.mkdir(parents=True)
+    task.write_text('Read .claude/skills/audit/SKILL.md.')
+    skill.write_text('Read references/day.md.')
+    reference.write_text('original')
+    names = bundle._dependencies('Read ops/scheduled-tasks/review/SKILL.md')
+    snapshot = bundle.dependency_hashes(names)
+    assert len(snapshot) == 3
+    reference.write_text('updated')
+    assert snapshot != bundle.dependency_hashes(names)

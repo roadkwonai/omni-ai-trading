@@ -1199,23 +1199,32 @@ def claim_requests(root, key):
     taken again; apply_manual records the claims it applied, so a claim is never applied twice. Never raises (a request
     that cannot be taken waits; the cycle's stop and loss latch must run). Exit and buy values can be shares or a dated
     amount request; None for exit means sell all. IDs identify each claimed file."""
+    from manual_requests import locked
+
     out = {'exit': {}, 'buy': {}, 'ids': {}}
     for kind, path, parse in (('exit', exit_request_path(root, key), _exit_requests),
                               ('buy', manual_buy_path(root, key), _buy_requests)):
         claim = path.with_name(path.name + CLAIM)
+        if not claim.exists() and not path.exists():
+            continue
         try:
-            if not claim.exists():
-                os.rename(path, claim)
-            st = claim.stat()
+            with locked(path):
+                if not claim.exists():
+                    os.rename(path, claim)
+                st = claim.stat()
+                out[kind], out['ids'][kind] = parse(claim), f'{st.st_ino}:{st.st_mtime_ns}:{st.st_size}'
         except OSError:  # nothing requested (or not takeable now)
             continue
-        out[kind], out['ids'][kind] = parse(claim), f'{st.st_ino}:{st.st_mtime_ns}:{st.st_size}'
     return out
 
 
 def release_requests(root, key):
+    from manual_requests import locked
     for path in (exit_request_path(root, key), manual_buy_path(root, key)):
-        path.with_name(path.name + CLAIM).unlink(missing_ok=True)
+        if not path.with_name(path.name + CLAIM).exists():
+            continue
+        with locked(path):
+            path.with_name(path.name + CLAIM).unlink(missing_ok=True)
 
 
 def manual_path(root, record):

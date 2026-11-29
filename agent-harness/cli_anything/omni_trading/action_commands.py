@@ -31,54 +31,58 @@ def make(action, reason, **args):
     return approval.plan_action(nh(), action, reason, **args)
 
 
-def sized(qty, everything):
-    if (qty is None) is not everything:
-        raise Refused('--qty와 --all 중 하나를 쓰세요.', code=2)
-    return qty
+def sized(qty, everything, amount):
+    if sum((qty is not None, everything, amount is not None)) != 1:
+        raise Refused('--qty, --amount-krw, --all 중 하나를 쓰세요.', code=2)
+    return {'amount_krw': amount, 'day': datetime.now(KST).date().isoformat()} if amount is not None else qty
 
 
 @trade.command('paper-sell')
 @click.argument('code')
 @click.option('--qty', type=click.IntRange(1, 1_000_000))
+@click.option('--amount-krw', type=click.IntRange(1, 50_000_000_000), help='매도할 금액(원)')
 @click.option('--all', 'everything', is_flag=True, help='전량')
 @reason
 @command
-def trade_paper_sell(code, qty, everything, reason):
+def trade_paper_sell(code, qty, amount_krw, everything, reason):
     """모의 보유 종목 매도 요청 계획(실계좌 미러도 따라 매도)"""
-    return make('paper_sell', reason, code=code_of(code), qty=sized(qty, everything))
+    return make('paper_sell', reason, code=code_of(code), qty=sized(qty, everything, amount_krw))
 
 
 @trade.command('paper-buy')
 @click.argument('code')
-@click.option('--qty', type=click.IntRange(1, 1_000_000), required=True)
+@click.option('--qty', type=click.IntRange(1, 1_000_000))
+@click.option('--amount-krw', type=click.IntRange(1, 100_000_000), help='추가 매수 금액(원)')
 @reason
 @command
-def trade_paper_buy(code, qty, reason):
+def trade_paper_buy(code, qty, amount_krw, reason):
     """모의 보유 종목 추가 매수 요청 계획(실계좌 미러도 따라 매수)"""
-    return make('paper_buy', reason, code=code_of(code), qty=qty)
+    return make('paper_buy', reason, code=code_of(code), qty=sized(qty, False, amount_krw))
 
 
 @trade.command('live-sell')
 @click.argument('account')
 @click.argument('code')
 @click.option('--qty', type=click.IntRange(1, 1_000_000))
+@click.option('--amount-krw', type=click.IntRange(1, 1_000_000_000), help='매도할 금액(원)')
 @click.option('--all', 'everything', is_flag=True, help='전량(오늘 다시 사지 않음)')
 @reason
 @command
-def trade_live_sell(account, code, qty, everything, reason):
+def trade_live_sell(account, code, qty, amount_krw, everything, reason):
     """실계좌 매도 요청 계획(미러가 산 수량만, 외부 조회 1회)"""
-    return make('live_sell', reason, account=account, code=code_of(code), qty=sized(qty, everything))
+    return make('live_sell', reason, account=account, code=code_of(code), qty=sized(qty, everything, amount_krw))
 
 
 @trade.command('live-buy')
 @click.argument('account')
 @click.argument('code')
-@click.option('--qty', type=click.IntRange(1, 1_000_000), required=True)
+@click.option('--qty', type=click.IntRange(1, 1_000_000))
+@click.option('--amount-krw', type=click.IntRange(1, 1_000_000_000), help='추가 매수 금액(원)')
 @reason
 @command
-def trade_live_buy(account, code, qty, reason):
+def trade_live_buy(account, code, qty, amount_krw, reason):
     """실계좌 추가 매수 요청 계획(미러 보유 종목만, 외부 조회 1회)"""
-    return make('live_buy', reason, account=account, code=code_of(code), qty=qty)
+    return make('live_buy', reason, account=account, code=code_of(code), qty=sized(qty, False, amount_krw))
 
 
 @live.command('on')

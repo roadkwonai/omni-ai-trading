@@ -30,6 +30,8 @@ omni jev events --help
 
 ```bash
 .venv/bin/python -m pip install --no-deps -e agent-harness   # uv를 쓰면: uv pip install --python .venv --no-deps -e agent-harness
+.venv/bin/omni doctor --json
+.venv/bin/omni capabilities --json
 .venv/bin/omni status --json
 ```
 
@@ -39,6 +41,7 @@ omni jev events --help
 - `--agent <이름>` 또는 환경변수 `OMNI_AGENT`로 이력에 남을 이름을 정합니다. 예: `omni --agent codex settings plan …`. `--agent`는 명령 앞에, `--json`은 앞뒤 어디에나 씁니다.
 - 데이터는 `~/.vibe-trading`에 있습니다. 다른 위치를 쓰려면 `HOME`을 바꿉니다. `VIBE_TRADING_*` 환경변수로 일부만 옮기면 거절됩니다.
 - 터미널에서 인자 없이 실행하면 대화형 모드(`repl`)가 열립니다. 에이전트는 이 모드를 쓰지 않습니다.
+- `capabilities`의 `commands`는 현재 CLI의 명령·인자 목록입니다. 채팅 연동은 `channel_reads`에 등록된 로컬 조회를 사용합니다. Discord의 앱·봇 설치와 허용 설정은 [연동 가이드](integrations.md#discord-트레이딩봇)에서 확인합니다.
 
 ## 3. 답 읽기
 
@@ -116,7 +119,7 @@ omni jev events --help
 | 장부 | 장기투자에서 `actual`(가상 계좌)과 장기투자 실계좌 키 |
 | 엔진 모드 | `both` 둘 다 · `jev` Jev만(**장기투자는 꺼짐**) · `vibe` 장기투자만 · `off` 모두 끔 |
 | 하루 손실 정지 | 그날 새 매수를 막는 실계좌 보호. DB `live_halts`는 이것이며 HALT가 아님 |
-| 그림자 | 비교용 가상 장부(`base`, `auto`, `dca_auto`). 주문 없음 |
+| 가상 비교 | 비교용 가상 장부(`base`, `auto`, `dca_auto`). 주문 없음 |
 | 실주문 스위치(`live_orders`) | 켜진 계좌만 실제 주문이 나감 |
 | HALT | 모든 실주문을 막음. **손절 주문도 막힘** |
 | STOP | 실행기 중단 요청. 멈춘 동안 손절·익절 감시도 없음 |
@@ -135,6 +138,7 @@ omni jev events --help
 | 잔고, 전체 손익 | `omni status balance` |
 | 오늘 얼마 벌었어? | `omni status realized` |
 | 오늘 뭐 사고팔았어? | `omni status trades` (다른 날은 `--day 2026-11-23`) |
+| 특정 계좌·종목의 체결만 볼래 | `omni status trades --account paper-shared --symbol 005930 --limit 20` (다음 페이지는 `next_offset`을 `--offset`에 전달) |
 | 오늘 무슨 일이 있었어? | `omni status timeline` |
 | 실계좌 잔고를 새로 조회해 줘 | `omni live balance live-1`(기록 안 함) 또는 `omni status refresh`(기록함) |
 | 이번 주·이번 달 얼마 벌었어? (모의·실계좌) | `omni journal week` · `omni journal period 2026-11`의 `books`·`monthly` (실현손익, 장부별) |
@@ -149,6 +153,11 @@ omni jev events --help
 | 왜 안 샀어? | `omni jev blocks` → 자세히 `omni jev events --reason <사유> --limit 5` |
 | 이 종목 왜 샀어/팔았어? | `omni status trades` → `omni jev events --symbol 069500` (다른 날은 둘 다 `--day`) |
 | Jev가 뭘 근거로 봤어? | `omni jev explain --at 10:30` (그 시각부터 첫 판단. 다른 날은 `--at 2026-11-23T10:30`) |
+| 종목의 저장 입력·시황·차단·체결은? | `omni jev explain --day 2026-11-27 --symbol 005930 --limit 5` |
+| 저장 종목 뉴스와 제공처 상태는? | `omni market news --symbol 005930 --limit 20` |
+| 호출 제한 실패 기록은? | `omni ops api --day 2026-11-27 --status 429` |
+| 신규주 10·20분과 강도 평가 재현은? | `omni research opening --start 2026-11-27 --end 2026-11-27` |
+| 인버스 보류와 사후 관측은? | `omni research inverse --day 2026-11-27` |
 | 지금 시황이면 어떻게 움직여? | `omni jev strategy` (예상이며 판단 기록 아님) |
 | 켜진 제한은? | `omni jev restrictions` |
 | 낙폭과대는? | `omni jev oversold` · `omni jev v2-samples` |
@@ -175,7 +184,7 @@ omni jev events --help
 | --- | --- |
 | 오늘 판단·국면 | `omni lt today` |
 | 언제 사? (타점) | `omni lt levels` · 여운봉 장부는 `omni lt yeo` |
-| 순자산·그림자 | `omni lt nav --days 20` |
+| 순자산·가상 비교 | `omni lt nav --days 20` |
 | 왜 샀어? | `omni lt orders --why --day 2026-11-23` |
 | 비중을 바꾸면? | `omni lt preview lt.weights.NDX=0.25 lt.weights.SPX=0.35` (저장 안 함). 합계가 100%여야 하므로 **무엇을 줄일지 먼저 물음**. 여운봉 매매법 장부에는 쓰이지 않음 |
 | 적립식은 얼마나 사? | `omni lt dca-preview actual` (저장·주문 안 함). 장부는 `actual`(가상 계좌)이나 `live-2` |
@@ -372,6 +381,7 @@ omni settings revert 203 --reason "되돌림" --json
 | 알림 시험 | `ops notify-test` | 모든 알림 채널로 보냄 |
 
 - 사용자가 **종목·수량·계좌를 분명히 말하지 않았으면 먼저 묻습니다.** "조금 팔아"만으로는 부족합니다.
+- 네 매수·매도 요청은 `--amount-krw`로 원화 금액을 지정할 수 있습니다. 수량·전량과 함께 쓰지 않습니다. 실행기가 당일 지원을 확인한 뒤 주문 직전 호가로 수량을 계산합니다.
 - 계획에 `phrase`가 있으면 사용자가 그 문구를 **직접 말했을 때만** 넣습니다. 대신 채우지 않습니다.
 
 ```bash

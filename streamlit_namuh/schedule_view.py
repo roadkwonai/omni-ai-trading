@@ -19,6 +19,13 @@ COLORS = {'launchd 서비스': '#22c55e', 'Claude 예약 작업': '#a855f7', 'Co
 DAY_NAMES = '월화수목금토일'
 
 
+@st.cache_data(ttl=15, max_entries=8, show_spinner=False)
+def _job_snapshot(states, runtime):
+    from schedules import all_jobs
+
+    return all_jobs(states, runtime=runtime)
+
+
 def day_rows(jobs, day):
     """One row per job running on `day`: its first start, every start of the day as text, count, state."""
     import schedules as S
@@ -42,7 +49,7 @@ def date_text(value):
 
 
 def job_rows(jobs):
-    return [{'작업': j['name'], '구분': j['kind'], '상태': j['state'], '일정': j['when'],
+    return [{'작업': j['name'], '구분': j['kind'], '상태': '만료' if j.get('expired') else j['state'], '일정': j['when'],
              'AI': j.get('provider') or '시스템', '설정 모델': j.get('model') or '확인 불가',
              '최근 실행': date_text(j.get('last_run')) if j.get('last_run') else
                         f"관측 {date_text(j['last_observed'])}" if j.get('last_observed') else '기록 없음',
@@ -106,6 +113,7 @@ def _route_form(job, runtime):
         except (ValueError, OSError) as exc:
             st.error(str(exc))
         else:
+            _job_snapshot.clear()
             st.toast('AI 실행 설정을 저장했습니다.')
             st.rerun()
 
@@ -148,19 +156,53 @@ def job_detail(job, runtime):
         st.text(reports[picked]['result'])
 
 
+def _profile_form(migration, runtime):
+    panel = st.expander('AI 실행 프로필 등록', key='sched_profile_form', on_change='rerun')
+    if not panel.open:
+        return
+    with panel:
+        provider = st.selectbox('AI 제공자', migration.PROVIDERS, format_func=migration.PROVIDERS.__getitem__, key='sched_profile_provider')
+        with st.form('sched_profile_register'):
+            alias = st.text_input('계정 별칭', placeholder='work')
+            model = st.text_input('모델 ID', placeholder='CLI에 등록된 모델 ID')
+            if provider == 'antigravity':
+                credential = st.text_input('로컬 인증 파일 경로', type='password')
+                config = ''
+            else:
+                config = st.text_input('CLI 설정 폴더 (선택)')
+                credential = ''
+            submit = st.form_submit_button('프로필 등록')
+        if submit:
+            try:
+                migration.register_profile(runtime, provider, alias.strip(), model.strip(),
+                                           config_dir=config.strip() or None, credential_file=credential.strip() or None)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                st.error(str(exc))
+            else:
+                st.session_state.pop('sched_migration_plan', None)
+                st.success('프로필을 등록했습니다.')
+
+
 def migration_dialog(runtime):
     """Prepare and inspect a portable schedule migration."""
     import schedule_bundle as bundle
     import schedule_migration as migration
 
     st.caption('예약 목록과 일정, 지시문, 모델 설정을 파일로 보관하고 대상 계정의 이전 계획을 확인합니다.')
-    try:
-        exported = bundle.encode_bundle(runtime)
-    except (ValueError, OSError) as exc:
-        st.error(f'예약 목록을 준비하지 못했습니다. {exc}')
-    else:
+    st.caption('이전 계획은 검증된 Claude 정기 예약을 지원합니다. Codex 자체 예약과 일회성 작업은 원본 앱에서 관리합니다. Antigravity는 장중 진행 보고만 지원합니다.')
+    if st.button('예약 목록 내보내기 준비', key='sched_prepare_export'):
+        st.session_state.pop('sched_export_data', None)
+        try:
+            st.session_state['sched_export_data'] = (runtime, bundle.encode_bundle(runtime))
+        except (ValueError, OSError) as exc:
+            st.error(f'예약 목록을 준비하지 못했습니다. {exc}')
+    package = st.session_state.get('sched_export_data')
+    if package is not None and package[0] == runtime:
+        exported = package[1]
         st.download_button('예약 목록 내려받기', exported, file_name='omni-schedules.json', mime='application/json',
-                           key='sched_export', icon=':material/download:')
+                           key='sched_export', icon=':material/download:', on_click='ignore')
+
+    _profile_form(migration, runtime)
 
     upload = st.file_uploader('예약 목록 또는 서명된 인수 영수증', type=['json'], key='sched_import',
                               help='다른 기기에서 실행권을 인수하려면 원본의 서명된 영수증을 올리세요.')
@@ -179,12 +221,24 @@ def migration_dialog(runtime):
         st.error(f'AI 실행 프로필을 읽지 못했습니다. {exc}')
         return
     if not profiles:
-        st.info('대상 AI 실행 프로필을 먼저 등록해 주세요. `omni schedule profile-add <제공자> <별칭> --model <모델-ID>`')
+        st.info('대상 AI 실행 프로필을 먼저 등록해 주세요.')
         return
     options = {item['id']: item for item in profiles}
     target = st.selectbox('이전할 AI 계정', options, key='sched_migrate_target',
                           format_func=lambda key: f"{key} · {options[key].get('provider', '')} · {options[key].get('model', '')}",
                           required=True)
+    selected_profile = options[target]
+    if st.button('선택 모델 시험', key='sched_profile_probe', help='비식별 예제로 모델 응답을 한 번 확인합니다.'):
+        try:
+            selected_profile = migration.probe(runtime, target)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            st.error(str(exc))
+    if check := selected_profile.get('probe'):
+        if check.get('ok'):
+            observed = check.get('used_model') or '응답에 모델 ID가 없어 확인할 수 없음'
+            st.caption(f'예제 응답 통과 · 응답 모델 {observed}')
+        else:
+            st.warning('선택 모델이 예제 검증을 통과하지 못했습니다.')
     if st.button('이전 계획 확인', key='sched_migrate_plan', type='primary'):
         try:
             if uploaded is not None and not receipt:
@@ -228,6 +282,8 @@ def migration_dialog(runtime):
         if clicked:
             try:
                 st.session_state['sched_migration_result'] = operation(runtime, plan['id'])
+                if label != '확인':
+                    _job_snapshot.clear()
             except (ValueError, OSError, sqlite3.Error) as exc:
                 st.error(f'{label} 실패. {exc}')
     result = st.session_state.get('sched_migration_result')
@@ -262,12 +318,13 @@ def render(runtime=None):
     from automation_status import processes
 
     now = datetime.now(KST)
-    jobs = S.all_jobs(processes(), runtime=runtime)
+    jobs = _job_snapshot(processes(), runtime)
     st.subheader('자동 작업')
     st.caption('예약 작업과 서비스의 일정, 실행 모델, 최근 실행을 확인합니다. 모든 시각은 한국 시간입니다.')
     by = {kind: [job for job in jobs if job['kind'] == kind] for kind in S.KINDS}
     always = [j for j in by['launchd 서비스'] if j['always']]
-    claude, codex = by['Claude 예약 작업'], by['Codex 자동화']
+    claude = [job for job in by['Claude 예약 작업'] if not job.get('expired')]
+    codex = [job for job in by['Codex 자동화'] if not job.get('expired')]
     nxt = S.next_start(jobs, now)
     sc.row([{'label': '상시 서비스', 'value': f"{sum(j['state'] == '실행 중' for j in always)}/{len(always)} 실행 중", 'icon': 'dns',
              'tone': 'ok' if all(j['state'] == '실행 중' for j in always) else 'warn', 'sub': 'launchd 서비스'},
@@ -285,7 +342,9 @@ def render(runtime=None):
     order = sort.segmented_control('정렬', ['최근 실행순', '이름순'], default='최근 실행순', key='sched_sort',
                                    help='최근 실행순에서는 실제 실행 기록을 먼저 표시하고 관측 기록만 있는 작업을 뒤에 표시합니다.')
     active_only = active.checkbox('운용 중인 작업만', key='sched_active_only')
+    show_expired = active.checkbox('만료된 예약 포함', key='sched_show_expired', disabled=active_only)
     visible = [j for j in jobs if kinds in ('전체', j['kind']) and
+               (not j.get('expired') or (show_expired and not active_only)) and
                (not active_only or j['state'] not in S.NON_ACTIVE) and
                query.casefold() in ' '.join(str(j.get(k) or '') for k in ('name', 'key', 'provider', 'model', 'last_model')).casefold()]
     if visible:

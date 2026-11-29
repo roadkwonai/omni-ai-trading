@@ -26,6 +26,7 @@ def test_signed_transfer_executes_one_slot_with_antigravity(tmp_path, monkeypatc
     monkeypatch.setattr(schedule_bundle, 'inventory', lambda runtime: [job] if runtime == source else [])
     monkeypatch.setattr(handoff, 'claude_jobs', lambda: [native])
     monkeypatch.setattr(handoff, 'codex_jobs', lambda: [])
+    monkeypatch.setattr(dispatch, 'codex_migrations', lambda: {})
     monkeypatch.setattr(migration, 'claude_jobs', lambda: [])
     monkeypatch.setattr(migration, 'codex_jobs', lambda: [])
     monkeypatch.setattr(dispatch, 'claude_jobs', lambda: [])

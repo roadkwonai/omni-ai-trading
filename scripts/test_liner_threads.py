@@ -157,3 +157,40 @@ def test_the_edges_of_the_lists(monkeypatch):
     for i in range(12):
         h.record('질문', f'q{i}')
     assert h.recent() == [('질문', f'q{i}') for i in range(11, 3, -1)]
+
+
+def test_an_existing_database_adds_backend_metadata_without_losing_old_turns():
+    original = h.save('대화', '기존 대화', turn())
+    with closing(sqlite3.connect(h.path())) as db, db:
+        db.execute('ALTER TABLE turns DROP COLUMN backend')
+        db.execute('PRAGMA user_version = 0')
+    assert h.load(original)['turns'][0]['question'] == 'ETF가 뭐예요?'
+    backend = {'provider': 'codex', 'model': 'gpt-test'}
+    h.save('대화', '새 대화', turn('새 질문', '새 답변', backend=backend), thread_id=original)
+    old, new = h.load(original)['turns']
+    assert old['answer'] == '상장지수펀드입니다.'
+    assert new['backend'] == backend
+    assert len(h.threads()) == 1
+
+
+def test_opening_a_talk_uses_one_snapshot_when_it_is_deleted_concurrently(monkeypatch):
+    from contextlib import contextmanager
+
+    first = h.save('대화', '가', turn())
+    original = h.ro_connect
+    deleted = []
+
+    @contextmanager
+    def reading(*args, **kwargs):
+        with original(*args, **kwargs) as db:
+            def delete_before_turns(query):
+                if query.startswith('SELECT * FROM turns') and not deleted:
+                    deleted.append(True)
+                    h.delete(first)
+            db.set_trace_callback(delete_before_turns)
+            yield db
+
+    monkeypatch.setattr(h, 'ro_connect', reading)
+    opened = h.load(first)
+    assert deleted and opened['turns'][0]['answer'] == '상장지수펀드입니다.'
+    assert h.load(first) is None

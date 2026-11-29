@@ -14,12 +14,14 @@ import click
 
 from .core import approval, reads
 from .core import settings as S
+from .core.channel_reads import CHANNEL_READS
 from .core.output import KST, Answer, OmniError, Refused, command, source
 from .utils import omni_backend as backend
 
 DAY = re.compile(r'\d{4}-\d{2}-\d{2}')
 PERIOD = re.compile(r'\d{4}-(\d{2}-\d{2}|W\d{2}|\d{2})')
 KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,40}')
+CLI_VERSION = '0.1.0'
 
 
 def nh():
@@ -76,7 +78,7 @@ class Root(click.Group):
 @click.group(cls=Root, invoke_without_command=True, context_settings={'help_option_names': ['-h', '--help']})
 @click.option('--json', 'as_json', is_flag=True, help='한 줄 JSON으로 출력')
 @click.option('--agent', default=lambda: os.environ.get('OMNI_AGENT', 'cli'), help='이력에 남길 이름')
-@click.version_option('0.1.0', prog_name='omni')
+@click.version_option(CLI_VERSION, prog_name='omni')
 @click.pass_context
 def cli(ctx, as_json, agent):
     """Omni AI Trading의 기록을 조회하고 설정 변경을 계획하며, 사용자가 승인한 요청을 남깁니다. 직접 주문하지 않습니다."""
@@ -163,11 +165,14 @@ def status_alerts():
 
 
 @status.command('balance')
+@click.option('--engine', type=click.Choice(['jev', 'longterm']), help='운용 엔진')
+@click.option('--account', help='계좌 키(paper-shared, longterm-virtual, live-1 등)')
 @command
-def status_balance():
+def status_balance(engine, account):
     """계좌별·전체 잔고와 원금 대비 손익(실행기 기록)"""
-    files = [nh() / 'shared-etf-paper/account-snapshots.jsonl', *sorted(nh().glob('live-balance-*.jsonl')), nh() / LT_DB]
-    return Answer({'unit': '원, 수익률은 %', 'balances': reads.balance(nh())}, [source(f) for f in files])
+    root = nh()
+    files = [root / 'shared-etf-paper/account-snapshots.jsonl', *sorted(root.glob('live-balance-*.jsonl')), root / LT_DB]
+    return Answer({'unit': '원, 수익률은 %', 'balances': reads.balance(root, engine, account)}, [source(f) for f in files])
 
 
 @status.command('realized')
@@ -180,12 +185,21 @@ def status_realized():
 
 @status.command('trades')
 @click.option('--day')
+@click.option('--account', help='계좌 키(paper-shared, longterm-virtual, live-1 등)')
+@click.option('--symbol', help='6자리 종목코드')
+@click.option('--limit', type=click.IntRange(1, 500), help='한 번에 표시할 최대 거래 수')
+@click.option('--offset', default=0, type=click.IntRange(min=0), help='앞에서 건너뛸 거래 수, --limit과 함께 사용')
 @command
-def status_trades(day):
+def status_trades(day, account, symbol, limit, offset):
     """그날 모든 계좌의 거래"""
-    found = reads.trades(nh(), day_of(day))
+    if offset and limit is None:
+        raise Refused('--offset은 --limit과 함께 쓰세요.', code=2)
+    found = reads.trades(nh(), day_of(day), account=account, symbol=code_of(symbol) if symbol else None)
     warn = ['실계좌의 "가상" 행은 실체결이 없는 날의 추정입니다(실제 체결 아님).'] if any(str(r.get('source', '')).startswith('가상') for r in found) else []
-    return Answer({'trades': found}, warnings=warn)
+    if limit is None:
+        return Answer({'trades': found}, warnings=warn)
+    end = offset + limit
+    return Answer({'trades': found[offset:end], 'next_offset': end if end < len(found) else None}, warnings=warn)
 
 
 @status.command('timeline')
@@ -307,9 +321,24 @@ def jev_costs(day):
 @jev.command('explain')
 @click.option('--at', help='이 시각 이후 첫 판단: HH:MM(오늘) 또는 YYYY-MM-DDTHH:MM')
 @click.option('--since', help='YYYY-MM-DD')
+@click.option('--day', help='판단 날짜 YYYY-MM-DD')
+@click.option('--symbol', help='판단에 포함된 6자리 종목코드')
+@click.option('--cycle', help='연결된 회차 ID')
+@click.option('--limit', default=20, type=click.IntRange(1, 100), help='최대 판단 개수')
 @command
-def jev_explain(at, since):
+def jev_explain(at, since, day, symbol, cycle, limit):
     """Jev 판단 설명(기록)"""
+    if day or symbol or cycle or click.get_current_context().get_parameter_source('limit') == click.core.ParameterSource.COMMANDLINE:
+        if at or since:
+            raise Refused('--day, --symbol, --cycle은 --at, --since와 함께 쓸 수 없습니다.', code=2)
+        from .core import evidence
+        if symbol:
+            symbol = code_of(symbol)
+        if cycle and not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', cycle):
+            raise Refused('회차 ID 형식이 올바르지 않습니다.', code=2)
+        root = nh() / 'shared-etf-paper'
+        data, warnings = evidence.decisions(root, day_of(day), symbol, cycle, limit)
+        return Answer(data, [source(root / name) for name in ('market-research.sqlite3', 'trading-ledger.sqlite3', 'orders.sqlite3')], warnings)
     if at and since:
         raise Refused('--at과 --since 중 하나만 쓰세요.', code=2)
     reads.need(nh() / 'shared-etf-paper/market-research.sqlite3')
@@ -527,6 +556,37 @@ journal = group('journal', '매매일지')
 report = group('report', '리포트')
 compare = group('compare', '성과 비교')
 research = group('research', '연구 기록')
+
+
+@research.command('opening')
+@click.option('--start', required=True, help='관찰 시작 날짜 YYYY-MM-DD')
+@click.option('--end', required=True, help='관찰 종료 날짜 YYYY-MM-DD')
+@command
+def research_opening(start, end):
+    """저장 분봉으로 신규주 10·20분과 강도 평가 지연을 재현"""
+    start, end = day_of(start), day_of(end)
+    days = (date.fromisoformat(end) - date.fromisoformat(start)).days
+    if not 0 <= days < 31:
+        raise Refused('기간은 시작일부터 최대 31일입니다.', code=2)
+    root = nh() / 'shared-etf-paper'
+    for file in ('trading-journal.sqlite3', 'market-research.sqlite3', 'trading-ledger.sqlite3'):
+        reads.need(root / file)
+    return run_script('opening_replay.py', '--root', str(root), '--from-day', start, '--through-day', end)
+
+
+@research.command('inverse')
+@click.option('--day', help='관찰 날짜 YYYY-MM-DD')
+@command
+def research_inverse(day):
+    """인버스 매수 보류 설정과 30분 가상 관측 결과"""
+    root = nh()
+    path = root / 'shared-etf-paper/trading-ledger.sqlite3'
+    reads.need(path)
+    import inverse_observation
+    from src.tools.nh_buy_pause import buy_paused
+    data = inverse_observation.day_review(path, day_of(day))
+    return Answer({**data, 'buy_paused_now': buy_paused(inverse_observation.CODE)}, [source(path)],
+                  ['30분 가상 관측입니다. 체결·거래비용을 반영하지 않습니다.'])
 ops = group('ops', '운영')
 premarket = group('premarket', '장전')
 
@@ -565,10 +625,40 @@ def journal_report(day):
 
 
 @report.command('list')
+@click.option('--kind', help='리포트 종류')
+@click.option('--start', help='시작 날짜 YYYY-MM-DD')
+@click.option('--end', help='종료 날짜 YYYY-MM-DD')
+@click.option('--limit', type=click.IntRange(1, 500))
 @command
-def report_list():
+def report_list(kind, start, end, limit):
     """리포트 파일 목록"""
-    return {'reports': reads.documents(nh())}
+    start = day_of(start) if start else None
+    end = day_of(end) if end else None
+    if start and end and start > end:
+        raise Refused('시작 날짜가 종료 날짜보다 늦습니다.', code=2)
+    def report_day(key):
+        try:
+            if match := re.fullmatch(r'(\d{4})-W(\d{2})', key):
+                return date.fromisocalendar(int(match[1]), int(match[2]), 1).isoformat()
+            if match := re.fullmatch(r'(\d{4})-([QH])([1-4])', key):
+                part = int(match[3])
+                if match[2] == 'H' and part > 2:
+                    return None
+                return date(int(match[1]), (part - 1) * (3 if match[2] == 'Q' else 6) + 1, 1).isoformat()
+            if re.fullmatch(r'\d{4}', key):
+                return date(int(key), 1, 1).isoformat()
+            if re.fullmatch(r'\d{4}-\d{2}', key):
+                key += '-01'
+            return date.fromisoformat(key).isoformat()
+        except (ValueError, TypeError):
+            return None
+
+    reports = [r for r in reads.documents(nh()) if (not kind or r['kind'] == kind)
+               and (not (start or end) or ((day := report_day(r['key'])) is not None
+                    and (not start or day >= start) and (not end or day <= end)))]
+    if limit:
+        reports.sort(key=lambda row: report_day(row['key']) or '', reverse=True)
+    return {'reports': reports[:limit] if limit else reports}
 
 
 @report.command('read')
@@ -646,9 +736,20 @@ def ops_schedule(day):
 
 
 @ops.command('api')
+@click.option('--day', help='실패 기록 날짜 YYYY-MM-DD')
+@click.option('--provider', help='제공처 코드')
+@click.option('--caller', help='호출 프로그램')
+@click.option('--status', type=click.IntRange(100, 599), help='HTTP 상태 코드')
+@click.option('--limit', default=100, type=click.IntRange(1, 500), help='최대 실패 기록 개수')
 @command
-def ops_api():
+def ops_api(day, provider, caller, status, limit):
     """API 호출 부하와 거절"""
+    if (day or provider or caller or status is not None
+            or click.get_current_context().get_parameter_source('limit') == click.core.ParameterSource.COMMANDLINE):
+        from .core import evidence
+        root = nh()
+        return Answer(evidence.api_failures(root, day_of(day), provider, caller, status, limit),
+                      [source(root / 'api-calls.sqlite3')])
     return reads.api_load(nh())
 
 
@@ -1026,6 +1127,40 @@ def guide(words):
     warn = [] if found else ['검색어를 포함한 명령이 없습니다. 전체 명령은 `omni guide`로, 설정은 `omni settings list --find <검색어>`로 찾으세요.']
     return Answer({'commands': found, 'rules': ['직접 주문하는 명령은 없습니다. 매매 요청(trade)은 사용자가 승인 코드를 알려 준 뒤 실행기·미러가 가드를 거쳐 처리합니다.', '설정은 plan → (H면 approve → 사용자가 코드 확인) → apply 순서입니다.',
                                          '승인 코드를 추측하거나 DB를 고치지 않습니다.', '자세한 사용법은 docs/omni-cli.md, 명령·설정 목록은 docs/omni-cli-reference.md입니다.', '종료 코드: 0 성공 1 실패 2 사용법 3 승인 필요 4 거절 5 자료 없음·오래됨 6 외부 조회 실패']}, warnings=warn)
+
+
+@cli.command('capabilities')
+@command
+def capabilities():
+    """에이전트용 명령 ID·인자와 채팅 조회 허용 목록"""
+    def entries(node, path=()):
+        for name, found in sorted(node.commands.items()):
+            argv = (*path, name)
+            if isinstance(found, click.Group):
+                yield from entries(found, argv)
+                continue
+            yield {'id': ' '.join(argv), 'argv': argv, 'args': [
+                {'name': p.name, 'kind': p.param_type_name, 'type': p.type.name, 'required': p.required,
+                 'flags': p.opts if isinstance(p, click.Option) else [], 'nargs': p.nargs,
+                 **({'choices': p.type.choices} if isinstance(p.type, click.Choice) else {})}
+                for p in found.params]}
+
+    return {'schema_version': 1, 'cli_version': CLI_VERSION, 'commands': list(entries(cli)),
+            'channel_reads': {name: {'argv': spec.argv, 'label': spec.label, 'effect': 'local_read'}
+                              for name, spec in CHANNEL_READS.items()}}
+
+
+@cli.command('doctor')
+@command
+def doctor():
+    """저장소·런타임 경로 일치와 로컬 거래 기록을 점검"""
+    root = nh()
+    base = backend.repo()
+    version = (base / 'VERSION').read_text(encoding='utf-8').strip() if (base / 'VERSION').is_file() else None
+    files = ('accounts.json', 'shared-etf-paper/trading-ledger.sqlite3', 'shared-etf-paper/market-research.sqlite3',
+             'shared-etf-paper/account-snapshots.jsonl', 'vibe-longterm/longterm.sqlite3')
+    return {'cli_version': CLI_VERSION, 'product_version': version, 'runtime_consistent': True,
+            'records': {name: (root / name).is_file() for name in files}}
 
 
 from . import more_commands  # noqa: E402,F401 - registers the rest on the groups above (and action_commands)

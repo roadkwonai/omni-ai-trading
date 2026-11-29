@@ -16,7 +16,15 @@ KINDS = ('launchd 서비스', 'Claude 예약 작업', 'Codex 자동화')
 WEEKDAYS = frozenset(range(5))
 RRULE_DAYS = {'MO': 0, 'TU': 1, 'WE': 2, 'TH': 3, 'FR': 4, 'SA': 5, 'SU': 6}
 KST = ZoneInfo('Asia/Seoul')
-NON_ACTIVE = {'꺼짐', '일시 정지', '없음', '미등록', '확인 불가', '전환 대기', '이전 대기', '만료', '기록만 있음', '백업'}
+NON_ACTIVE = {'꺼짐', '일시 정지', '없음', '미등록', '확인 불가', '전환 대기', '이전 대기', '만료', '기록만 있음', '백업', 'Codex로 이전', '통합 종료'}
+
+
+def codex_migrations(folder=REPO / 'ops/scheduled-tasks'):
+    path = Path(folder) / 'codex-migration.json'
+    try:
+        return {row['source']: row for row in json.loads(path.read_text(encoding='utf-8'))}
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
 
 
 def timestamp(value):
@@ -211,9 +219,13 @@ def description(key, home=None):
 def claude_jobs(home=None):
     import skill_catalog as cat
     out = []
+    from state_sync import CODEX_HANDOFF_NOOP
+    migrated = codex_migrations()
     from schedule_history import claude_declared_model
+    now = datetime.now(KST)
     for e in claude_entries(home):
         shape = {'days': None, 'monthday': None, 'date': None, 'times': []}
+        at = None
         if e.get('cron'):
             try:
                 shape = cron_job(e['cron'])
@@ -222,8 +234,18 @@ def claude_jobs(home=None):
         elif (at := timestamp(e.get('schedule'))) is not None:
             shape = {'days': None, 'monthday': None, 'date': (at.year, at.month, at.day), 'times': [(at.hour, at.minute)]}
         declared = claude_declared_model(e['key'], home)
+        state = cat.job_state(e, home) if e['native'] else '백업'
+        if e['key'] in migrated and e['native']:
+            path = Path(home or Path.home()) / '.claude/scheduled-tasks' / e['key'] / 'SKILL.md'
+            try:
+                noop = CODEX_HANDOFF_NOOP in path.read_text(encoding='utf-8').splitlines()
+            except OSError:
+                noop = False
+            if not e['enabled'] or noop:
+                state = '통합 종료' if migrated[e['key']].get('status') == 'RETIRED' else 'Codex로 이전'
         out.append({'kind': KINDS[1], 'key': e['key'], 'name': e['name'], 'what': e.get('result') or '',
-                    'state': cat.job_state(e, home) if e['native'] else '백업', 'always': False, 'mode': e.get('permission_mode') or '',
+                    'state': state, 'always': False, 'mode': e.get('permission_mode') or '',
+                    'expired': at is not None and at <= now and (not e.get('enabled') or state == 'Codex로 이전'),
                     'skill': e.get('skill', ''), 'native': e['native'], 'enabled': e.get('enabled'), 'provider': 'Claude',
                     'model': e.get('model') or (f'{declared} (작업 선언)' if declared else '앱 기본 모델'), 'cron': e.get('cron'),
                     'when': cron_text(shape) if e.get('cron') and shape['times'] else e['when'] or '일정 확인 필요', **shape})
@@ -246,6 +268,8 @@ def _codex_records(base):
 def _rule_zone(raw, parts, recorded):
     """Desktop generations have stored both local wall time and UTC rules."""
     if re.search(r'DTSTART[^\n]*Z(?:\n|$)', raw) or parts.get('UNTIL', '').endswith('Z'):
+        return timezone.utc
+    if parts.get('BYMONTHDAY') and parts.get('FREQ') in {'MONTHLY', 'YEARLY'} and recorded.get('kind') == 'cron':
         return timezone.utc
     nominal = timestamp(recorded.get('next_run_nominal_at'))
     last = timestamp(recorded.get('last_run_at'))
@@ -276,21 +300,29 @@ def _codex_calendar(raw, entry, recorded):
     days = frozenset(RRULE_DAYS[d] for d in parts.get('BYDAY', '').split(',') if d in RRULE_DAYS)
     hours = [int(h) for h in parts.get('BYHOUR', '').split(',') if h.isdigit()]
     minutes = [int(m) for m in parts.get('BYMINUTE', '0').split(',') if m.isdigit()]
+    slots = sorted({(h, m) for h in hours for m in minutes if 0 <= h < 24 and 0 <= m < 60})
+    if parts.get('FREQ') == 'DAILY' and parts.get('BYSETPOS'):
+        positions = [int(p) for p in parts['BYSETPOS'].split(',') if p.lstrip('-').isdigit()]
+        slots = sorted({slots[p - 1 if p > 0 else p] for p in positions if 0 < abs(p) <= len(slots)})
     grouped = {}
     monday = datetime(2000, 1, 3, tzinfo=zone)
     for day in sorted(days or range(7)):
-        for h in hours:
-            for m in minutes:
-                if 0 <= h < 24 and 0 <= m < 60:
-                    at = (monday + timedelta(days=day, hours=h, minutes=m)).astimezone(KST)
-                    grouped.setdefault(at.weekday(), set()).add((at.hour, at.minute))
+        for h, m in slots:
+            at = (monday + timedelta(days=day, hours=h, minutes=m)).astimezone(KST)
+            grouped.setdefault(at.weekday(), set()).add((at.hour, at.minute))
     by_time = {}
     for day, slots in grouped.items():
         by_time.setdefault(tuple(sorted(slots)), set()).add(day)
     ordered = sorted(by_time.items(), key=lambda pair: min(pair[1]))
     by_month = parts.get('BYMONTHDAY')
-    if by_month and hours and len(ordered) == 1 and zone is KST:
-        label = f'매월 {by_month}일 {times_text(ordered[0][0])}'
+    occurrence = timestamp(recorded.get('next_run_nominal_at') or recorded.get('next_run_at'))
+    if occurrence is None and rule is not None and by_month:
+        if first := rule.after(default, inc=True):
+            occurrence = first.astimezone(KST)
+    if parts.get('COUNT') == '1' and occurrence:
+        label = f'한 번 · {occurrence:%Y-%m-%d %H:%M}'
+    elif by_month and hours and len(ordered) == 1 and occurrence and parts.get('FREQ') == 'MONTHLY':
+        label = f'매월 {occurrence.day}일 {times_text(ordered[0][0])}'
     elif ordered:
         label = ' · '.join(f'{days_text(ds)} {times_text(ts)}' for ts, ds in ordered)
     else:
@@ -324,21 +356,27 @@ def codex_jobs(home=None, repo=REPO):
             except (ValueError, TypeError, KeyError):
                 continue
     out = []
+    now = datetime.now(KST)
     for key, entry in entries.items():
         if not (any(str(cwd) == str(repo) or str(cwd).startswith(str(repo) + '/') for cwd in entry.get('cwds', []))
                 or re.search(re.escape(str(repo)) + r'(?![A-Za-z0-9_.-])', entry.get('prompt') or '')):
             continue
         recorded = records.get(key, {})
         status = recorded.get('status') or entry.get('status')
+        if status in {'DELETED', 'ARCHIVED'}:
+            continue
         raw = recorded.get('rrule') or entry.get('rrule') or ''
         rule, when, days, times = _codex_calendar(raw or 'FREQ=DAILY;COUNT=0', entry, recorded)
+        next_run = timestamp(recorded.get('next_run_nominal_at') or recorded.get('next_run_at'))
+        expired = (rule is not None and bool(re.search(r'\b(?:COUNT|UNTIL)=', raw))
+                   and (next_run is None or next_run <= now) and rule.after(now, inc=True) is None)
         model = recorded.get('model') or entry.get('model')
         default = '채팅 모델 상속' if (recorded.get('kind') or entry.get('kind')) == 'heartbeat' else '앱 기본 모델'
         out.append({'kind': KINDS[2], 'key': key, 'name': entry.get('name') or key, 'when': when,
                     'what': '', 'state': {'ACTIVE': '등록됨', 'PAUSED': '일시 정지'}.get(status, '확인 불가'),
                     'always': False, 'mode': recorded.get('reasoning_effort') or entry.get('reasoning_effort') or '',
                     'days': days if rule else frozenset(), 'monthday': None, 'date': None, 'calendar': rule,
-                    'next_run': timestamp(recorded.get('next_run_nominal_at') or recorded.get('next_run_at')),
+                    'next_run': next_run if not expired else None, 'expired': expired,
                     'times': times, 'model': model or default, 'provider': 'Codex'})
     return out
 

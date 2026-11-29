@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -26,9 +27,15 @@ def _time(value):
 
 def _json(path):
     try:
-        return json.loads(path.read_text(encoding='utf-8'))
+        stat = path.stat()
+        return _read_json(path, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     except (OSError, UnicodeError, ValueError):
         return None
+
+
+@lru_cache(maxsize=512)
+def _read_json(path, inode, size, modified, changed):
+    return json.loads(path.read_text(encoding='utf-8'))
 
 
 def claude_declared_model(task, home=None):
@@ -48,19 +55,23 @@ def claude_declared_model(task, home=None):
 
 
 def _claude(jobs, home):
+    wanted = {job['key'] for job in jobs if job['kind'] == 'Claude 예약 작업'}
+    if not wanted:
+        return {}
     base = home / 'Library/Application Support/Claude/claude-code-sessions'
     stores = sorted(base.glob('*/*/scheduled-tasks.json'), key=lambda p: p.stat().st_mtime)
     if not stores:
         return {}
     store = None
+    tasks = []
     for path in reversed(stores):
         data = _json(path)
         if isinstance(data, dict) and isinstance(data.get('scheduledTasks'), list):
             store = path
+            tasks = data['scheduledTasks']
             break
     if store is None:
         return {}
-    wanted = {job['key'] for job in jobs if job['kind'] == 'Claude 예약 작업'}
     rows = {key: [] for key in wanted}
     for path in store.parent.glob('*.json'):
         if path == store:
@@ -81,7 +92,7 @@ def _claude(jobs, home):
         rows[key].append({'started': started, 'finished': None, 'status': status,
                           'model': data.get('model') or None, 'provider': 'Claude', 'source': 'Claude 세션',
                           'observed': _time(data.get('lastActivityAt')), 'session_id': data.get('sessionId')})
-    for task in (_json(store) or {}).get('scheduledTasks', []):
+    for task in tasks:
         if not isinstance(task, dict):
             continue
         key = task.get('id')
@@ -106,39 +117,53 @@ def _db(path):
         return None
 
 
-def _codex(jobs, home):
+def _select_keys(db, sql, keys):
+    keys = sorted(keys)
+    for offset in range(0, len(keys), 400):
+        batch = keys[offset:offset + 400]
+        yield from db.execute(sql.format(keys=','.join('?' for _ in batch)), batch)
+
+
+def _codex(jobs, home, detailed):
     wanted = {job['key'] for job in jobs if job['kind'] == 'Codex 자동화'}
+    if not wanted:
+        return {}
     rows = {key: [] for key in wanted}
     db = _db(home / '.codex/sqlite/codex.db')
     if db is None:
         return {('Codex 자동화', k): v for k, v in rows.items()}
     try:
-        runs = list(db.execute('SELECT automation_id, thread_id, status, created_at, updated_at FROM automation_runs'))
-        last = list(db.execute('SELECT id, last_run_at FROM automations'))
+        cols = 'automation_id, thread_id, status, created_at, updated_at'
+        runs_sql = f'SELECT {cols} FROM automation_runs WHERE automation_id IN ({{keys}})'
+        if not detailed:
+            runs_sql = f'''SELECT {cols} FROM (
+                SELECT {cols}, ROW_NUMBER() OVER (
+                    PARTITION BY automation_id ORDER BY COALESCE(created_at, updated_at) DESC
+                ) AS run_rank FROM automation_runs WHERE automation_id IN ({{keys}})
+            ) WHERE run_rank <= 20'''
+        runs = list(_select_keys(db, runs_sql, wanted))
+        last = list(_select_keys(db, 'SELECT id, last_run_at FROM automations WHERE id IN ({keys})', wanted))
     except sqlite3.Error:
         return {('Codex 자동화', k): v for k, v in rows.items()}
     finally:
         db.close()
     thread_models = {}
-    state = _db(home / '.codex/sqlite/state_5.sqlite')
+    threads = {run['thread_id'] for run in runs if run['thread_id']}
+    state = _db(home / '.codex/sqlite/state_5.sqlite') if threads else None
     if state:
         try:
-            thread_models = {r['id']: r['model'] for r in state.execute('SELECT id, model FROM threads')}
+            thread_models = {r['id']: r['model'] for r in _select_keys(state, 'SELECT id, model FROM threads WHERE id IN ({keys})', threads)}
         except sqlite3.Error:
             pass
         finally:
             state.close()
     for run in runs:
         key = run['automation_id']
-        if key not in wanted:
-            continue
         rows[key].append({'started': _time(run['created_at']), 'finished': None, 'status': run['status'] or '상태 확인 불가',
                           'model': thread_models.get(run['thread_id']), 'provider': 'Codex', 'source': 'Codex 실행 기록',
                           'observed': _time(run['updated_at']), 'session_id': run['thread_id']})
     for automation in last:
         key = automation['id']
-        if key not in wanted:
-            continue
         started = _time(automation['last_run_at'])
         if started and not any(r['started'] and abs((r['started'] - started).total_seconds()) < 120 for r in rows[key]):
             rows[key].append({'started': started, 'finished': None, 'status': '시작 기록', 'model': None,
@@ -257,7 +282,7 @@ def native_history(jobs, home=None, runtime=None, detailed=False):
     runtime = Path(runtime or home / '.vibe-trading/nhplug')
     records = {}
     records.update(_claude(jobs, home))
-    records.update(_codex(jobs, home))
+    records.update(_codex(jobs, home, detailed))
     records.update(_launchd(jobs, home, runtime, detailed))
     for key, values in records.items():
         values.sort(key=lambda r: r['started'] or r.get('observed') or datetime.min.replace(tzinfo=KST), reverse=True)

@@ -3,6 +3,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 import api_status_view
+from ai_search_fixture import mock_search_runtime
 import ask_ai
 
 PREFIX = 'quick_liner'
@@ -12,7 +13,7 @@ PREFIX = 'quick_liner'
 def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr('liner_history.path', lambda: tmp_path / 'ai-search-history.sqlite3')
     monkeypatch.setattr(api_status_view, 'liner_issues', lambda: (None, []))
-    monkeypatch.setattr(api_status_view, 'credentials', lambda: {'LINER_API_KEY': True})
+    mock_search_runtime(tmp_path, monkeypatch)
     isolated.redraw = ask_ai._redraw_panel
     monkeypatch.setattr(ask_ai, '_redraw_panel', lambda: None)  # AppTest keeps only the fragment's elements after a keyed rerun
 
@@ -142,8 +143,8 @@ def test_the_selection_handler_reads_the_component_and_ignores_rubbish(monkeypat
     assert filled == []
 
 
-def test_nothing_is_offered_without_a_key(monkeypatch):
-    monkeypatch.setattr(api_status_view, 'credentials', lambda: {})
+def test_nothing_is_offered_without_a_key(tmp_path):
+    (tmp_path / 'search.env').unlink()
 
     def app():
         import ask_ai

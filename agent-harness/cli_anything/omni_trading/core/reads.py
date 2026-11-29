@@ -129,9 +129,21 @@ def alerts(nh):
     return overview.alerts(nh, dict(processes()), overview.latest_follow(nh), today(), datetime.now(KST))
 
 
-def balance(nh):
+def balance(nh, engine=None, account=None):
     overview, found = items(nh)
-    return overview.balance_overview(found, nh, today(), overview.principals_of(records(nh)))
+    saved = records(nh)
+    for item in found:
+        item.update(account_key='paper-shared' if item['key'] == 'jev' else item['key'],
+                    account_type='live' if item['kind'] == '실계좌' else 'paper',
+                    engine_key='longterm' if item['engine'] == '장기투자' else 'jev')
+    if engine or account:
+        found = [i for i in found if (engine is None or i['engine_key'] == engine)
+                 and (account is None or i['account_key'] == account)]
+    rows = overview.balance_overview(found, nh, today(), overview.principals_of(saved), include_observed_at=True)
+    for item, row in zip(found, rows):
+        row.update(account_key=item['account_key'], account_type=item['account_type'], engine=item['engine_key'],
+                   observed_at=seoul(row['observed_at']))
+    return rows[:len(found)] if engine or account else rows
 
 
 def realized(nh):
@@ -139,10 +151,12 @@ def realized(nh):
     return overview.realized_overview(found, datetime.now(KST))
 
 
-def trades(nh, day):
+def trades(nh, day, *, account=None, symbol=None):
     _, found = items(nh)
     keep = ('time', 'side', 'symbol', 'qty', 'price', 'pnl', 'route', 'reason', 'source')
-    return [{'account': i['label'], **{k: r.get(k) for k in keep if r.get(k) is not None}} for i in found for r in i['rows'] if str(r['time'])[:10] == day]
+    picked = [i for i in found if account is None or account == ('paper-shared' if i['key'] == 'jev' else i['key'])]
+    return [{'account': i['label'], **{k: r[k] for k in keep if r.get(k) is not None}}
+            for i in picked for r in i['rows'] if str(r['time'])[:10] == day and (symbol is None or r.get('symbol') == symbol)]
 
 
 def names(nh):

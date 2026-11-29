@@ -49,6 +49,21 @@ def test_codex_uses_retained_run_and_reports_fallback_start(tmp_path):
     assert rows[('Codex 자동화', 'other')][0]['source'] == 'Codex 예약 작업'
 
 
+def test_overview_limits_each_codex_job_but_detail_keeps_history(tmp_path):
+    folder = tmp_path / '.codex/sqlite'
+    folder.mkdir(parents=True)
+    with sqlite3.connect(folder / 'codex.db') as db:
+        db.execute('CREATE TABLE automation_runs (automation_id, thread_id, status, created_at, updated_at)')
+        db.execute('CREATE TABLE automations (id, last_run_at)')
+        db.executemany('INSERT INTO automation_runs VALUES (?, ?, ?, ?, ?)',
+                       [(key, str(i), 'OK', 1795566000000 + i * 1000, None) for key in ('local', 'other') for i in range(25)])
+    jobs = [{'kind': 'Codex 자동화', 'key': 'local'}]
+    overview = H.native_history(jobs, tmp_path)[('Codex 자동화', 'local')]
+    detail = H.native_history(jobs, tmp_path, detailed=True)[('Codex 자동화', 'local')]
+    assert [row['session_id'] for row in overview] == list(map(str, range(24, 4, -1)))
+    assert len(detail) == 25 and overview == detail[:20]
+
+
 def test_service_log_observation_is_not_a_start(tmp_path):
     log = tmp_path / 'nhplug/shared-etf-paper/com.vibetrading.premarket.log'
     log.parent.mkdir(parents=True)

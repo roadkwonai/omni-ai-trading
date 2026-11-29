@@ -333,7 +333,7 @@ def balance_snapshots(path, today):
     return last, first
 
 
-def balance_overview(items, runtime, today, principals=None):
+def balance_overview(items, runtime, today, principals=None, *, include_observed_at=False):
     """Balances of every account (user 2026-11-18): [{계좌, 구분, 총자산, 원금, 전체 손익, 전체 수익률, 매입, 평가손익,
     보유 수익률, 오늘 변동, 기준}] from the records the runners keep (no broker call), then '실계좌 합계' and '전체 합계'.
     전체 손익 = 총자산 − 원금 (the money put in, `principals` {item key: won}, set on the screen), so fees, taxes and
@@ -375,6 +375,8 @@ def balance_overview(items, runtime, today, principals=None):
                         '보유 수익률': rate(pnl, invested) if pnl is not None else None,
                         '오늘 변동': assets - first['total_assets'] if first else None,
                         '기준': f'{stamp[5:10]} 마감' if len(stamp) == 10 else stamp[11:16] if stamp.startswith(today) else stamp[5:16].replace('T', ' ')})
+        if include_observed_at:
+            row['observed_at'] = last['time'] if last else None
         out.append(row)
 
     def total(name, rows):

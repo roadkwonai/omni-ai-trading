@@ -20,6 +20,8 @@ import pandas as pd
 import streamlit as st
 from streamlit.errors import StreamlitAPIException
 
+import ai_search
+import ai_search_settings
 import api_calls
 import api_catalog as cat
 import api_load
@@ -370,7 +372,7 @@ def open_liner_search() -> None:
     </style>
     """)
     with st.container(key='quick_liner_panel'):
-        liner_search(True, prefix='quick_liner')
+        liner_search(prefix='quick_liner')
 
 
 def markdown_label(text: str) -> str:
@@ -464,22 +466,53 @@ def liner_search_results(results: list[dict[str, str]], prefix: str, query: str)
                            help='새 탭에서 원문을 엽니다. 공식 발표 시각, 문맥, 요약에 빠진 내용을 확인할 수 있습니다.')
 
 
-def queue_liner_request(prefix, kind, query, operation, **details):
+def search_selection() -> ai_search.Selection | None:
+    try:
+        return ai_search.selection()
+    except ai_search.Unavailable:
+        return None
+
+
+def search_settings():
+    configured = search_selection()
+    if ai_search_settings.local_connection_required(configured):
+        return configured, ai_search.Status(False, ai_search_settings.LOCAL_REQUIRED)
+    return configured, ai_search.status(configured)
+
+
+def _search_backend(configured, result):
+    if not isinstance(result, ai_search.Result):
+        return None
+    backend = {'provider': configured.provider, 'model': result.model}
+    if configured.effort:
+        backend['effort'] = configured.effort
+    return backend
+
+
+def queue_liner_request(prefix, kind, query, operation, *, configured=None, **details):
+    if st.session_state.get(f'{prefix}_pending'):
+        return
+
     def keep(result):
+        backend = _search_backend(configured, result)
+        if backend is not None:
+            answer, sources = result.answer, result.sources
+        else:
+            answer, sources = result
         if kind == '검색':
-            return liner_history.save('검색', query, {'question': query, 'answer': '', 'sources': result}, subject=details['subject'])
+            return liner_history.save('검색', query, {'question': query, 'answer': '', 'sources': sources, 'backend': backend},
+                                      subject=details['subject'])
         thread, local_query = details['thread'], details.get('local_query')
-        answer, sources = result
         return liner_history.save('대화', query, {
             'question': details['question'], 'answer': answer, 'sources': sources, 'guides': details['guides'],
-            'local': kind == '내부 조회', 'local_query': asdict(local_query) if local_query else None,
+            'local': kind == '내부 조회', 'local_query': asdict(local_query) if local_query else None, 'backend': backend,
         }, thread_id=thread.get('id'), subject=thread['subject'])
 
     for field in (f'{prefix}_notice', f'{prefix}_arrived', 'ai_draft'):  # the draft was sent
         st.session_state.pop(field, None)
     st.session_state[f'{prefix}_pending'] = {
         'kind': kind, 'query': query, 'started': time.monotonic(),
-        'future': liner_jobs.submit(kind, query, operation, keep), **details,
+        'future': liner_jobs.submit(kind, query, operation, keep), 'configured': configured, **details,
     }
     try:
         st.rerun(scope='fragment')  # the dialog or the floating panel alone
@@ -511,16 +544,19 @@ def finish_liner_request(prefix):
             st.session_state[f'{prefix}_arrived'] = {'id': talk, 'query': pending['query']}
             return None
         st.session_state[f'{prefix}_latest'] = pending['kind']
+        configured = pending.get('configured')
+        backend = _search_backend(configured, result)
         if pending['kind'] == '검색':
             st.session_state[f'{prefix}_subject'] = pending['subject']
-            st.session_state[f'{prefix}_results'] = result
+            st.session_state[f'{prefix}_results'] = result.sources
+            st.session_state[f'{prefix}_backend'] = backend
             st.session_state[f'{prefix}_found'] = talk
         else:
-            answer, sources = result
+            answer, sources = (result.answer, result.sources) if backend else result
             thread = pending['thread']
             thread['id'] = talk or thread.get('id')
             thread['turns'].append({'question': pending['question'], 'answer': answer,
-                                    'sources': sources, 'guides': pending['guides'],
+                                    'sources': sources, 'guides': pending['guides'], 'backend': backend,
                                     'local': pending['kind'] == '내부 조회', 'local_query': pending.get('local_query'),
                                     'time': datetime.now(KST).isoformat()})
             st.session_state[f'{prefix}_chat'] = thread
@@ -658,7 +694,7 @@ def new_liner_chat(prefix: str) -> None:
     st.session_state.update({f'{prefix}_latest': '질문', f'{prefix}_box': False})
 
 
-def liner_notice(prefix: str, busy: bool, available: bool = True) -> None:
+def liner_notice(prefix: str, busy: bool, available: bool = True, configured=None) -> None:
     """The running request and what the last one left to say."""
     if pending := st.session_state.get(f'{prefix}_pending'):
         liner_progress(pending)
@@ -670,6 +706,8 @@ def liner_notice(prefix: str, busy: bool, available: bool = True) -> None:
     if notice := st.session_state.get(f'{prefix}_notice'):
         kind, message, failed = notice
         if kind == 'error':
+            if failed.get('configured') not in (None, configured):
+                return
             st.error(message)
             with st.container(horizontal=True, vertical_alignment='center'):
                 liner_request_text(failed['query'])
@@ -688,8 +726,8 @@ def liner_form(prefix: str, busy: bool) -> tuple[str, bool]:
                                   label_visibility='collapsed', placeholder='웹에서 찾기: 종목명, 종목코드, 시장 이슈')
             submitted = st.form_submit_button('검색', key=f'{prefix}_submit', icon=':material/search:', type='primary',
                                               disabled=busy, help='검색어로 웹에서 제목, 발행일, 요약과 원문 링크를 최대 10개 찾습니다. 검색 요청 요금이 적용됩니다.')
-    st.caption('웹 검색과 웹·가이드 질문에는 Liner API 요금이 적용됩니다.',
-               help='웹 요청은 Liner에 전송되며 완료한 요청은 로컬 이력에 저장됩니다. 채팅의 내부 데이터 조회는 대시보드에서 처리합니다.')
+    st.caption('웹 요청은 선택한 제공자에게 전송되며 사용량이 적용됩니다.',
+               help='완료한 요청은 로컬 이력에 저장됩니다. 계좌와 체결 조회는 대시보드에서 처리합니다.')
     return query, submitted
 
 
@@ -718,12 +756,16 @@ def liner_news(prefix: str, busy: bool) -> dict | None:
 
 
 def queue_liner_search(prefix: str, subject: dict) -> None:
-    from liner_search import search
-
+    configured, status = search_settings()
+    if not status.ready:
+        st.info(status.message)
+        return
     query = subject['주제'].strip()
-    if query:
-        queue_liner_request(prefix, '검색', query, lambda: search(query), subject={**subject, '주제': query})
-    st.info('검색어를 입력하세요.')
+    if not query:
+        st.info('검색어를 입력하세요.')
+        return
+    queue_liner_request(prefix, '검색', query, lambda: ai_search.execute(configured, search=query),
+                        configured=configured, subject={**subject, '주제': query})
 
 
 def analyze_liner(prefix: str) -> None:
@@ -741,6 +783,7 @@ def liner_results(prefix: str, busy: bool) -> None:
         st.button('오늘 주식시장 영향 분석', icon=':material/auto_awesome:', key=f'{prefix}_analyze', on_click=analyze_liner, args=(prefix,),
                   disabled=busy or st.session_state.get(f'{prefix}_kept_mode') == '내부 데이터',
                   help='자동 모드에서 이 주제로 새 웹 분석을 요청합니다(요금 적용). 관련 지수·업종과 확인할 지표를 최신 출처와 함께 찾아봅니다.')
+    show_backend(st.session_state.get(f'{prefix}_backend'))
     if results:
         with st.expander(f'검색 결과 {len(results)}건', expanded=st.session_state.get(f'{prefix}_latest') == '검색'):
             st.caption('형광펜은 검색어와 요약의 주요 숫자입니다.')
@@ -750,7 +793,7 @@ def liner_results(prefix: str, busy: bool) -> None:
 
 
 def forget_search(prefix: str) -> None:
-    for field in ('results', 'subject', 'found'):
+    for field in ('results', 'subject', 'found', 'backend'):
         st.session_state.pop(f'{prefix}_{field}', None)
 
 
@@ -764,10 +807,11 @@ def turn_guide(prefix: str) -> None:
     st.session_state[f'{prefix}_guide'] = not st.session_state.get(f'{prefix}_guide')
 
 
-def liner_search(available: bool, prefix: str = 'api_liner') -> None:
+def liner_search(prefix: str = 'api_liner') -> None:
     import ai_history
 
     busy = finish_liner_request(prefix) is not None
+    configured = search_selection()
     guide = st.session_state.get(f'{prefix}_guide', False)
     with st.container(horizontal=True, horizontal_alignment='distribute', vertical_alignment='center', key=f'{prefix}_bar'):
         with st.container(horizontal=True, width='content'):
@@ -781,17 +825,23 @@ def liner_search(available: bool, prefix: str = 'api_liner') -> None:
                 close_liner_search()
                 st.session_state['ai_float_open'] = True
                 st.rerun()
-            if available and not guide:
-                panel_button(prefix, 'side', '뉴스·추천', 'right')
-    liner_notice(prefix, busy, available)
+            side_slot = st.empty()
+    connection = ai_search_settings.render(prefix, configured)
+    available = connection.ready
+    if available and not guide:
+        with side_slot:
+            panel_button(prefix, 'side', '뉴스·추천', 'right')
+    liner_notice(prefix, busy, available, configured)
     if guide:
         render_liner_usage_guide()
         return
-    if not available:  # the talks that were kept can still be read
-        busy = True
-        st.info('웹 검색을 사용하려면 프로젝트 .env에 LINER_API_KEY를 설정하세요.')
+    if not available:
+        st.info(connection.message)
 
-    action, repeated, *again = st.session_state.pop(f'{prefix}_repeat', (None, None)) if available else (None, None)
+    action, repeated, *again = st.session_state.pop(f'{prefix}_repeat', (None, None))
+    if not available:
+        action, repeated, again = None, None, []
+
     query, submitted, picked = '', False, None
     nav, side = not folded(prefix, 'nav'), available and not folded(prefix, 'side')
     with st.container(key=f'{prefix}_body'):
@@ -818,11 +868,16 @@ def liner_search(available: bool, prefix: str = 'api_liner') -> None:
             queue_liner_search(prefix, wanted)
         found_first = st.session_state.get(f'{prefix}_latest') == '검색'  # what the user has just looked for
         if found_first:
-            liner_results(prefix, busy)
+            liner_results(prefix, busy or not available)
         with st.container(border=True, key=f'{prefix}_chat_card'):
             liner_chat(prefix, repeated if action == '질문' else None, busy=busy, available=available, new_button=not nav)
         if not found_first:
-            liner_results(prefix, busy)
+            liner_results(prefix, busy or not available)
+
+
+def show_backend(backend):
+    if backend and (label := ai_search.PROVIDERS.get(backend.get('provider'))):
+        st.caption(' · '.join(str(part) for part in (label, backend.get('model'), backend.get('effort')) if part))
 
 
 def liner_turn(turn: dict, key: str) -> None:
@@ -832,6 +887,8 @@ def liner_turn(turn: dict, key: str) -> None:
     with st.chat_message('assistant'):
         if turn.get('local'):
             st.caption('대시보드 내부 조회')
+        else:
+            show_backend(turn.get('backend'))
         st.markdown(answer_markdown(turn['answer'], highlight=True), unsafe_allow_html=False)
         if turn['sources']:
             with st.expander(f"출처 {len(turn['sources'])}개"):
@@ -862,6 +919,9 @@ def liner_chat(prefix: str, suggested: str | None = None, *, busy: bool = False,
                new_button: bool = True) -> None:
     from markdown_clipboard import copy_markdown
 
+    import ai_search_draft
+
+    ai_search_draft.retain()
     chat_key = f'{prefix}_chat'
     thread = st.session_state.get(chat_key)
 
@@ -892,21 +952,22 @@ def liner_chat(prefix: str, suggested: str | None = None, *, busy: bool = False,
             with st.container(key=f'{prefix}_empty', width='content', horizontal_alignment='center', gap='xsmall'):
                 st.markdown(':material/forum: **무엇이든 물어보세요**', width='content')
                 st.caption('첫 질문 예시 · Jev의 최대 낙폭은 어느 화면에서 확인할 수 있나요?', width='content')
-                if compact:
+                if compact and available:
                     import ask_ai
                     ask_ai.idea_buttons()
         for turn_index, turn in enumerate(turns):
             liner_turn(turn, f'{prefix}_source_{turn_index}')
     box = f'{prefix}_follow_up'
     sent = st.session_state.pop(f'{prefix}_sent', None)
-    if sent and busy:
+    if sent and (busy or not available):
         st.session_state[box] = sent
-        st.toast('지금 요청이 끝나면 보낼 수 있습니다. 입력한 글은 그대로 두었습니다.')
+        st.toast('지금 요청이 끝나면 보낼 수 있습니다. 입력한 글은 그대로 두었습니다.' if busy
+                 else '연결이 복구되면 보낼 수 있습니다. 입력한 글은 그대로 두었습니다.')
     elif text := st.session_state.pop(f'{prefix}_fill', None):
         st.session_state[box] = text
     st.chat_input('주식·ETF·서비스 사용법을 질문하세요', key=box, max_chars=1000, disabled=not available, on_submit=send, args=(prefix,))
     question = suggested or sent
-    if not busy and question and question.strip():
+    if available and not busy and question and question.strip():
         ask_liner(prefix, thread, question.strip(), internal=mode == '내부 데이터')
 
 
@@ -915,7 +976,7 @@ def send(prefix: str) -> None:
     st.session_state[f'{prefix}_sent'] = st.session_state[f'{prefix}_follow_up']
 
 
-def question_messages(topic, turns, question, guides, now):
+def question_messages(topic, turns, question, guides, now, provider='liner'):
     """What one web question sends: the talk so far and the question with its instructions (the CLI sends the same)."""
     context = f"선택한 분석 주제: {json.dumps(topic, ensure_ascii=False)}\n" if topic else ''
     reference = f"서비스 가이드 발췌: {json.dumps(guides, ensure_ascii=False)}\n" if guides else ''
@@ -933,7 +994,9 @@ def question_messages(topic, turns, question, guides, now):
         f'시세의 기준 시각을 확인하고, 근거가 부족하면 명시하세요.\n질문: {question}'
     )
     messages = []
-    for turn in [turn for turn in turns if not turn.get('local')][-6:]:
+    web_turns = [turn for turn in turns if not turn.get('local') and
+                 (turn.get('backend') or {}).get('provider', 'liner') == provider]
+    for turn in web_turns[-6:]:
         messages.extend(({'role': 'user', 'content': turn['question']}, {'role': 'assistant', 'content': turn['answer']}))
     messages.append({'role': 'user', 'content': prompt})
     return messages
@@ -942,12 +1005,16 @@ def question_messages(topic, turns, question, guides, now):
 def ask_liner(prefix: str, thread: dict, question: str, *, internal: bool) -> None:
     """Send one question of `thread`: to the records of this machine when it is about them (or `internal`), else to the web."""
     import liner_local_data
-    from liner_search import analyze
     from liner_topics import find_guides
     from src.config.paths import get_runtime_root
 
     import ai_history
 
+    configured, connection = search_settings()
+    if not connection.ready:
+        st.session_state[f'{prefix}_fill'] = question
+        st.info(connection.message)
+        return
     thread = ai_history.up_to_date(thread)
     topic, turns = thread['subject'], thread['turns']
     now = datetime.now(KST)
@@ -969,9 +1036,10 @@ def ask_liner(prefix: str, thread: dict, question: str, *, internal: bool) -> No
     guides = find_guides(question)
     if not guides and turns and any(word in question for word in ('그 화면', '그 메뉴', '그 탭', '거기서')):
         guides = turns[-1].get('guides', [])
-    messages = question_messages(topic, turns, question, guides, now)
+    messages = question_messages(topic, turns, question, guides, now, configured.provider)
     request_label = f"{topic['주제']}가 오늘 국내 주식시장에 어떤 영향을 미칠 수 있나요?" if topic and question == MARKET_QUESTION else question
-    queue_liner_request(prefix, '질문', request_label, lambda: analyze(messages), thread=thread, question=question, guides=guides)
+    queue_liner_request(prefix, '질문', request_label, lambda: ai_search.execute(configured, messages=messages),
+                        configured=configured, thread=thread, question=question, guides=guides)
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -1128,7 +1196,7 @@ def render(runtime):
     if data_tab:
         with data_tab[0]:
             if p['key'] == 'liner':
-                liner_search(keys.get('LINER_API_KEY', False))
+                liner_search()
             else:
                 macro_data(runtime, now)
     mine = frame[frame['provider'] == p['key']] if not frame.empty else frame

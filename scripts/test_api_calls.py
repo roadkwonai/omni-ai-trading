@@ -71,6 +71,21 @@ def test_http_and_mcp_entry_points(log):
     assert log.failures('2000')[0]['detail'] == 'TimeoutError'
 
 
+def test_nh_empty_order_body_is_an_answered_failure_in_both_logs(log):
+    import time
+    from types import SimpleNamespace
+
+    op = 'krstockInquiryDailyOrderExecution'
+    for response in ({'raw': ''}, {'Output_0': [], 'rsp_cd': '11512'}):
+        result = SimpleNamespace(is_error=False, structured_content=response)
+        log.mcp_call('nhplug_paper', 'call_api', {'operationId': op}, time.monotonic(), result, None)
+        log.nh_budget_diagnostic({'operation': op}, result, None)
+    assert [row['detail'] for row in log.failures('2000')] == ['empty_body']
+    assert log._db().execute('SELECT outcome FROM nh_budget_diagnostics ORDER BY rowid').fetchall() == [
+        ('empty_body',), ('ok',),
+    ]
+
+
 def test_nh_budget_diagnostic_records_refusal_without_request_data(log):
     from types import SimpleNamespace
     result = SimpleNamespace(is_error=True, content=[SimpleNamespace(text='{"category":"rate_limit","code":"IGW42903"}')])

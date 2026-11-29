@@ -3,6 +3,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 import api_status_view
+from ai_search_fixture import mock_search_runtime
 
 PREFIX = 'quick_liner'
 
@@ -10,6 +11,7 @@ PREFIX = 'quick_liner'
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     import liner_search
+    mock_search_runtime(tmp_path, monkeypatch)
     monkeypatch.setattr('liner_history.path', lambda: tmp_path / 'ai-search-history.sqlite3')
     monkeypatch.setattr(api_status_view, 'liner_issues', lambda: ('2026-11-20', [{'title': '나스닥 급락', 'stars': 5, 'link': 'https://a.kr'}]))
     monkeypatch.setattr(liner_search, 'search', lambda q: [{'제목': f'{q} 기사', '원문 링크': 'https://example.org'}])
@@ -41,6 +43,14 @@ def finish(at):
 
 def keys(at):
     return {b.key for b in at.button}
+
+
+def finish_connection(at):
+    import ai_search
+
+    if pending := ai_search._auto_pending.get(ai_search.selection().provider):
+        pending.result(timeout=5)
+        at.run()
 
 
 def opened(at):
@@ -76,7 +86,7 @@ def test_the_panel_moves_to_the_dialog_and_back(asked):
 
     def dialog():
         import api_status_view
-        api_status_view.liner_search(True, prefix='quick_liner')
+        api_status_view.liner_search(prefix='quick_liner')
     big = AppTest.from_function(dialog).run(timeout=30)
     big.button(key=f'{PREFIX}_to_float').click().run()
     assert big.session_state['ai_float_open'] is True and f'{PREFIX}_open' not in big.session_state
@@ -231,3 +241,175 @@ def test_a_failure_while_closed_is_not_called_an_answer_and_the_wide_window_clea
     del at.session_state[f'{PREFIX}_open']
     at.run()
     assert at.button(key='ai_float_launch').label == 'AI에게 묻기'
+
+
+@pytest.mark.parametrize('provider', ['claude', 'codex', 'antigravity'])
+def test_both_windows_use_saved_provider_and_block_unverified_chat(provider, asked, monkeypatch):
+    import ai_search_settings
+
+    monkeypatch.setattr(ai_search_settings, 'local_oauth_access', lambda: True)
+    at = opened(panel())
+    at.selectbox(key='quick_liner_provider_choice').set_value(provider).run()
+    finish_connection(at)
+    assert not any(button.label == '설정 저장' for button in at.button)
+    assert at.button(key='quick_liner_provider_oauth')
+    assert at.chat_input(key='quick_liner_follow_up').disabled
+    at.session_state['quick_liner_sent'] = '보내면 안 되는 질문'
+    at.run()
+    assert not asked
+
+    def dialog():
+        import api_status_view
+        api_status_view.liner_search(prefix='quick_liner')
+
+    big = AppTest.from_function(dialog).run()
+    assert big.selectbox(key='quick_liner_provider_choice').value == provider
+    assert big.chat_input(key='quick_liner_follow_up').disabled
+    assert 'quick_liner_pending' not in big.session_state and not big.exception
+
+
+def test_verified_subscription_sends_on_the_same_backend_and_keeps_its_sources(monkeypatch, asked):
+    import ai_search
+    import ai_search_providers
+    import liner_history
+
+    calls = []
+    source = {'제목': 'Python 문서', '원문 링크': 'https://docs.python.org/3/'}
+    monkeypatch.setattr(ai_search_providers, 'login', lambda provider: 'same-account')
+
+    def query(provider, model, messages):
+        calls.append((provider, model, messages))
+        return '확인된 공개 자료입니다.', [source], 'gpt-test'
+
+    monkeypatch.setattr(ai_search_providers, 'query', query)
+    ai_search.save_selection(ai_search.Selection('codex', 'gpt-test'))
+    at = opened(panel())
+    finish_connection(at)
+    assert 'quick_liner_provider_verify' not in keys(at)
+    assert 'quick_liner_provider_oauth' not in keys(at)
+    assert any('계정 연결됨' in item.value for item in at.markdown)
+    assert not at.chat_input(key='quick_liner_follow_up').disabled
+    at.chat_input(key='quick_liner_follow_up').set_value('공개 ETF 문서를 찾아줘').run()
+    finish(at)
+    assert not asked and len(calls) == 2 and {call[:2] for call in calls} == {('codex', 'gpt-test')}
+    saved = liner_history.load(liner_history.threads()[0]['id'])['turns'][0]
+    assert saved['backend'] == {'provider': 'codex', 'model': 'gpt-test'} and saved['sources'] == [source]
+
+
+@pytest.mark.parametrize('local', [False, True])
+def test_oauth_launch_is_local_and_unverified_search_stays_disabled(monkeypatch, local):
+    import ai_search
+    import ai_search_settings
+
+    monkeypatch.setattr(ai_search_settings, 'local_oauth_access', lambda: local)
+    ai_search.save_selection(ai_search.Selection('codex'))
+    calls = []
+    monkeypatch.setattr(ai_search, 'connect_oauth',
+                        lambda selection: calls.append(selection) or ai_search.Status(False, '공식 로그인 완료 · 출처 미확인'))
+    at = opened(panel())
+    finish_connection(at)
+    button = at.button(key='quick_liner_provider_oauth')
+    assert button.disabled is not local
+    if local:
+        button.click().run()
+        if 'ai_search_verify_pending' in at.session_state:
+            at.session_state['ai_search_verify_pending']['future'].result(timeout=5)
+            at.run()
+        assert calls == [ai_search.Selection('codex')]
+        assert any('출처 미확인' in caption.value for caption in at.caption)
+    else:
+        assert not calls
+    assert at.chat_input(key='quick_liner_follow_up').disabled
+
+
+def test_antigravity_oauth_does_not_enable_unimplemented_search(monkeypatch):
+    import ai_search
+    import ai_search_settings
+
+    calls = []
+    monkeypatch.setattr(ai_search_settings, 'local_oauth_access', lambda: True)
+    configured = ai_search.Selection('antigravity')
+    monkeypatch.setattr(ai_search, 'connect_oauth',
+                        lambda selection: calls.append(selection) or ai_search.Status(False, '웹 출처 미확인'))
+    ai_search.save_selection(configured)
+    at = opened(panel())
+    finish_connection(at)
+    launcher = at.button(key='quick_liner_provider_oauth')
+    assert launcher.label == 'Google OAuth 로그인'
+    launcher.click().run()
+    if 'ai_search_verify_pending' in at.session_state:
+        at.session_state['ai_search_verify_pending']['future'].result(timeout=5)
+        at.run()
+    assert calls == [configured]
+    assert 'quick_liner_provider_verify' not in keys(at)
+    assert at.chat_input(key='quick_liner_follow_up').disabled
+
+
+def test_native_subscription_is_blocked_outside_local_dashboard(monkeypatch):
+    import ai_search
+    import ai_search_settings
+
+    monkeypatch.setattr(ai_search_settings, 'local_oauth_access', lambda: False)
+    configured = ai_search.Selection('claude')
+    ai_search.save_selection(configured)
+    monkeypatch.setattr(ai_search, 'status', lambda _: ai_search.Status(True, '검증됨'))
+    assert not api_status_view.search_settings()[1].ready
+    at = opened(panel())
+    assert at.chat_input(key='quick_liner_follow_up').disabled
+    assert 'quick_liner_provider_oauth' not in keys(at)
+
+
+def test_switching_provider_hides_previous_provider_error(monkeypatch):
+    import ai_search_settings
+    import liner_search
+
+    monkeypatch.setattr(ai_search_settings, 'local_oauth_access', lambda: True)
+    monkeypatch.setattr(liner_search, 'analyze', lambda _: (_ for _ in ()).throw(ValueError('Liner 오류')))
+    at = opened(panel())
+    at.chat_input(key='quick_liner_follow_up').set_value('시장 전망은?').run()
+    finish(at)
+    assert any('Liner 오류' in item.value for item in at.error)
+
+    at.selectbox(key='quick_liner_provider_choice').set_value('codex').run()
+    finish_connection(at)
+    assert not any('Liner 오류' in item.value for item in at.error)
+    assert at.chat_input(key='quick_liner_follow_up').disabled
+
+
+def test_model_and_effort_choices_save_without_a_button_and_survive_provider_switch(monkeypatch):
+    import ai_search
+    import ai_search_settings
+
+    monkeypatch.setattr(ai_search_settings, 'local_oauth_access', lambda: True)
+    at = opened(panel())
+    at.selectbox(key='quick_liner_provider_choice').set_value('codex').run()
+    finish_connection(at)
+    at.selectbox(key='quick_liner_provider_model_codex').set_value('gpt-6.2-sol').run()
+    at.selectbox(key='quick_liner_provider_effort_codex').set_value('ultra').run()
+    assert ai_search.selection() == ai_search.Selection('codex', 'gpt-6.2-sol', 'ultra')
+    at.selectbox(key='quick_liner_provider_choice').set_value('claude').run()
+    finish_connection(at)
+    at.selectbox(key='quick_liner_provider_model_claude').set_value('sonnet').run()
+    at.selectbox(key='quick_liner_provider_effort_claude').set_value('high').run()
+    at.selectbox(key='quick_liner_provider_choice').set_value('codex').run()
+    assert at.selectbox(key='quick_liner_provider_model_codex').value == 'gpt-6.2-sol'
+    assert at.selectbox(key='quick_liner_provider_effort_codex').value == 'ultra'
+    at.selectbox(key='quick_liner_provider_model_codex').set_value('gpt-6-luna').run()
+    assert ai_search.selection() == ai_search.Selection('codex', 'gpt-6-luna')
+    assert 'Ultra' not in at.selectbox(key='quick_liner_provider_effort_codex').options
+
+
+def test_restored_search_cache_enables_compact_chat_in_the_same_render(monkeypatch):
+    import ai_search
+
+    restored = False
+
+    def restore(_configured):
+        nonlocal restored
+        restored = True
+
+    monkeypatch.setattr(ai_search, 'ensure_connection', restore)
+    monkeypatch.setattr(ai_search, 'status', lambda _: ai_search.Status(restored, '확인 결과'))
+    at = opened(panel())
+    assert any('검색 사용 가능' in node.value for node in at.markdown)
+    assert not at.chat_input(key='quick_liner_follow_up').disabled

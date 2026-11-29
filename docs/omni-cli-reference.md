@@ -2,7 +2,7 @@
 
 `agent-harness/build_reference.py`가 코드에서 만든 문서입니다. 직접 고치지 않습니다. 사용법은 [omni CLI 가이드](omni-cli.md)에 있습니다.
 
-명령 179개. 모든 명령에 `--json`을 붙일 수 있습니다. `--json`은 명령 앞뒤 어디에 써도 됩니다.
+명령 183개. 모든 명령에 `--json`을 붙일 수 있습니다. `--json`은 명령 앞뒤 어디에 써도 됩니다.
 
 **성격**: 조회는 기록만 읽습니다. 외부 조회는 증권사·시세 서버를 부릅니다. 계획은 `~/.vibe-trading/cli`에 저장만 하고 설정·주문을 바꾸지 않습니다. 승인 코드는 사용자가 알림에서 받아 알려 주는 값입니다.
 
@@ -269,7 +269,7 @@ Jev 트레이딩 조회, 실행기 중단·재시작(승인 코드)
 Jev 판단 설명(기록)
 
 - 성격: 조회
-- 인자: `--at <at>`: 이 시각 이후 첫 판단: HH:MM(오늘) 또는 YYYY-MM-DDTHH:MM · `--since <since>`: YYYY-MM-DD
+- 인자: `--at <at>`: 이 시각 이후 첫 판단: HH:MM(오늘) 또는 YYYY-MM-DDTHH:MM · `--since <since>`: YYYY-MM-DD · `--day <day>`: 판단 날짜 YYYY-MM-DD · `--symbol <symbol>`: 판단에 포함된 6자리 종목코드 · `--cycle <cycle>`: 연결된 회차 ID · `--limit <limit>`: 최대 판단 개수 (1~100) · 기본 20
 - 예: `omni jev explain --at 10:30`
 - 답: `time` · `question` · `digest` · `answer`(choice, confidence, probabilities, type) · `evidence`(why_chart, why_data, why_driver, why_flows, why_history, why_market, why_news) · `input_chars`(chart, chart_as_of, intraday_note, intraday_summary, investor_daily_net_qty, investor_note, market_playbook, market_regime_themes_global, news_checked_at, news_max_age_minutes, news_priority_minutes, own_track_record, premarket_context, recent_news_headlines) · `market_as_of` · `session_summary`(bars, change_30m_pct, change_60m_pct, from, from_high_pct, from_low_pct, high, last, low, open, range_position_pct, to, vs_open_pct, vs_vwap_pct) · `headlines`[] (age_min, title) · `instructions`
 
@@ -869,7 +869,7 @@ ETF 7종 시세와 실행기 요약(외부 조회)
 모든 실행기가 함께 쓰는 최근 시장 뉴스(저장된 것)
 
 - 성격: 조회
-- 인자: 없음
+- 인자: `--symbol <symbol>`: 종목코드의 저장된 뉴스 · `--start <start>`: 기사 시작 날짜 YYYY-MM-DD · `--end <end>`: 기사 종료 날짜 YYYY-MM-DD · `--publisher <publisher>`: 언론사 또는 출처 · `--limit <limit>`: 최대 개수 (1~500)
 - 예: `omni market news`
 - 답: `fetched` · `rows`[] (title, published, source, topic, publisher) · `error`
 
@@ -925,7 +925,7 @@ Jev 관심종목
 API 호출 부하와 거절
 
 - 성격: 조회
-- 인자: 없음
+- 인자: `--day <day>`: 실패 기록 날짜 YYYY-MM-DD · `--provider <provider>`: 제공처 코드 · `--caller <caller>`: 호출 프로그램 · `--status <status>`: HTTP 상태 코드 (100~599) · `--limit <limit>`: 최대 실패 기록 개수 (1~500) · 기본 100
 - 예: `omni ops api`
 - 답: `findings`[] · `providers`[] · `blocked`[]
 
@@ -1151,7 +1151,7 @@ API 호출 부하와 거절
 리포트 파일 목록
 
 - 성격: 조회
-- 인자: 없음
+- 인자: `--kind <kind>`: 리포트 종류 · `--start <start>`: 시작 날짜 YYYY-MM-DD · `--end <end>`: 종료 날짜 YYYY-MM-DD · `--limit <limit>`: 최대 개수 (1~500)
 - 예: `omni report list`
 - 답: `reports`[] (kind, key, file)
 
@@ -1219,6 +1219,14 @@ API 호출 부하와 거절
 - 예: `omni research cases 005930 -6`
 - 답: `n` · `same_code` · `r1_med` · `r3_med` · `r5_med` · `r3_from_low_med` · `win_r3_pct` · `further_fall_pct` · `rebound_pct` · `max_dn_5_med` · `examples`[]
 
+### omni research inverse
+
+인버스 매수 보류 설정과 30분 가상 관측 결과
+
+- 성격: 조회
+- 인자: `--day <day>`: 관찰 날짜 YYYY-MM-DD
+- 예: `omni research inverse`
+
 ### omni research ipo
 
 신규주 그림자 성적
@@ -1254,6 +1262,14 @@ NXT 가상 매매 감사
 - 인자: 없음
 - 예: `omni research nxt`
 - 답: `ok` · `problems`[] · `days`
+
+### omni research opening
+
+저장 분봉으로 신규주 10·20분과 강도 평가 지연을 재현
+
+- 성격: 조회
+- 인자: `--start <start>` (필수): 관찰 시작 날짜 YYYY-MM-DD · `--end <end>` (필수): 관찰 종료 날짜 YYYY-MM-DD
+- 예: `omni research opening --start 2026-11-27 --end 2026-11-27`
 
 ### omni research oversold
 
@@ -1513,7 +1529,7 @@ NXT 가상 매매 감사
 계좌별·전체 잔고와 원금 대비 손익(실행기 기록)
 
 - 성격: 조회
-- 인자: 없음
+- 인자: `--engine <engine>`: 운용 엔진 `jev` \| `longterm` · `--account <account>`: 계좌 키(paper-shared, longterm-virtual, live-1 등)
 - 예: `omni status balance`
 - 답: `unit` · `balances`[]
 
@@ -1548,7 +1564,7 @@ NXT 가상 매매 감사
 그날 모든 계좌의 거래
 
 - 성격: 조회
-- 인자: `--day <day>`: YYYY-MM-DD(기본 오늘)
+- 인자: `--day <day>`: YYYY-MM-DD(기본 오늘) · `--account <account>`: 계좌 키(paper-shared, longterm-virtual, live-1 등) · `--symbol <symbol>`: 6자리 종목코드 · `--limit <limit>`: 한 번에 표시할 최대 거래 수 (1~500) · `--offset <offset>`: 앞에서 건너뛸 거래 수, --limit과 함께 사용 (0~) · 기본 0
 - 예: `omni status trades`
 - 답: `trades`[] (account, time, side, symbol, qty, price, pnl)
 
@@ -1581,7 +1597,7 @@ NXT 가상 매매 감사
 실계좌 추가 매수 요청 계획(미러 보유 종목만, 외부 조회 1회)
 
 - 성격: **계획 · 승인 코드** · 외부 조회: NH
-- 인자: `<account>` (필수): 실계좌 키(`live-1` 등) · `<code>` (필수): 6자리 종목코드 · `--qty <qty>` (필수): 주식 수 (1~1,000,000) · `--reason <reason>` (필수): 요청 이유(기록에 남음)
+- 인자: `<account>` (필수): 실계좌 키(`live-1` 등) · `<code>` (필수): 6자리 종목코드 · `--qty <qty>`: 주식 수 (1~1,000,000) · `--amount-krw <amount_krw>`: 추가 매수 금액(원) (1~1,000,000,000) · `--reason <reason>` (필수): 요청 이유(기록에 남음)
 - 예: `omni trade live-buy live-1 069500 --qty 2 --reason "추가 매수"`
 
 ### omni trade live-sell
@@ -1589,7 +1605,7 @@ NXT 가상 매매 감사
 실계좌 매도 요청 계획(미러가 산 수량만, 외부 조회 1회)
 
 - 성격: **계획 · 승인 코드** · 외부 조회: NH
-- 인자: `<account>` (필수): 실계좌 키(`live-1` 등) · `<code>` (필수): 6자리 종목코드 · `--qty <qty>`: 주식 수 (1~1,000,000) · `--all`: 전량(오늘 다시 사지 않음) · `--reason <reason>` (필수): 요청 이유(기록에 남음)
+- 인자: `<account>` (필수): 실계좌 키(`live-1` 등) · `<code>` (필수): 6자리 종목코드 · `--qty <qty>`: 주식 수 (1~1,000,000) · `--amount-krw <amount_krw>`: 매도할 금액(원) (1~1,000,000,000) · `--all`: 전량(오늘 다시 사지 않음) · `--reason <reason>` (필수): 요청 이유(기록에 남음)
 - 예: `omni trade live-sell live-1 069500 --all --reason "정리"`
 
 ### omni trade paper-buy
@@ -1597,7 +1613,7 @@ NXT 가상 매매 감사
 모의 보유 종목 추가 매수 요청 계획(실계좌 미러도 따라 매수)
 
 - 성격: **계획 · 승인 코드**
-- 인자: `<code>` (필수): 6자리 종목코드 · `--qty <qty>` (필수): 주식 수 (1~1,000,000) · `--reason <reason>` (필수): 요청 이유(기록에 남음)
+- 인자: `<code>` (필수): 6자리 종목코드 · `--qty <qty>`: 주식 수 (1~1,000,000) · `--amount-krw <amount_krw>`: 추가 매수 금액(원) (1~100,000,000) · `--reason <reason>` (필수): 요청 이유(기록에 남음)
 - 예: `omni trade paper-buy 069500 --qty 2 --reason "추가 매수"`
 
 ### omni trade paper-sell
@@ -1605,12 +1621,28 @@ NXT 가상 매매 감사
 모의 보유 종목 매도 요청 계획(실계좌 미러도 따라 매도)
 
 - 성격: **계획 · 승인 코드**
-- 인자: `<code>` (필수): 6자리 종목코드 · `--qty <qty>`: 주식 수 (1~1,000,000) · `--all`: 전량 · `--reason <reason>` (필수): 요청 이유(기록에 남음)
+- 인자: `<code>` (필수): 6자리 종목코드 · `--qty <qty>`: 주식 수 (1~1,000,000) · `--amount-krw <amount_krw>`: 매도할 금액(원) (1~50,000,000,000) · `--all`: 전량 · `--reason <reason>` (필수): 요청 이유(기록에 남음)
 - 예: `omni trade paper-sell 069500 --qty 2 --reason "비중 축소"`
 
 ## 기타
 
 묶음 없는 명령
+
+### omni capabilities
+
+에이전트용 명령 ID·인자와 채팅 조회 허용 목록
+
+- 성격: 조회
+- 인자: 없음
+- 예: `omni capabilities`
+
+### omni doctor
+
+저장소·런타임 경로 일치와 로컬 거래 기록을 점검
+
+- 성격: 조회
+- 인자: 없음
+- 예: `omni doctor`
 
 ### omni engine
 
@@ -1670,6 +1702,7 @@ nhplug 아래 DB를 읽기 전용 SELECT 한 문장으로 조회
 | `strategy.strength_min_prob` | 관심종목 강도 진입: Jev 확률 최소 | 0.05~0.6 | `0.15` | 다음 회차 |
 | `strategy.strength_change_min` | 관심종목 강도 진입: 전일 대비 최소 상승 % | 0.0~10.0 | `2.0` | 다음 회차 |
 | `strategy.strength_change_max` | 관심종목 강도 진입: 전일 대비 최대 상승 % | 5.0~29.0 | `25.0` | 다음 회차 |
+| `strategy.strength_review_trial_on` | 주문 없는 모의 검증에서만 관심종목 강도 진입 보호 적용 (1=켬) | 0~1 | `0` | 다음 회차 |
 | `strategy.ipo_days` | 신규주: 상장 후 거래일 수 (0=끔) | 0~5 | `2` | 다음 회차 |
 | `strategy.ipo_size_pct` | 신규주: 분할 1회 매수 금액 대비 % | 10~100 | `50` | 다음 회차 |
 | `strategy.ipo_near_high_pct` | 신규주: 당일 고가 대비 허용 % 이내 | 0.5~15.0 | `3.0` | 다음 회차 |
@@ -1955,7 +1988,7 @@ Jev·OpenAI 판단 사용.
 | 주소 | 이름 | 값 | 기본 | 반영 |
 | --- | --- | --- | --- | --- |
 | `prefs.status_blink` | 화면: 상태 점 깜빡임 | `True` \| `False` | `true` | 바로 |
-| `prefs.start_tab` | 화면: 시작 탭 | `종합 현황` \| `시장 상황` \| `전략 구조` \| `트레이딩 현황` \| `매매일지` \| `성과 비교` \| `계좌·자동매매` \| `장기투자` \| `실계좌` \| `운영` | `"종합 현황"` | 바로 |
+| `prefs.start_tab` | 화면: 시작 탭 | `종합 현황` \| `시장 상황` \| `전략 구조` \| `트레이딩 현황` \| `매매내역` \| `매매일지` \| `리포트` \| `성과 비교` \| `계좌·자동매매` \| `장기투자` \| `실계좌` \| `운영` | `"종합 현황"` | 바로 |
 | `prefs.refresh_s` | 화면: 자동 갱신 간격(초) | `15` \| `30` \| `60` \| `120` | `30` | 바로 |
 | `prefs.quotes_auto` | 화면: 시세 자동 갱신 | `True` \| `False` | `false` | 바로 |
 | `prefs.money_unit` | 화면: 금액 단위 | `원` \| `만원` \| `10만원` \| `100만원` \| `1000만원` \| `억원` | `"만원"` | 바로 |

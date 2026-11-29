@@ -688,12 +688,13 @@ def test_a_cancel_says_so_when_the_mirror_took_the_file_meanwhile(plain, monkeyp
     go(plain, 'live_sell', account='live-1', code='069500', qty=4)
     made, box = AP.plan_action(plain, 'request_cancel', '시험', where='live-1', code='069500'), Box()
     AP.approve(plain, made['plan'], box)
-    real = X.rewrite
+    real = X.ACTIONS['request_cancel'].run
 
-    def claimed_while_writing(path, change):
-        real(path, change)
-        path.with_name(path.name + '.claim').write_text('{}')
-    monkeypatch.setattr(X, 'rewrite', claimed_while_writing)
+    def claimed_while_writing(nh, args):
+        path = exit_request_path(nh, 'live-1')
+        path.rename(path.with_name(path.name + '.claim'))
+        return real(nh, args)
+    swap(monkeypatch, 'request_cancel', claimed_while_writing)
     with pytest.raises(Refused, match='취소하지 못'):
         AP.apply(plain, made['plan'], box.code)
     assert exit_request_path(plain, 'live-1')

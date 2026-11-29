@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from src.config.schema import MCPServerConfig
 import nh_paper_isolated as p
@@ -1534,15 +1534,15 @@ class MultiSymbolTests(unittest.TestCase):
 
     def test_manual_exit_sells_full_available_holding_and_pending_still_blocks(self):
         holdings = self.own(INV=767)
-        with patch.object(p, 'exit_requests', return_value={'114800': None}):
+        (self.root / 'exit-requests.json').write_text('["114800"]')
+        status, submit, _, _ = self.run_cycle(self.root, self.db, holdings)
+        self.assertEqual((status, submit.call_args.args[4:7]), ('sell', ('114800', 'SELL', 767)))
+        self.db.execute('INSERT INTO intents VALUES (?,?,?,?,?,?,?,?,?)', ('ambiguous', '20261116', '114800', 'SELL', 767, 1300, 'uncertain', None, 0))
+        self.db.commit()
+        with patch.object(p, 'reconcile', return_value=False):
             status, submit, _, _ = self.run_cycle(self.root, self.db, holdings)
-            self.assertEqual((status, submit.call_args.args[4:7]), ('sell', ('114800', 'SELL', 767)))
-            self.db.execute('INSERT INTO intents VALUES (?,?,?,?,?,?,?,?,?)', ('ambiguous', '20261116', '114800', 'SELL', 767, 1300, 'uncertain', None, 0))
-            self.db.commit()
-            with patch.object(p, 'reconcile', return_value=False):
-                status, submit, _, _ = self.run_cycle(self.root, self.db, holdings)
-            self.assertEqual(status, 'pending')
-            submit.assert_not_called()
+        self.assertEqual(status, 'pending')
+        submit.assert_not_called()
 
     def test_entry_window_closes_before_the_pre_close_exit(self):
         status, submit, _, events = self.run_cycle(self.root, self.db, {}, at=NOW.replace(hour=14, minute=45))
@@ -1873,6 +1873,43 @@ class MultiSymbolTests(unittest.TestCase):
         self.assertEqual((status, args[4], args[5]), ('sell', '114800', 'SELL'))
         self.assertEqual(args[6], min(3, amount // args[7]))
         self.assertFalse((self.root/'exit-requests.json').exists())
+
+    def test_manual_amount_sell_is_not_sent_after_request_changes(self):
+        holdings = self.own(INV=3)
+        path = self.root / 'exit-requests.json'
+        original = {'amount_krw': 2_000, 'day': NOW.date().isoformat()}
+        replacement = {'amount_krw': 3_000, 'day': NOW.date().isoformat()}
+
+        for new in (None, replacement):
+            with self.subTest(new=new):
+                path.write_text(json.dumps({'114800': original}))
+                broker = Mock()
+
+                def sellable(*args):
+                    if new is None:
+                        path.unlink()
+                    else:
+                        path.write_text(json.dumps({'114800': new}))
+                    return {'status': 'ok', 'data': {'rsp_cd': 'XA102', 'Output_0': {'iem_cd': '114800', 'sll_pbl_qty': 3}}}
+
+                broker.call_tool.side_effect = sellable
+                _, submit, _, _ = self.run_cycle(self.root, self.db, holdings, broker=broker)
+                self.assertFalse(any(call.args[4:6] == ('114800', 'SELL') for call in submit.call_args_list))
+                self.assertEqual(json.loads(path.read_text()) if path.exists() else {}, {'114800': new} if new else {})
+
+        path.write_text(json.dumps({'114800': original}))
+        status, submit, _, _ = self.run_cycle(self.root, self.db, holdings, broker=broker, bids={'114800': 1_100})
+        self.assertEqual((status, submit.call_args.args[4:7]), ('sell', ('114800', 'SELL', 3)))
+        self.assertEqual(submit.call_args.kwargs['sell_trigger'], 'risk')
+
+    def test_partial_manual_amount_sell_retains_dated_cash_remainder(self):
+        holdings = self.own(INV=3)
+        path = self.root / 'exit-requests.json'
+        day = NOW.date().isoformat()
+        path.write_text(json.dumps({'114800': {'amount_krw': 3_200, 'day': day}}))
+        status, submit, _, _ = self.run_cycle(self.root, self.db, holdings, sellable=1)
+        self.assertEqual((status, submit.call_args.args[4:7]), ('sell', ('114800', 'SELL', 1)))
+        self.assertEqual(json.loads(path.read_text()), {'114800': {'amount_krw': 1_900, 'day': day}})
 
     def test_invalid_manual_amount_sell_never_turns_into_full_exit(self):
         holdings = self.own(INV=3, KQ150INV=2)
@@ -2809,6 +2846,21 @@ class MultiSymbolTests(unittest.TestCase):
         self.assertEqual([c.args[4:6] for c in submit.call_args_list], [('069500', 'BUY'), ('229200', 'BUY')])
         self.assertEqual((status, json.loads(path.read_text())), ('buy', {'069500': 3}))
 
+    def test_an_unsent_manual_buy_keeps_a_new_request_for_the_same_symbol(self):
+        path = self.root / 'manual-buys.json'
+        original = {'amount_krw': 100_000, 'day': NOW.date().isoformat()}
+        replacement = {'amount_krw': 200_000, 'day': NOW.date().isoformat()}
+        path.write_text(json.dumps({'069500': original}))
+
+        def submit(*args, **kwargs):
+            if args[4] == '069500':
+                path.write_text(json.dumps({'069500': replacement}))
+                raise p.PaperOrderNotSent('unsent')
+            return 'a' * 32, 1
+
+        self.run_cycle(self.root, self.db, {}, submit_effect=submit)
+        self.assertEqual(json.loads(path.read_text()), {'069500': replacement})
+
     def test_the_entry_decision_reads_the_market_playbook(self):
         # user 2026-11-18: Jev's entry pick gets the 실전 시황 트레이딩 entry checks as reference context
         import market_playbook
@@ -3482,6 +3534,14 @@ if __name__=='__main__':unittest.main()
 
 
 class PaperPagesContinuationTests(unittest.TestCase):
+    def test_blank_order_page_is_a_failed_read(self):
+        broker = Mock()
+        broker.call_tool.return_value = {'status': 'ok', 'data': {'raw': ''}}
+        with self.assertRaisesRegex(ValueError, 'paper broker response body empty') as failure:
+            p.paper_pages(broker, 'krstockInquiryDailyOrderExecution', {}, 'Output_0')
+        self.assertIn(str(failure.exception), p.UNSENT_READ_ERRORS)
+        broker.call_tool.assert_called_once()
+
     def test_paper_continuation_code_reads_the_next_page(self):
         # 11/13 13:09: the day's order history passed one page and NH paper answered XA109; the runner crashed
         pages = iter([

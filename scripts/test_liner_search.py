@@ -89,7 +89,6 @@ def test_parallel_records_are_all_kept():
 
 
 def test_a_paid_answer_survives_a_history_that_cannot_be_written(monkeypatch):
-    import sys
     from pathlib import Path
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'streamlit_namuh'))
     import liner_jobs
@@ -125,3 +124,32 @@ def test_what_is_sent_to_liner(monkeypatch, tmp_path):
     reply.status_code = 204
     with pytest.raises(ValueError):
         liner_search.search('반도체')
+
+
+def test_liner_readiness_and_requests_share_key_loading_until_rotation(monkeypatch):
+    import ai_search
+
+    parse = Mock(wraps=liner_search.dotenv_values)
+    post = Mock(return_value=reply(payload={'results': []}))
+    monkeypatch.setattr(liner_search, 'dotenv_values', parse)
+    monkeypatch.setattr(liner_search.requests, 'post', post)
+    configured = ai_search.Selection()
+    assert ai_search.status(configured).ready
+    assert liner_search.search('공개 검색어') == []
+    assert parse.call_count == 1
+    assert post.call_args.kwargs['headers']['x-api-key'] == 'test-key'
+
+    liner_search.local_env.ENV.write_text('LINER_API_KEY=rotated-test-key\n', encoding='utf-8')
+    assert ai_search.status(configured).ready
+    assert liner_search.search('다른 검색어') == []
+    assert parse.call_count == 2
+    assert post.call_args.kwargs['headers']['x-api-key'] == 'rotated-test-key'
+
+
+@pytest.mark.parametrize('url', [
+    'http://localhost./test', 'http://127.0.0.1/test', 'http://127.1/test',
+    'http://169.254.169.254/test', 'http://10.0.0.1/test', 'http://[::1]/test',
+    'http://service.internal/test', 'http://0177.0.0.1/test',
+])
+def test_source_rows_only_keep_public_links(url):
+    assert liner_search.source_rows([{'url': url}]) == []

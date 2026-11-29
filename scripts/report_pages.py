@@ -578,6 +578,10 @@ def render(kind, key, path, url='', out_dir=None, *, snapshot=None):
         from journal_trade_results import without_markers
 
         text = without_markers(text)
+    elif kind == 'longterm-audit':
+        from longterm_audit import public_audit
+
+        text = public_audit(text)
     title, rest, lede = split_title(text)
     rest, figures = blocks(rest, key, out_dir)
     extra = {}

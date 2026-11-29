@@ -26,7 +26,7 @@ SENTENCE = re.compile(r'(?:니다|[가-힣]요|다)[.!]?$|[.!?…]\s')
 
 def available() -> bool:
     import api_status_view
-    return bool(api_status_view.credentials().get('LINER_API_KEY'))
+    return api_status_view.search_settings()[1].ready
 
 
 def hide_numbers(text: str) -> str:

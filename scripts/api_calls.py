@@ -158,7 +158,7 @@ def nh_budget_diagnostic(data, result, error):
     if not ENABLED:
         return
     try:
-        outcome = type(error).__name__ if error else tool_error(result) if getattr(result, 'is_error', False) else 'ok'
+        outcome = type(error).__name__ if error else nh_response_issue(data.get('operation'), result) or 'ok'
         with _lock:
             db = _db()
             if db not in _send_schema_ready:
@@ -202,8 +202,18 @@ def mcp_call(server, tool, arguments, started, result, error):
         start = isinstance(error, RuntimeError) and 'initialize server session' in str(error)  # fastmcp's init timeout
         record('nh', endpoint, False, ms, error=LOCAL_START if start else type(error).__name__)
     else:
-        bad = bool(getattr(result, 'is_error', False))
-        record('nh', endpoint, True, ms, bad=bad, detail=tool_error(result) if bad else None)
+        issue = nh_response_issue(name if tool == 'call_api' else None, result)
+        record('nh', endpoint, True, ms, bad=issue is not None, detail=issue)
+
+
+def nh_response_issue(operation, result):
+    if getattr(result, 'is_error', False):
+        return tool_error(result)
+    if operation in ('krstockInquiryDailyOrderExecution', 'krstockInquiryBalance'):
+        payload = getattr(result, 'structured_content', None)
+        if isinstance(payload, dict) and isinstance(payload.get('raw'), str) and not payload['raw'].strip():
+            return 'empty_body'
+    return None
 
 
 def tool_error(result):

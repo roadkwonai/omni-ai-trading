@@ -73,3 +73,16 @@ def test_unpaused_missing_peer_and_inflight_prevent_release(source):
     with closing(dispatch._open(runtime)) as db:
         assert not handoff.released(db, job['key'])
         assert db.execute('SELECT * FROM routes').fetchone()
+
+
+def test_handoff_blocks_the_active_codex_reservation_recorded_by_migration(tmp_path, monkeypatch):
+    task = 'longterm-review-daily'
+    job = {'kind': schedules.KINDS[1], 'key': task, 'prompt': 'review', 'prompt_sha256': 'hash',
+           'schedule': {'cron': '45 16 * * 1-5'}}
+    native = {task: {'native': True, 'enabled': False, 'cron': job['schedule']['cron']}}
+    monkeypatch.setattr(dispatch, 'codex_migrations', lambda: {task: {'codex_id': 'automation-8'}})
+    with pytest.raises(ValueError, match='Codex'):
+        handoff._check_source(job, native, {'automation-8': {'state': '등록됨'}})
+    with pytest.raises(ValueError, match='Codex'):
+        handoff._check_source(job, native, {})
+    handoff._check_source(job, native, {'automation-8': {'state': '일시 정지'}})

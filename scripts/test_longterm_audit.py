@@ -70,6 +70,21 @@ def test_blank_report_fails_the_check_until_written_and_keys_name_the_period(tmp
     assert A.check(week, '2026-W47') == [] and A.check(week, key)  # a weekly body is not a daily report
 
 
+def test_live2_review_requires_all_checks_and_keeps_details_out_of_public_html(tmp_path):
+    import report_pages
+
+    key = A.LIVE2_FROM
+    complete = A.blank(key).replace(A.PLACEHOLDER, '대조 기록을 확인함')
+    assert not A.check(complete, key)
+    assert A.check(complete.replace('### 보호 차단과 호가 차이\n\n대조 기록을 확인함', '### 보호 차단과 호가 차이'), key)
+    private = '민감한 호가 대조 12,345원'
+    complete = complete.replace('### 보호 차단과 호가 차이\n\n대조 기록을 확인함', f'### 보호 차단과 호가 차이\n\n{private}')
+    html, meta = report_pages.render('longterm-audit', key, tmp_path / f'audit-{key}.md', snapshot=(complete, None))
+    assert private not in html and private not in meta['text']
+    assert '운영 점검 상세는 로컬 대시보드에서 확인할 수 있습니다.' in html
+    assert not report_pages.check(html)
+
+
 def test_days_before_the_engine_started_are_not_findings_and_setting_changes_are_listed(tmp_path, monkeypatch):
     seed(tmp_path)
     history = tmp_path / 'h.sqlite3'

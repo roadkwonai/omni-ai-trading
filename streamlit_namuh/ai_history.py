@@ -87,6 +87,7 @@ def open_talk(prefix: str, thread_id: int) -> None:
     if talk['kind'] == '검색':
         st.session_state[f'{prefix}_subject'] = talk['subject'] or {'주제': talk['title']}
         st.session_state[f'{prefix}_results'] = talk['turns'][-1]['sources']
+        st.session_state[f'{prefix}_backend'] = talk['turns'][-1].get('backend')
         st.session_state[f'{prefix}_found'] = thread_id
         st.session_state[f'{prefix}_latest'] = '검색'
     else:

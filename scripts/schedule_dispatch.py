@@ -12,11 +12,11 @@ import subprocess
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from schedules import KINDS, KST, REPO, claude_jobs, codex_jobs, starts_on
+from schedules import KINDS, KST, REPO, claude_jobs, codex_jobs, codex_migrations, starts_on
 from state_sync import runtime_root
 from schedule_antigravity_report import TARGETS as ANTIGRAVITY_TARGETS
 
@@ -82,10 +82,17 @@ def _open(runtime, write=False):
 
 
 def _skill(key, home=None):
+    portable = REPO / 'ops/scheduled-tasks' / key / 'SKILL.md'
+    if key in codex_migrations() and portable.is_file():
+        return portable
     return Path(home or Path.home()) / '.claude/scheduled-tasks' / key / 'SKILL.md'
 
 
 def eligibility(job):
+    if job.get('state') == '통합 종료':
+        return '통합된 작업의 일정과 모델은 Codex 자동화에서 관리합니다.'
+    if job['kind'] == KINDS[1] and job.get('state') == 'Codex로 이전':
+        return 'Codex 자동화에서 이 작업의 일정과 모델을 관리합니다.'
     if job.get('imported'):
         return '인수한 예약은 예약 이전 계획에서 실행 프로필을 관리합니다.'
     if job.get('route'):
@@ -124,7 +131,11 @@ def _block(job, route, others):
         return '중복 실행을 막기 위해 Claude 앱에서 이 작업을 먼저 일시 정지하세요.'
     if job.get('cron') != route['cron'] or not job.get('times'):
         return '원본 일정이 바뀌었습니다. AI 설정을 다시 저장하세요.'
-    equivalent = CODEX_EQUIVALENTS.get(job['key'])
+    key = job['key']
+    migration = codex_migrations().get(key, {})
+    if migration.get('status') == 'RETIRED':
+        return '다른 작업에 통합해 종료한 원본입니다.'
+    equivalent = migration.get('codex_id') or CODEX_EQUIVALENTS.get(key)
     if equivalent and any(j['key'] == equivalent and j['state'] != '일시 정지' for j in others):
         return '같은 일을 하는 Codex 자동화를 일시 정지하세요.'
     return ''
@@ -154,6 +165,8 @@ def set_route(runtime, key, provider, model):
     if provider not in OPTIONS or not MODEL_ID.fullmatch(model):
         raise ValueError('실행 AI와 올바른 모델 ID를 입력하세요.')
     job = next((j for j in claude_jobs() if j['key'] == key), None)
+    if job and job['state'] in {'Codex로 이전', '통합 종료'}:
+        raise ValueError(eligibility(job))
     cron = job.get('cron') if job else None
     # A route can be saved while the original job still runs. It stays inactive until the original is paused.
     if reason := _block({**job, 'enabled': False} if job else None, {'cron': cron}, []):
@@ -213,16 +226,20 @@ def route_history(runtime, key):
 
 def _due(runtime, now):
     from schedule_imports import catalog, definitions
+    slot = now.replace(second=0, microsecond=0)
     try:
         with closing(_open(runtime)) as db:
-            routes = {row['task']: dict(row) for row in db.execute('SELECT * FROM routes')}
+            routes = {row['task']: dict(row) for row in db.execute('''
+                SELECT * FROM routes r WHERE NOT EXISTS (
+                    SELECT 1 FROM runs WHERE task=r.task AND slot=?
+                )
+            ''', (slot.isoformat(),))}
             imported = definitions(db)
     except FileNotFoundError:
         return []
     if not routes:
         return []
     others = codex_jobs()
-    slot = now.replace(second=0, microsecond=0)
     return [(route, slot) for job in catalog(runtime, claude_jobs()) if (route := routes.get(job['key'])) and
             job['key'] in TARGETS and not _block(job, route, others) and
             slot > datetime.fromisoformat(route['saved']) and
@@ -319,15 +336,11 @@ def _run(runtime, route, slot):
         return
     from schedule_migration import bound_profile, _env
 
-    try:
-        profile = bound_profile(runtime, route)
-    except (OSError, ValueError):
-        print(f'{key}: 예약 프로필의 로그인 또는 작업 정의를 확인할 수 없습니다.', flush=True)
-        return
     if not _claim(runtime, route, slot):
         return
     status, result, actual = '실패', None, None
     try:
+        profile = bound_profile(runtime, route)
         skill = translated_prompt(imported, runtime) if imported else _skill(key).read_text(encoding='utf-8')
         binary = executable(provider)
         if not binary:
@@ -392,7 +405,8 @@ def watch(runtime):
     root = runtime_root(runtime) / 'nhplug'
     write_json(root / 'schedule-runner-status.json', {'pid': os.getpid(), 'profile_protocol': PROFILE_PROTOCOL})
     queued = {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ExitStack() as stack:
+        pools = {provider: stack.enter_context(ThreadPoolExecutor(max_workers=1)) for provider in (*OPTIONS, 'Antigravity')}
         while True:
             for identity, work in list(queued.items()):
                 if work.done():
@@ -404,7 +418,7 @@ def watch(runtime):
             try:
                 for route, slot in _due(runtime, datetime.now(KST)):
                     identity = (route['task'], slot)
-                    if identity not in queued:
+                    if identity not in queued and (pool := pools.get(route['provider'])) is not None:
                         queued[identity] = pool.submit(_run, runtime, route, slot)
             except (OSError, sqlite3.Error) as exc:
                 print(f'예약 확인: {type(exc).__name__}', flush=True)

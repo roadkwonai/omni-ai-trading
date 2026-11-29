@@ -385,14 +385,20 @@ def last_runs(stores):
     return {}
 
 
+CODEX_HANDOFF_NOOP = 'CODEX_HANDOFF_NOOP'
+
+
 def tasks_export(src=TASKS_SRC, dst=TASKS_DST, stores=None):
     """Copy each scheduled task's SKILL.md and write the manifest ops-bootstrap recreates them from. The schedule (cron,
     one-time time, enabled, title, permission mode) comes from the Claude app's store (user 2026-11-19: another account
     must get every task back on the same schedule); a task the app no longer has is dropped from the backup, and another
     project's task is never copied in. ops/ is not in git, so the backup is only ever pruned against a store that lists
     this repo's tasks: without one (new machine or account before restore, unreadable store) every backed-up task stays."""
+    from schedules import codex_migrations
+
     manifest_file = dst / 'manifest.json'
     old = {t['taskId']: t for t in json.loads(manifest_file.read_text(encoding='utf-8'))} if manifest_file.exists() else {}
+    migrated = codex_migrations(dst)
     app, foreign = app_schedules(app_stores() if stores is None else stores)
     entries, warnings = [], []
     for skill in sorted(src.glob('*/SKILL.md')):
@@ -402,16 +408,24 @@ def tasks_export(src=TASKS_SRC, dst=TASKS_DST, stores=None):
         text = skill.read_text(encoding='utf-8')
         if secret_hits(text):
             warnings.append(f'{task}: 비밀값처럼 보이는 문자열 {secret_hits(text)}')
-        head = re.search(r'^description:\s*(.*)$', text, re.M)
         (dst / task).mkdir(parents=True, exist_ok=True)
-        (dst / task / 'SKILL.md').write_text(text, encoding='utf-8')
+        target = dst / task / 'SKILL.md'
+        if target.is_file() and (task in migrated or CODEX_HANDOFF_NOOP in text.splitlines()):
+            text = target.read_text(encoding='utf-8')
+        elif CODEX_HANDOFF_NOOP not in text.splitlines():
+            target.write_text(text, encoding='utf-8')
+        else:
+            warnings.append(f'{task}: Codex 이전 표식만 있고 원래 지침이 없습니다.')
+            continue
+        head = re.search(r'^description:\s*(.*)$', text, re.M)
         prev = old.get(task, {})
         sched = (app or {}).get(task) or {'title': prev.get('title', ''), 'cron': prev.get('cron'), 'schedule': prev.get('schedule'),
                                           'enabled': prev.get('enabled', True), 'permission_mode': prev.get('permission_mode')}
         entries.append({'taskId': task, 'description': head.group(1).strip() if head else '', **sched})
     done = {e['taskId'] for e in entries}
-    for task, prev in old.items():  # backed up but not installed here (yet): keep unless the app says it is gone
-        if task not in done and task not in foreign and (app is None or task in app) and (dst / task / 'SKILL.md').exists():
+    for task, prev in old.items():
+        restore = app is None or task in app or task in migrated
+        if task not in done and task not in foreign and restore and (dst / task / 'SKILL.md').exists():
             entries.append({**prev, **(app or {}).get(task, {})})
     if app is not None:
         keep = {e['taskId'] for e in entries}

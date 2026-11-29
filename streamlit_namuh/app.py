@@ -5044,24 +5044,48 @@ def paper_requests(name):
 def request_paper(name, code, qty):
     """Add one request through the runner's own writer (config_store, 0600); the other pending requests stay."""
     from nh_paper_isolated import write_requests
+    from manual_requests import locked
     if isinstance(qty, dict):
         qty = {**qty, 'day': datetime.now(KST).date().isoformat()}
-    write_requests(get_runtime_root() / 'nhplug' / 'shared-etf-paper' / name, {**paper_requests(name), code: qty})
+    path = get_runtime_root() / 'nhplug' / 'shared-etf-paper' / name
+    with locked(path):
+        write_requests(path, {**paper_requests(name), code: qty})
 
 
 def request_live_exit(root, key, codes, qty=None):
     """Queue full, quantity or amount sells for the selected live account."""
     from nh_live_follow import exit_request_path, exit_requests, write_request_file
+    from manual_requests import locked
     if isinstance(qty, dict):
         qty = {**qty, 'day': datetime.now(KST).date().isoformat()}
-    write_request_file(exit_request_path(root, key), {**exit_requests(root, key), **{c: qty for c in codes}})
+    path = exit_request_path(root, key)
+    with locked(path):
+        write_request_file(path, {**exit_requests(root, key), **{c: qty for c in codes}})
 
 
 def request_live_buy(root, key, code, size):
     from nh_live_follow import manual_buy_path, manual_buy_requests, write_request_file
+    from manual_requests import locked
     if isinstance(size, dict):
         size = {**size, 'day': datetime.now(KST).date().isoformat()}
-    write_request_file(manual_buy_path(root, key), {**manual_buy_requests(root, key), code: size})
+    path = manual_buy_path(root, key)
+    with locked(path):
+        write_request_file(path, {**manual_buy_requests(root, key), code: size})
+
+
+def cancel_live_exit(root, key, expected):
+    from manual_requests import locked
+    from nh_live_follow import exit_request_path, exit_requests, write_request_file
+
+    path = exit_request_path(root, key)
+    with locked(path):
+        if path.with_name(path.name + '.claim').exists():
+            return False
+        current = exit_requests(root, key)
+        if any(code not in current or current[code] != qty for code, qty in expected.items()):
+            return False
+        write_request_file(path, {c: q for c, q in current.items() if c not in expected})
+        return True
 
 
 def seed_order_amount(popup_key, amount_key, code, price_lookup, amount_limit):
@@ -5367,13 +5391,16 @@ def live_order_panel(read, key, record, number):
         st.caption('선택한 종목을 미러 실행기가 다음 주기(약 1분 안)에 보호 경로로 전량 매도하고 오늘은 다시 사지 않습니다. 미러 실행기가 산 '
                    '수량만 팔며(직접 산 주식은 대상 아님), 매도호가 하한·미체결 차단 등 가드는 그대로입니다. '
                    + ('지금은 실주문 모드라 실제로 매도합니다.' if mode == '실주문' else '지금은 관찰 모드라 매도 계획만 기록하고 주문하지 않습니다.'))
-        requested = sorted(exit_requests(root, key))
+        pending_exits = exit_requests(root, key)
+        requested = sorted(pending_exits)
         if requested:
             left, right = st.columns([4, 1], vertical_alignment='center')
             left.warning('대기 중인 정리 요청: ' + ', '.join(label(c) for c in requested))
             if right.button('요청 취소', key=f'live_exit_cancel_{key}', width='stretch'):
-                exit_request_path(root, key).unlink(missing_ok=True)
-                st.rerun()
+                if cancel_live_exit(root, key, pending_exits):
+                    st.rerun()
+                else:
+                    st.warning('요청이 바뀌었거나 미러가 처리 중입니다. 주문과 체결 기록을 확인하세요.')
         choices = [c for c in owned if c not in requested]
         if not choices:
             st.caption('미러 실행기가 보유한 종목이 없습니다.')
@@ -5929,16 +5956,15 @@ def main():
         controls.toggle(f'{refresh_s()}초 자동 갱신', value=st.session_state['prefs']['quotes_auto'], key='auto_all',
                         help='모든 화면(시세·트레이딩 현황·실계좌·전략 구조)의 자동 갱신을 한 번에 켜고 끕니다. 간격과 처음 켜짐 여부는 화면 설정에서 정합니다.')
         import api_status_view
-        if api_status_view.credentials().get('LINER_API_KEY'):
-            if controls.button('AI 검색', icon=':material/search:', key='quick_liner',
-                               help='종목·시장 이슈를 찾고 투자 용어나 서비스 사용법을 질문하는 창을 엽니다. 창 안에서 사용 가이드를 볼 수 있습니다.'):
-                st.session_state.pop('quick_liner_suggestions', None)
-                st.session_state.pop('ai_float_open', None)
-                st.session_state['quick_liner_open'] = True
-            if st.session_state.get('quick_liner_open'):
-                api_status_view.open_liner_search()
-            import ai_float
-            ai_float.render()
+        if controls.button('AI 검색', icon=':material/search:', key='quick_liner',
+                           help='종목·시장 이슈를 찾고 투자 용어나 서비스 사용법을 질문하는 창을 엽니다. 창 안에서 사용 가이드를 볼 수 있습니다.'):
+            st.session_state.pop('quick_liner_suggestions', None)
+            st.session_state.pop('ai_float_open', None)
+            st.session_state['quick_liner_open'] = True
+        if st.session_state.get('quick_liner_open'):
+            api_status_view.open_liner_search()
+        import ai_float
+        ai_float.render()
         dialogs.keep_open()
     elif 'auto_all' in st.session_state:
         st.session_state['auto_all'] = st.session_state['auto_all']

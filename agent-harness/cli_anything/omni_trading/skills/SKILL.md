@@ -14,6 +14,7 @@ description: Omni AI Trading(국내 주식·ETF 장중 매매와 장기투자)�
 1. `omni guide --json` 또는 `omni guide <검색어>`로 명령을 찾는다.
 2. 모든 명령에 `--json`을 붙일 수 있다. `ok`, `data`, `source`(자료 파일과 나이), `warnings`를 읽는다.
 3. 자료 나이를 확인한다. 오래된 값을 현재 시세나 잔고라고 말하지 않는다.
+4. 처음 연결하는 에이전트는 `omni doctor --json`으로 런타임을 확인하고 `omni capabilities --json`에서 명령과 인자 타입을 읽는다. Discord는 `channel_reads`에 등록된 조회 명령을 사용한다.
 
 | 알고 싶은 것 | 명령 |
 | --- | --- |
@@ -21,6 +22,8 @@ description: Omni AI Trading(국내 주식·ETF 장중 매매와 장기투자)�
 | 잔고·오늘 손익·거래 | `omni status balance` · `realized` · `trades` |
 | 모의 보유 | `omni jev positions` |
 | 매수가 막힌 이유(많은 순) | `omni jev blocks` |
+| 종목과 회차의 판단 근거 | `omni jev explain --day <날짜> --symbol <코드>` · 회차를 알고 있으면 `--cycle <회차>`를 붙인다 |
+| 뉴스와 호출 거절 기록 | `omni market news --symbol <코드>` · `omni ops api --status 429` |
 | 왜 팔았나·샀나 | `omni status trades` → `omni jev events --symbol <코드>` (사유는 `reason`·`trigger`, 다른 날은 `--day`) |
 | 실계좌(손실 정지는 `loss_halt_today`) | `omni live status` · `omni live log live-1` · `omni live fills live-1` |
 | 장기투자 | `omni lt today` · `levels` · `nav` · `orders --why --day <날짜>` · 적립식은 `dca-preview <장부>` |

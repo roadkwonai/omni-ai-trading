@@ -1,6 +1,15 @@
 from datetime import date, datetime, timezone
 
+import pytest
+
 import schedule_view as V
+
+
+@pytest.fixture(autouse=True)
+def fresh_schedule_snapshot():
+    V._job_snapshot.clear()
+    yield
+    V._job_snapshot.clear()
 
 
 def test_times_read_as_spans_and_a_day_is_one_row_per_job():
@@ -53,8 +62,15 @@ def test_sort_toggles_list_order_and_keeps_the_selected_task(monkeypatch):
         {**base, 'key': 'old', 'name': '다 점검', 'last_run': datetime(2026, 11, 25, 9, 20)},
         {**base, 'key': 'observed', 'name': '나 관측', 'last_observed': datetime(2026, 11, 25, 11, 0)},
         {**base, 'key': 'latest', 'name': '라 감사', 'last_run': datetime(2026, 11, 25, 1, 0, tzinfo=timezone.utc)},
+        {**base, 'key': 'expired', 'name': '만료된 일회성 점검', 'expired': True},
     ]
-    monkeypatch.setattr(S, 'all_jobs', lambda *args, **kwargs: jobs)
+    reads = []
+
+    def load_jobs(*args, **kwargs):
+        reads.append(1)
+        return jobs
+
+    monkeypatch.setattr(S, 'all_jobs', load_jobs)
     monkeypatch.setattr(automation_status, 'processes', lambda: {})
     page = AppTest.from_function(_page).run()
     assert not page.exception
@@ -65,6 +81,10 @@ def test_sort_toggles_list_order_and_keeps_the_selected_task(monkeypatch):
     assert not page.exception
     assert list(page.dataframe[0].value['작업']) == ['가 자료', '나 관측', '다 점검', '라 감사']
     assert page.selectbox(key='sched_detail_pick').value == 'launchd 서비스:old'
+    page.checkbox(key='sched_show_expired').check().run()
+    assert '만료된 일회성 점검' in page.dataframe[0].value['작업'].values
+    assert page.dataframe[0].value.loc[lambda frame: frame['작업'] == '만료된 일회성 점검', '상태'].item() == '만료'
+    assert len(reads) == 1
 
 
 def test_detail_opens_retained_history(monkeypatch):
@@ -111,8 +131,13 @@ def test_migration_dialog_displays_plan_and_applies_selected_profile(monkeypatch
            'monthday': None, 'date': None, 'times': [(9, 20)]}
     monkeypatch.setattr(S, 'all_jobs', lambda *args, **kwargs: [job])
     monkeypatch.setattr(automation_status, 'processes', lambda: {})
-    monkeypatch.setitem(sys.modules, 'schedule_bundle', SimpleNamespace(
-        encode_bundle=lambda runtime: b'{}', validate_bundle=lambda value: None))
+    exports = []
+
+    def encode(runtime):
+        exports.append(runtime)
+        return b'{}'
+
+    monkeypatch.setitem(sys.modules, 'schedule_bundle', SimpleNamespace(encode_bundle=encode, validate_bundle=lambda value: None))
     actions = []
     plan = {'id': 'plan1', 'target': 'work', 'state': '대기', 'rows': [
         {'id': 'audit', 'name': '감사', 'when': '평일 09:20', 'source_model': 'Sonnet',
@@ -132,3 +157,40 @@ def test_migration_dialog_displays_plan_and_applies_selected_profile(monkeypatch
     page.button(key='sched_migrate_apply').click().run()
     assert not page.exception, page.exception
     assert actions == [('apply', 'plan1')]
+    assert not exports
+    page.button(key='sched_prepare_export').click().run()
+    assert len(exports) == 1
+
+
+def test_register_profile_and_probe_selected_model_from_the_dialog(monkeypatch):
+    import schedule_migration as migration
+    from streamlit.testing.v1 import AppTest
+
+    configs = []
+    probes = []
+
+    def register(runtime, provider, alias, model, **paths):
+        configs.append({'id': f'{provider}:{alias}', 'provider': migration.PROVIDERS[provider], 'model': model})
+        assert paths == {'config_dir': None, 'credential_file': '/test/private.json'}
+
+    def probe(runtime, target):
+        probes.append(target)
+        return {**configs[0], 'probe': {'ok': True, 'used_model': 'gemini-test'}}
+
+    monkeypatch.setattr(migration, 'register_profile', register)
+    monkeypatch.setattr(migration, 'profiles', lambda _: configs)
+    monkeypatch.setattr(migration, 'probe', probe)
+    page = AppTest.from_function(_page, default_timeout=60).run()
+    page.button(key='sched_migrate').click().run()
+    page.session_state['sched_profile_form'] = True
+    page.run()
+    page.selectbox(key='sched_profile_provider').select('antigravity').run()
+    values = {'계정 별칭': 'work', '모델 ID': 'gemini-test', '로컬 인증 파일 경로': '/test/private.json'}
+    for item in page.text_input:
+        if item.label in values:
+            item.set_value(values[item.label])
+    next(item for item in page.button if item.label == '프로필 등록').click().run()
+    assert not page.exception and configs[0]['id'] == 'antigravity:work' and not probes
+    page.button(key='sched_profile_probe').click().run()
+    assert probes == ['antigravity:work']
+    assert any('응답 모델 gemini-test' in item.value for item in page.caption)

@@ -235,6 +235,43 @@ flowchart LR
 | `--test`가 `failed` | 주소를 끝까지 복사했는지, 웹후크를 지우지 않았는지 확인합니다. 지운 웹후크 주소는 다시 살릴 수 없으니 새로 만듭니다 |
 | 주소가 새어 나감 | 채널 편집 → 연동 → 웹후크에서 그 웹후크를 **삭제**하고 새로 만들어 `.env`를 바꿉니다 |
 
+### Discord 트레이딩봇
+
+트레이딩봇은 지정 채널에서 Omni CLI의 저장 기록을 조회합니다. 앱 설치, 토큰 발급, 허용 ID 설정은 [환경 설정 예시](../.env.example)의 `OMNI_DISCORD_` 주석을 따릅니다. 토큰은 저장소의 `.env`에 넣고 새로 실행합니다. [Discord 앱 설치 가이드](https://docs.discord.com/developers/quick-start/getting-started)
+
+```bash
+PYTHONPATH=agent-harness .venv/bin/python -m cli_anything.omni_trading.discord_bot
+```
+
+지정 서버에 `/omni status`, `/omni balance`, `/omni positions`, `/omni jev`, `/omni report`가 등록됩니다. 봇은 서버·채널·사용자 ID를 모두 확인하며 응답은 요청자에게만 보입니다. 동일 조회는 진행 중인 작업을 공유하고 결과를 15초 동안 재사용합니다. 사용자별 요청 간격은 2초, 동시 조회는 최대 2건입니다. 매매 요청과 승인은 기존 CLI에서 진행합니다.
+
+`OMNI_DISCORD_CHAT_MODE=read`를 지정하면 `/omni model`과 `/omni ask`가 추가됩니다. 지정 채널에서 `@트레이딩봇 잔고`처럼 쓰면 같은 대화 처리기로 자동 전달됩니다. 태그만 보내거나 인사·도움말을 요청하면 채널에서 바로 답합니다. AI 답변·계좌 조회·매매 계획은 **답변 확인**을 눌러 요청자만 읽습니다. Codex·Claude·Antigravity 중 현재 대화의 제공자를 선택합니다. 동일 사용자·채널의 최근 일반 대화만 메모리에 유지합니다. 재시작하면 선택과 문맥은 초기화됩니다.
+
+격리 모의 장부는 아래처럼 별도로 만듭니다. 이 예시의 가격과 현금은 시험용 값입니다.
+
+```bash
+PYTHONPATH=agent-harness .venv/bin/python - <<'PY'
+from pathlib import Path
+from cli_anything.omni_trading.core.chat_paper import PaperBook
+path = Path.home() / '.vibe-trading/discord-simulation/paper.sqlite3'
+PaperBook.create(path, cash=1_000_000, quotes={'005930': {'bid': 69900, 'ask': 70000}})
+PY
+```
+
+`.env`에 `OMNI_DISCORD_CHAT_MODE=simulation`과 `OMNI_DISCORD_CHAT_SIM_DB`의 절대경로를 설정합니다. 시험 채널에서 모의 매수 계획을 요청하고, 카드의 계좌·종목·수량·고정 호가를 확인한 뒤 **모의 계획 승인**을 누릅니다. **모의 체결 확인** 또는 `계획 <계획 ID> 상태`로 같은 장부를 조회합니다. 모의 체결은 고정 호가와 전량 체결을 가정하며 비용은 반영하지 않습니다. 이 모드의 잔고·보유는 별도 장부에서 매번 읽으므로 체결 직후 조회에 반영됩니다.
+
+대화에는 사용자별 2초 간격과 동시 2건 상한을 적용합니다. 제공처가 호출 제한을 반환하면 해당 제공처를 기본 60초간 쉬게 합니다. 저장 잔고·보유 같은 직접 조회는 해당 제한 중에도 사용할 수 있습니다.
+
+macOS·Linux에서 AI CLI의 표준출력과 표준오류는 실행 중 합계 128,000바이트까지 수집합니다. 프로세스 그룹의 RSS는 약 0.1초 간격으로 확인하며 1 GiB 초과가 관측되면 그룹을 종료합니다. 출력 한도 초과나 제한 시간 초과도 해당 그룹을 종료하고, 받은 일부 응답은 처리하지 않습니다. RSS는 표본 사이의 순간 사용량까지 막는 OS 할당 상한과는 다릅니다.
+
+#### 실계좌 조회와 계획
+
+`.env`의 `OMNI_DISCORD_LIVE_ACCOUNTS`에 `live-1,live-2` 같은 계좌 별칭을, `OMNI_DISCORD_LIVE_USER_IDS`에는 이미 허용한 Discord 사용자 ID 중 실계좌에 접근할 사용자만 지정합니다. 채팅에서 `@트레이딩봇 live-1 잔고` 또는 `@트레이딩봇 live-1 005930 매도 1주 계획`으로 요청합니다. `/omni live-balance`, `/omni live-plan`도 사용할 수 있습니다. 실계좌 내용은 요청자용 응답으로 표시되고, 공통 모의 채팅과 별도 계좌 별칭을 사용합니다.
+
+잔고·보유는 기존 NH 읽기 전용 조회의 완료 시각과 함께 표시합니다. 같은 계좌에 대한 반복 조회는 15초 동안 결과를 재사용합니다. 매매 계획은 Jev 미러 실계좌의 기존 승인 원장에 생성합니다. 별도 터미널에서 `omni plan show <계획 ID>`로 내용을 확인한 뒤 기존 `omni plan approve`와 `omni plan apply` 절차를 사용합니다. 적용 이후에도 주문 판단과 보호 한도는 미러에서 검사합니다.
+
+macOS에서 LaunchAgent로 실행할 때는 서비스 환경의 `PATH`에서 NH 연결에 필요한 `node`를 찾을 수 있어야 합니다. 서비스 로그에 Node.js를 찾을 수 없다고 나오면 터미널과 서비스의 `PATH`를 각각 확인합니다.
+
 ## Telegram
 
 준비물: Telegram 앱과, 알림을 받을 그룹·채널(또는 봇과의 1:1 대화).

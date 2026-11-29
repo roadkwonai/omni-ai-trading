@@ -53,6 +53,8 @@ def is_month(key):
 
 
 def sections(key):
+    if kind_of(key) == 'day' and key >= LIVE2_FROM:
+        return (*DAY_SECTIONS[:7], LIVE2_SECTION, *DAY_SECTIONS[7:])
     return DAY_SECTIONS if kind_of(key) == 'day' else SECTIONS
 
 
@@ -65,6 +67,9 @@ def path(root, key):
 
 
 MASTERS_SECTION = '거장 관점'
+LIVE2_SECTION = '실계좌 2 집행·보호 차단'
+LIVE2_FROM = '2026-11-30'
+LIVE2_CHECKS = ('실제 집행과 체결 대조', '보호 차단과 호가 차이', '여운봉 1단계와 미결 사항')
 
 
 def masters_required(key):
@@ -75,9 +80,15 @@ def masters_required(key):
 
 def blank(key):
     import longterm_report as R
-    body = lambda s: ('\n'.join(f"- **{m['name']}**(원칙: {m['principle']}) — 오늘 시장을 이 원칙으로 보면: {PLACEHOLDER} · "
-                                f"이 거장이라면 할 일 vs 엔진·계좌가 한 일(같음/다름과 근거): {PLACEHOLDER}" for m in R.MASTER_VIEWS.values())
-                      if s == MASTERS_SECTION and masters_required(key) else PLACEHOLDER)
+
+    def body(section):
+        if section == LIVE2_SECTION:
+            return '\n\n'.join(f'### {heading}\n\n{PLACEHOLDER}' for heading in LIVE2_CHECKS)
+        if section == MASTERS_SECTION and masters_required(key):
+            return '\n'.join(f"- **{m['name']}**(원칙: {m['principle']}) — 오늘 시장을 이 원칙으로 보면: {PLACEHOLDER} · "
+                             f"이 거장이라면 할 일 vs 엔진·계좌가 한 일(같음/다름과 근거): {PLACEHOLDER}" for m in R.MASTER_VIEWS.values())
+        return PLACEHOLDER
+
     return '\n\n'.join([title(key)] + [f'## {i}. {s}\n\n{body(s)}' for i, s in enumerate(sections(key), 1)]) + '\n'
 
 
@@ -92,7 +103,18 @@ def check(text, key):
         part = T.section_body(text, MASTERS_SECTION) or ''
         if missing := [m['name'] for m in R.MASTER_VIEWS.values() if f"**{m['name']}**" not in part]:
             problems.append(f'{MASTERS_SECTION}에 거장별 줄(**이름**)이 빠졌습니다: ' + ', '.join(missing))
+    if LIVE2_SECTION in sections(key):
+        body = T.section_body(text, LIVE2_SECTION) or ''
+        for heading in LIVE2_CHECKS:
+            if not re.search(rf'^### {re.escape(heading)}[ \t]*\n(?:[ \t]*\n)*[ \t]*(?!#|{re.escape(PLACEHOLDER)})\S', body, re.M):
+                problems.append(f'{LIVE2_SECTION}에 {heading} 결과를 작성하세요.')
     return problems
+
+
+def public_audit(text):
+    title = re.escape(LIVE2_SECTION)
+    return re.sub(rf'^(## (?:\d+\.\s*)?{title}[ \t]*)\n[\s\S]*?(?=^## |\Z)',
+                  r'\1\n\n운영 점검 상세는 로컬 대시보드에서 확인할 수 있습니다.\n\n', text, flags=re.M)
 
 
 def window(key):

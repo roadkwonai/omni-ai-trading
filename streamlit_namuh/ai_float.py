@@ -8,6 +8,7 @@ from __future__ import annotations
 import streamlit as st
 
 import ai_history
+import ai_search_settings
 import api_status_view as view
 import ask_ai
 
@@ -66,7 +67,7 @@ def render() -> None:
     if st.session_state.pop('ai_close_dialog', False):  # asked from a pop-up: redraw the app without it
         st.rerun()
     st.html(CSS)
-    if st.session_state.get('prefs', {}).get('ask_selection', True):
+    if st.session_state.get('prefs', {}).get('ask_selection', True) and ask_ai.available():
         ask_ai.selection_button()
     if not st.session_state.get('ai_float_open'):
         waiting = st.session_state.get(f'{PREFIX}_pending')
@@ -92,6 +93,7 @@ def wait(pending) -> None:
 
 def panel() -> None:
     busy = view.finish_liner_request(PREFIX) is not None
+    configured = view.search_selection()
     repeat = st.session_state.get(f'{PREFIX}_repeat')
     if repeat:  # asked from another page or a retry: show where the answer will come
         st.session_state['ai_float_page'] = '검색' if repeat[0] == '검색' else '채팅'
@@ -107,23 +109,29 @@ def panel() -> None:
                       help='채팅창을 접습니다. 대화는 남아 있어 다시 열면 이어집니다.')
     page = st.segmented_control('작은 창 화면', PAGES, default=None if 'ai_float_page' in st.session_state else '채팅',
                                 required=True, key='ai_float_page', label_visibility='collapsed', width='stretch')
-    view.liner_notice(PREFIX, busy)
+    connection = ai_search_settings.render(PREFIX, configured)
+    available = connection.ready
+    view.liner_notice(PREFIX, busy, available, configured)
+    if not available:
+        st.info(connection.message)
     action, repeated, *again = st.session_state.pop(f'{PREFIX}_repeat', (None, None))
     with st.container(key='ai_float_body'):
         if page == '채팅':
             ask_ai.note()
-            view.liner_chat(PREFIX, repeated if action == '질문' else None, busy=busy, compact=True)
+            view.liner_chat(PREFIX, repeated if action == '질문' else None, busy=busy, available=available, compact=True)
         elif page == '검색':
-            query, submitted = view.liner_form(PREFIX, busy)
+            query, submitted = view.liner_form(PREFIX, busy) if available else ('', False)
             found = st.container()
-            picked = view.liner_news(PREFIX, busy)
+            picked = view.liner_news(PREFIX, busy) if available else None
             wanted = (again[0] if again else {'주제': repeated}) if action == '검색' else picked or ({'주제': query} if submitted else None)
             with found:
-                if wanted and not busy:
+                if wanted and not busy and available:
                     view.queue_liner_search(PREFIX, wanted)
-                view.liner_results(PREFIX, busy)
+                view.liner_results(PREFIX, busy or not available)
         elif page == '추천':
-            view.liner_suggestions(PREFIX, busy)
+            if available:
+                view.liner_suggestions(PREFIX, busy)
         else:
             ai_history.talk_list(PREFIX, busy)
-            view.liner_recent(PREFIX, busy)
+            if available:
+                view.liner_recent(PREFIX, busy)
