@@ -339,3 +339,21 @@ def test_a_failed_pre_open_round_is_tried_once_more_and_never_stops_the_service(
     monkeypatch.setattr(m, 'preopen_round', lambda read: tries.append(1) or (_ for _ in ()).throw(KeyError('x')))
     m.prepare_open(None, sleep=slept.append)
     assert len(tries) == 2
+
+
+def test_local_nh_deferral_aborts_scan_without_dispatching_more_symbols():
+    import pytest
+    from src.tools.nh_budget import NHReadBudgetDeferred
+    from market_movers import scan
+
+    attempted = []
+
+    class Reader:
+        def call_tool(self, tool, args):
+            attempted.append(args['stock_code'])
+            return {'status': 'error', 'error_type': 'NHReadBudgetDeferred'}
+
+    universe = {code: {'name': code, 'index': 'KOSPI'} for code in ('005930', '000660')}
+    with pytest.raises(NHReadBudgetDeferred):
+        scan(Reader(), universe)
+    assert attempted == ['005930']

@@ -281,7 +281,7 @@ def _audits(runtime, repo, reports, warnings):
 def _guide_changes(repo):
     try:
         result = subprocess.run(['git', '-C', str(repo), 'log', '--format=@%cs', '--name-only', '--', 'docs', 'guides'],
-                                capture_output=True, text=True, timeout=3, check=True)
+                                capture_output=True, text=True, timeout=3, check=True, encoding='utf-8')
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
     changes, day = {}, None

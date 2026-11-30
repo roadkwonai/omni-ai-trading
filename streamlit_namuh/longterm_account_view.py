@@ -702,17 +702,10 @@ def flow_spec(data, strategy, regime, service):
 
 def daily_balance_history(path):
     """Latest valid broker observation per KST date, including the current partial day."""
-    from overview import balance_records
+    from live_fills import balance_rows
 
     days = {}
-    for row in balance_records(path):
-        try:
-            stamp = datetime.fromisoformat(row['time'])
-        except ValueError:
-            continue
-        if stamp.tzinfo is None or not math.isfinite(row['total_assets']) or row['total_assets'] < 0:
-            continue
-        stamp = stamp.astimezone(ZoneInfo('Asia/Seoul'))
+    for stamp, row in balance_rows(path):
         day = stamp.date().isoformat()
         if day not in days or stamp >= days[day][0]:
             days[day] = stamp, row

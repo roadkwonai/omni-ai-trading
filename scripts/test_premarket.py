@@ -573,3 +573,27 @@ def test_a_failed_scan_does_not_fail_the_brief(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(overnight_catalysts, 'morning', lambda root: (_ for _ in ()).throw(RuntimeError('x')))
     p.run_once()
     assert (tmp_path / p.FILE).is_file() and 'overnight_error' in capsys.readouterr().out
+
+
+def test_timestamped_futures_are_delayed_and_isolated_from_engine_during_trial(tmp_path):
+    now = datetime(2026, 11, 30, 8, 30, tzinfo=p.KST)
+    row = {'ticker': 'NQ=F', 'price': 101, 'previous_close': 100, 'change_pct': 1.0,
+           'as_of': '2026-11-30T08:20+09:00'}
+    market = {'global_intraday': {'source': 'yahoo:v8/finance/spark 5m', 'markets': {
+        '나스닥100 선물': row,
+        'S&P500 선물': {**row, 'ticker': 'ES=F', 'as_of': '2026-11-28T06:00+09:00'},
+        '금 선물': {**row, 'ticker': 'GC=F', 'as_of': '2026-11-30T08:31+09:00'},
+    }}}
+    section = p._futures_section(now, market)
+    assert section['status'] == 'partial'
+    assert list(section['data']) == ['나스닥100 선물']
+    assert section['data']['나스닥100 선물']['as_of'] == row['as_of']
+    p.save({'time': now.isoformat(), 'trading_day': '2026-11-30', 'sections': {'futures': section}}, tmp_path)
+    assert 'futures' not in p.engine_brief(tmp_path, now)
+    assert '11/30 08:20' in p.report_md(p.load(tmp_path, now), now)
+
+
+def test_malformed_futures_payload_cannot_break_brief():
+    now = datetime(2026, 11, 30, 8, 30, tzinfo=p.KST)
+    assert p._futures_section(now, {'global_intraday': {'markets': ['bad']}})['status'] == 'unavailable'
+    assert p._futures_section(now, {'global_intraday': 'bad'})['status'] == 'unavailable'

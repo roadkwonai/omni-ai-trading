@@ -133,7 +133,7 @@ def collect_tick(ledger, research, root, now, reader, samples, credentials, *, t
     now = now.astimezone(KST)
     clock = clock or (lambda: datetime.now(KST))
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (root / 'research.lock').open('a') as lock:
+    with (root / 'research.lock').open('a', encoding='utf-8') as lock:
         try:
             file_lock.lock(lock, blocking=False)
         except BlockingIOError:

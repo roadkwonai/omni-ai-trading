@@ -24,6 +24,8 @@ import threading
 import time
 from pathlib import Path
 
+from src.tools.nh_budget import NHReadBudgetDeferred
+
 ENABLED = 'pytest' not in sys.modules
 READ_INIT_S = 8.0   # a start takes about 0.2 s; a read that waits longer is better asked again
 MAX_AGE_S = 3600.0
@@ -50,6 +52,10 @@ class _Session:
 def reusable(server_name, config, tool, arguments, custom_client) -> bool:
     if not ENABLED or custom_client is not None or 'nhplug' not in (server_name or '') or config.resolved_transport() != 'stdio':
         return False
+    return is_read(tool, arguments)
+
+
+def is_read(tool, arguments):
     operation = arguments.get('operationId') if isinstance(arguments, dict) else None
     return tool in READ_TOOLS or (tool == 'call_api' and str(operation or '').startswith(READ_OPERATIONS))
 
@@ -103,8 +109,10 @@ async def _call(key, token, build, tool, arguments, timeout, before_send=None):
     try:
         await asyncio.shield(session.ready)  # everyone waiting for this start fails or goes on together
         if before_send is not None:
-            before_send()
+            await before_send()
         result = await session.client.call_tool(tool, arguments=arguments, timeout=timeout, raise_on_error=False)
+    except NHReadBudgetDeferred:
+        raise
     except BaseException:
         _drop(key, session)
         raise
@@ -123,6 +131,8 @@ async def call(config, build, tool, arguments, timeout, *, before_send=None):
     future = asyncio.run_coroutine_threadsafe(_call(key, token, build, tool, arguments, timeout, before_send), _background_loop())
     try:
         return await asyncio.wrap_future(future)
+    except NHReadBudgetDeferred:
+        raise
     except Exception as exc:
         _resting[key] = time.monotonic() + REST_S
         text = str(exc).lower()

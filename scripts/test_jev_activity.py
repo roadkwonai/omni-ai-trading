@@ -11,6 +11,78 @@ from jev_activity import JevRequestBusy, regular_request, regular_request_busy
 from src import file_lock
 
 
+@pytest.fixture(autouse=True)
+def isolate_rendered_chart_cache():
+    from nh_etf_auto_v2 import render_jev_chart
+
+    render_jev_chart.cache_clear()
+    yield
+    render_jev_chart.cache_clear()
+
+
+def test_provider_backoff_blocks_other_jev_path_without_resending(tmp_path, monkeypatch):
+    from urllib.error import HTTPError
+    regular = tmp_path / 'regular.lock'
+    event = tmp_path / 'event.lock'
+    now = [1000.0]
+    monkeypatch.setattr(time, 'time', lambda: now[0])
+    with pytest.raises(HTTPError):
+        with regular_request(regular):
+            raise HTTPError('https://api.typesafe.ai/v1/systemone', 429, 'limited', {'Retry-After': '20'}, None)
+    now[0] = 1019.0
+    with pytest.raises(JevRequestBusy, match='cooldown'):
+        with regular_request(event):
+            pytest.fail('another path would have sent during provider cooldown')
+    now[0] = 1020.0
+    with regular_request(event):
+        pass
+
+
+def test_price_stop_does_not_wait_for_jev(tmp_path):
+    from nh_paper_isolated import holding_action
+
+    # No data adapter is needed when a price stop is already established.
+    assert holding_action(None, tmp_path, '114800', 100, 90, etf7=True, stop_hit=True)
+
+
+def test_provider_backoff_record_survives_brief_write_contention(tmp_path, monkeypatch):
+    from urllib.error import HTTPError
+
+    actual_lock = file_lock.lock
+    locks = 0
+
+    def one_collision(handle, **kwargs):
+        nonlocal locks
+        if str(handle.name).endswith('jev-provider-window.lock'):
+            locks += 1
+            if locks == 2:
+                raise BlockingIOError('brief state contention')
+        return actual_lock(handle, **kwargs)
+
+    monkeypatch.setattr(file_lock, 'lock', one_collision)
+    with pytest.raises(HTTPError):
+        with regular_request(tmp_path / 'regular.lock'):
+            raise HTTPError('https://api.typesafe.ai/v1/systemone', 529, 'busy', {'Retry-After': '20'}, None)
+    with pytest.raises(JevRequestBusy, match='cooldown'):
+        with regular_request(tmp_path / 'event.lock'):
+            pytest.fail('the backoff deadline was lost')
+
+
+def test_provider_state_contention_does_not_block_model_admission(tmp_path, monkeypatch):
+    actual_lock = file_lock.lock
+
+    def locked(handle, blocking=True, **kwargs):
+        if str(handle.name).endswith('jev-provider-window.lock'):
+            assert not blocking, 'a concurrent state writer must not stall model admission'
+            raise BlockingIOError('another process holds the provider state')
+        return actual_lock(handle, blocking=blocking, **kwargs)
+
+    monkeypatch.setattr(file_lock, 'lock', locked)
+    with pytest.raises(JevRequestBusy):
+        with regular_request(tmp_path / 'regular.lock'):
+            pytest.fail('must not send while provider state is unavailable')
+
+
 def _hold_regular(path, ready, stop):
     with regular_request(path):
         ready.set()
@@ -268,7 +340,7 @@ def test_legacy_jev_http_is_not_sent_while_lock_is_held(tmp_path):
     with patch.object(jev_activity, 'LOCK', path), regular_request(path), \
          patch.object(legacy, 'dotenv_values', return_value={'JEV_API_KEY': 'test'}), \
          patch.object(legacy, 'chart_png', return_value=b'chart'), \
-         patch.object(legacy.urllib.request, 'urlopen') as request:
+         patch('jev_request.urllib.request.urlopen') as request:
         with pytest.raises(JevRequestBusy):
             legacy.jev({}, [])
         request.assert_not_called()

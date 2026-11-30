@@ -9,15 +9,29 @@ from urllib.parse import urlparse
 
 import streamlit as st
 
-from report_figures import for_streamlit  # report callouts/highlights in st.markdown
-
 from market_view import number, timestamp
 from premarket_template import STATUS  # one status vocabulary with the report skeleton
+from report_reader import render_report_body
 
 LABELS = {'news': '뉴스', 'dart': '공시', 'futures': '해외 선물', 'night_futures': '코스피 야간선물',
           'nxt_quotes': 'NXT 장전 호가', 'krx': 'KRX 일별 통계', 'nxt_gap': 'KRX/NXT 괴리율', 'listings': '상장 예정', 'overnight_news': '장 마감 뒤 재료'}
 ENGINE_FIELDS = {'market': ('해외 일봉', 'global_daily'), 'news': ('뉴스', 'news'), 'dart': ('공시', 'disclosures'),
                  'overnight_news': ('장 마감 뒤 재료(관심·선정 종목, 10:30까지)', 'overnight_material')}
+
+
+
+def _quote_time(value, fallback=None):
+    at = timestamp(value)
+    if not at:
+        return f'날짜 미확인 {fallback}' if isinstance(fallback, str) and fallback else '미확인'
+    return at.strftime('%m/%d %H:%M:%S' if at.second else '%m/%d %H:%M')
+
+
+def _section_status(key, section):
+    status = section.get('status')
+    if key in ('nxt_quotes', LABELS['nxt_quotes']) and status == 'closed':
+        return '프리마켓 종료'
+    return STATUS.get(status, '자료 없음' if not section else '상태 미확인')
 
 
 def engine_data_status(brief, context):
@@ -42,7 +56,8 @@ def engine_data_status(brief, context):
         rows.append((label, section, included))
     for key in ('futures', 'night_futures', 'nxt_quotes', 'krx', 'nxt_gap', 'listings'):
         section = sections.get(key) if isinstance(sections.get(key), dict) else {}
-        rows.append((LABELS[key], section, '엔진 브리프 직접 미포함'))
+        included = '병행 검증 중 · 엔진 미포함' if key in ('futures', 'nxt_quotes') else '엔진 브리프 직접 미포함'
+        rows.append((LABELS[key], section, included))
     return rows
 
 
@@ -84,7 +99,7 @@ def render_engine_data(brief, root):
         for label, section, included in engine_data_status(brief, context):
             at = timestamp(section.get('observed_at'))
             collected = f'{at:%m/%d %H:%M} KST' if at else '시각 미확인'
-            status = STATUS.get(section.get('status'), '자료 없음' if not section else '상태 미확인')
+            status = _section_status(label, section)
             source = _text(section.get('source')) or '출처 미확인'
             st.write(f'**{label}** · {status} · {source} · {collected} · {included}')
         recorded = recorded_engine_inputs(root or premarket.ROOT, brief)
@@ -252,7 +267,7 @@ def render(root=None):
         if problems:
             st.warning('장전 상세 분석이 공통 템플릿과 다릅니다: ' + ' · '.join(problems), icon=':material/rule:')
         with st.expander('오늘의 장전 상세 분석', expanded=True):
-            st.markdown(for_streamlit(report))
+            render_report_body(report, premarket=True, show_title=True)
     else:
         st.caption('오늘의 장전 상세 분석은 아직 작성되지 않았습니다.')
     summary = [item for item in brief.get('summary') or [] if _text(item)]
@@ -283,7 +298,7 @@ def render(root=None):
         if not isinstance(section, dict):
             missing.append(f'{label}: 자료 없음')
         elif section.get('status') != 'ok':
-            status = STATUS.get(section.get('status'), '상태 미확인')
+            status = _section_status(key, section)
             missing.append(f'{label}: {status}')
     if missing:
         st.caption('자료 상태 · ' + ' · '.join(missing))
@@ -295,7 +310,9 @@ def render(root=None):
     with st.container(border=True):
         collected = timestamp(section.get('observed_at'))
         collected_label = collected.strftime('%m/%d %H:%M KST') if collected else '미확인'
-        meta = [f"출처: {_text(section.get('source')) or '미확인'}",
+        status_label = _section_status(key, section)
+        meta = [status_label,
+                f"출처: {_text(section.get('source')) or '미확인'}",
                 f'수집: {collected_label}']
         if section.get('note'):
             meta.append(_text(section['note']))
@@ -328,16 +345,19 @@ def render(root=None):
             else:
                 st.caption('표시할 자료가 없습니다.')
         elif key == 'futures' and isinstance(data, dict) and data:
-            rows = [{'상품': name, '가격': value.get('price'), '비교값': value.get('previous'),
-                     '등락률 %': value.get('pct'), '시세 기준 시각': '미확인'}
+            rows = [{'상품': name, '가격': value.get('price'), '비교값': value.get('previous_close', value.get('previous')),
+                     '등락률 %': value.get('change_pct', value.get('pct')),
+                     '시세 기준 시각 (KST)': _quote_time(value.get('as_of'))}
                     for name, value in data.items() if isinstance(value, dict)]
             if rows:
                 st.dataframe(rows, hide_index=True, alt='해외 선물 자료')
             else:
                 st.caption('표시할 선물 자료가 없습니다.')
         elif key == 'nxt_quotes' and isinstance(data, list) and data:
-            rows = [{'종목 코드': x.get('code'), '가격': x.get('price'), '매수호가': x.get('bid'),
-                     '매도호가': x.get('ask'), '호가 시각': x.get('quote_time')}
+            rows = [{'종목 코드': x.get('code'), '매수호가': x.get('bid'),
+                     '매도호가': x.get('ask'), '매수잔량': x.get('bid_size'), '매도잔량': x.get('ask_size'),
+                     '호가 시각 (KST)': _quote_time(x.get('as_of'), x.get('quote_time')),
+                     '수신 시각 (KST)': _quote_time(x.get('received_at'))}
                     for x in data if isinstance(x, dict)]
             st.dataframe(rows, hide_index=True, alt='NXT 장전 호가')
         elif key == 'overnight_news' and isinstance(data, dict) and data:

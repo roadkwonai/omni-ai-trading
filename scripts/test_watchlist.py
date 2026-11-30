@@ -47,6 +47,7 @@ class WatchlistTests(unittest.TestCase):
                   'chart_sha256': 'a' * 64}
         # Review 4 C5: each stock's news comes through the shared 5-minute cache (fresh_stock_news), never a fetch of its own
         with tempfile.TemporaryDirectory() as temp, patch.dict('os.environ', {'VIBE_TRADING_STOCK_NEWS_CACHE': f'{temp}/news.json'}), \
+                patch('accounts.load', return_value={'paper-shared': {'budget': {'first_buy_krw': 1_000_000}}}), \
                 patch('nh_etf_paper_runner.valid_bars', return_value=BARS), patch('nh_paper_isolated.fresh_series', return_value=True), \
                 patch('etf_news.headlines7', return_value=[{'title': 'm', 'published': NOW.isoformat()}]), \
                 patch.object(w, 'FETCH_STOCK_NEWS', return_value=[{'title': 'A 뉴스', 'published': (NOW - timedelta(minutes=20)).isoformat()},
@@ -279,6 +280,17 @@ def test_enrich_gives_jev_the_nh_figures_not_the_ranking_sources():
         {'price': 110, 'change_pct': 10.0, 'volume': 5000, 'value_mil': 55}
 
 
+def test_enrich_preserves_early_candidate_provenance_without_extra_reads():
+    early = {'first_seen': NOW.isoformat(), 'first_price': 100, 'observed_at': NOW.isoformat()}
+    candidates = {'000001': {'name': 'A', 'price': 110, 'early_candidate': early}}
+    read = Reader()
+    with patch('nh_etf_paper_runner.valid_bars', return_value=BARS), \
+         patch('nh_paper_isolated.fresh_series', return_value=True), \
+         patch.object(w, 'fresh_stock_news', return_value=[]):
+        stocks, _ = w.enrich(read, candidates, NOW)
+    assert stocks['000001']['early_candidate'] == early
+
+
 def test_stock_news_goes_round_a_refused_google_and_keeps_what_it_had(tmp_path, monkeypatch):
     from datetime import datetime, timedelta
     from urllib.error import HTTPError
@@ -406,3 +418,15 @@ def test_the_first_minute_charts_are_the_runners_opening_ones():
     assert w.chart(Read(), '069500', now, premarket=lambda code: nxt)[0]['market'] == 'NXT'
     with pytest.raises(ValueError):
         w.chart(Read(), '069500', now.replace(minute=20))
+
+
+def test_watchlist_reads_saved_tranche_before_filtering_candidates():
+    candidates = {'000660': {'price': 1_215_000}, '005930': {'price': 180_000}}
+    with patch('accounts.load', return_value={'paper-shared': {'budget': {'first_buy_krw': 1_220_000}}}), \
+         patch('src.tools.nh_buy_pause.buy_paused', return_value=False), \
+         patch.object(w, 'enrich', return_value=({}, {})) as enrich:
+        try:
+            w.select(Reader(), candidates, NOW)
+        except ValueError as exc:
+            assert str(exc) == 'no candidate with fresh data'
+    assert set(enrich.call_args.args[1]) == {'000660', '005930'}

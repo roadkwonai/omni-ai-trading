@@ -211,7 +211,7 @@ def query(provider: str, model: str, messages: list[dict[str, str]], *, effort: 
                   + json.dumps(messages, ensure_ascii=False))
         try:
             proc = subprocess.run(args, input=prompt, capture_output=True, text=True, cwd=work,
-                                  env=env, timeout=180)
+                                  env=env, timeout=180, encoding='utf-8')
         except (OSError, subprocess.TimeoutExpired):
             raise SearchVerificationError('failed', 'Codex 웹 검색에 연결하지 못했습니다.') from None
     if proc.returncode and re.search(r'\b429\b|rate[ _-]?limit|usage limit', proc.stdout + proc.stderr, re.I):

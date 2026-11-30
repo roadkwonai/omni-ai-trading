@@ -366,3 +366,76 @@ def test_an_old_previous_quote_is_still_refused(tmp_path, monkeypatch):
     snapshots = collect_snapshots(SlowQuotes(['11:00:05']), A, NOW, sleep=lambda _: None, symbol='114800', previous_quote=old)
     with pytest.raises(LiveOrderBlocked, match='market data stale'):
         LiveOrderGuard(A, tmp_path / 'guard').reserve('krstockOrderCashBuy', FIELDS, now=NOW, **snapshots)
+
+
+def test_read_cash_flow_only_reads_complete_deposits_and_withdrawals(monkeypatch):
+    from datetime import date
+    from nh_live_broker import read_cash_flow
+
+    reader = FakeReader()
+    calls = []
+
+    def pages(adapter, operation, fields, block):
+        calls.append((adapter, operation, fields, block))
+        return {'_pagination_complete': True, 'Output_0': [{'trd_dt': '20261130', 'trd_amt': 100}]}
+
+    monkeypatch.setattr('nh_live_broker._pages', pages)
+    deposits, withdrawals = read_cash_flow(reader, A, date(2026, 11, 29), date(2026, 11, 30))
+    assert len(deposits) == len(withdrawals) == 1
+    assert [entry[2]['act_trd_dtl_cd'] for entry in calls] == ['AA', 'BB']
+    assert all(entry[1] == 'commonInquiryDepositWithdrawal' and entry[3] == 'Output_0' for entry in calls)
+    assert calls[0][2] == {'act_no': A, 'iqr_tp_cd': '1', 'iqr_sta_dt': '20261129',
+                           'iqr_end_dt': '20261130', 'act_trd_dtl_cd': 'AA'}
+
+
+def test_read_cash_flow_rejects_incomplete_or_non_readonly(monkeypatch):
+    from datetime import date
+    from nh_live_broker import read_cash_flow
+
+    reader = FakeReader()
+    monkeypatch.setattr('nh_live_broker._pages', lambda *_: {'_pagination_complete': False, 'Output_0': []})
+    with pytest.raises(ValueError, match='입출금'):
+        read_cash_flow(reader, A, date(2026, 11, 29), date(2026, 11, 30))
+    reader.server_config = SimpleNamespace(args=['--mode', 'paper'])
+    with pytest.raises(LiveOrderBlocked, match='readonly'):
+        read_cash_flow(reader, A, date(2026, 11, 29), date(2026, 11, 30))
+
+
+def test_read_cash_flow_follows_continuation_and_rejects_failed_second_filter(monkeypatch):
+    from datetime import date
+    from nh_live_broker import read_cash_flow
+
+    monkeypatch.setattr('nh_live_broker.PAGE_GAP', 0)
+
+    class Reader(FakeReader):
+        def call_tool(self, tool, args):
+            self.calls.append((tool, args))
+            kind = args['input']['act_trd_dtl_cd']
+            if kind == 'BB':
+                return {'status': 'ok', 'data': {'rsp_cd': '99999', 'rsp_msg': '조회 실패'}}
+            if 'cts' not in args:
+                return {'status': 'ok', 'data': {'rsp_cd': '00218',
+                        'rsp_msg': '계속 조회시 다음(연속조회) 버튼을 누르시기 바랍니다.',
+                        'Output_0': [{'trd_dt': '20261129', 'trd_amt': 100}],
+                        '_nh_pagination': {'complete': False, 'cts': 'cursor', 'cts_flag': 'Y'}}}
+            return {'status': 'ok', 'data': {'rsp_cd': '00000', 'rsp_msg': '조회가 완료되었습니다.',
+                    'Output_0': [{'trd_dt': '20261130', 'trd_amt': 100}],
+                    '_nh_pagination': {'complete': True}}}
+
+    reader = Reader()
+    with pytest.raises(LiveOrderBlocked, match='business failure'):
+        read_cash_flow(reader, A, date(2026, 11, 29), date(2026, 11, 30))
+    assert len(reader.calls) == 3
+    assert reader.calls[1][1]['cts'] == 'cursor'
+
+
+def test_cash_flow_verified_empty_response_is_not_a_request_failure(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    from nh_live_broker import read_cash_flow
+
+    reader = SimpleNamespace(server_name='nhplug_readonly', server_config=SimpleNamespace(args=['--mode', 'readonly']))
+    monkeypatch.setattr('nh_live_broker._request', lambda *a, **kw: {'data': {
+        'rsp_cd': '13578', 'rsp_msg': '조회할 내역이 없습니다.', 'Output_0': [],
+        '_nh_pagination': {'complete': True}}})
+    assert read_cash_flow(reader, A, date(2026, 11, 30), date(2026, 11, 30)) == ([], [])

@@ -87,3 +87,16 @@ git -C ~/.vibe-trading/integrations/nhplug-mcp apply --check "$PWD/scripts/nhplu
 git -C ~/.vibe-trading/integrations/nhplug-mcp apply "$PWD/scripts/nhplug-structured.patch"
 npm run build --prefix ~/.vibe-trading/integrations/nhplug-mcp
 ```
+
+## 실계좌 입출금과 성과
+
+기존 NH MCP 설치본에 입출금 조회 명세만 추가합니다.
+
+```bash
+.venv/bin/python scripts/nhplug_cashflow_spec.py ~/.vibe-trading/integrations/nhplug-mcp
+```
+
+종합 현황의 **원금 설정**에서 기존 실계좌 원금이 반영된 기준일을
+저장합니다. 그 다음 날부터 완료된 NH 입출금 조회를 집계합니다.
+입출금과 잔고를 대조하지 못하면 전체 손익과 수익률은 확인 중으로
+표시합니다. 계좌별 일자와 방향별 합계만 로컬 SQLite에 보관합니다.

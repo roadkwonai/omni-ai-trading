@@ -1653,3 +1653,37 @@ def test_the_loss_room_takes_off_todays_loss_and_what_the_holdings_would_lose_at
     assert f.loss_room_shares(2_978, 145_000, 1.0, '053800') == 1  # 3 shares would have been 5,350원
     assert f.loss_room_shares(100, 145_000, 1.0, '053800') == 0
     assert f.cost_pct('069500') < f.cost_pct('005930')
+
+
+def test_full_mirror_omits_only_matched_accounts_separate_tranche_cap():
+    from nh_live_follow import amount_shares, follow_quote
+    from accounts import DEFAULT_LIVE_RULES
+
+    live = {'kind': 'live', 'engine': 'jev', 'hash': 'target',
+            'budget': {'capital_krw': 3_000_000, 'order_price_max_krw': 1_500_000},
+            'rules': {**DEFAULT_LIVE_RULES, 'sizing': 'amount', 'follow_pct': 100, 'tranche_krw': 1_000_000},
+            'limits': {'order_max_krw': 2_000_000}}
+    paper = {'kind': 'paper', 'engine': 'jev', 'match_live': {'account': 'live-1'}}
+    records = {'paper-shared': paper, 'live-1': live}
+    _, size = amount_shares(live, records=records)
+    assert size(1_200_000, 2) == 2
+    assert size(1_600_000, 1) == 0
+    assert follow_quote(live, 1_200_000, 2, records=records)['amount'][0] == 1
+    for account, account_records in (
+        ({**live, 'hash': 'other'}, records),
+        ({**live, 'rules': {**live['rules'], 'follow_pct': 99}}, records),
+        (live, {**records, 'paper-shared': {**paper, 'match_live': None}}),
+    ):
+        assert amount_shares(account, records=account_records)[1](1_200_000, 1) == 0
+
+
+def test_mirror_preview_respects_capital_even_if_single_order_limit_is_higher():
+    from accounts import DEFAULT_LIVE_RULES
+    from nh_live_follow import follow_quote
+
+    record = {'budget': {'capital_krw': 100_000, 'order_price_max_krw': 150_000},
+              'rules': {**DEFAULT_LIVE_RULES, 'tranche_krw': 150_000, 'follow_pct': 100},
+              'limits': {'order_max_krw': 150_000}}
+    assert follow_quote(record, 110_000, 1, {})['amount'] == (0, '1주가 운용금 100,000원을 넘음')
+    assert follow_quote(record, 110_000, 1, {})['share'][0] == 0
+    assert follow_quote(record, 50_000, 3, {})['amount'][0] == 2

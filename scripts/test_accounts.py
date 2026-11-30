@@ -236,16 +236,35 @@ def test_the_paper_account_matches_a_live_accounts_capital_and_restores(tmp_path
                                    'daily_new_symbols': 5, 'daily_loss_krw': 20_000}
     A.save_one('live-1', {'budget': {**live['budget'], 'capital_krw': 3_000_000}}, path)  # the paper follows a new capital
     assert A.load(path)['paper-shared']['limits']['held_max_krw'] == 3_000_000
-    A.save_one('paper-shared', {'budget': {'first_buy_krw': 300_000, 'per_symbol_krw': 900_000}}, path)  # set by hand
+    import pytest
+    manual = {'first_buy_krw': 300_000, 'per_symbol_krw': 900_000}
+    with pytest.raises(ValueError, match='대상 실계좌'):
+        A.save_one('paper-shared', {'budget': manual}, path)
+    with pytest.raises(ValueError, match='공유 보호 한도'):
+        A.save_one('paper-shared', {'limits': {'order_max_krw': 2_000_000}}, path)
+    A.set_match('live-1', 2, True, path, manual=manual)
+    A.save_one('paper-shared', {'limits': {'daily_buy_krw': 9_000_000}}, path)
+    assert A.load(path)['paper-shared']['limits']['daily_buy_krw'] == 9_000_000
     A.save_one('live-1', {'budget': {**live['budget'], 'capital_krw': 2_000_000}}, path)
     kept = A.load(path)['paper-shared']
     assert kept['budget'] == {'first_buy_krw': 300_000, 'per_symbol_krw': 900_000}  # the hand-set values stay
-    assert kept['match_live']['manual'] == {'first_buy_krw': 300_000, 'per_symbol_krw': 900_000}
+    assert kept['match_live']['manual'] == manual
+    assert kept['limits']['daily_buy_krw'] == 9_000_000
+    before_failed_save = path.read_bytes()
+    with pytest.raises(ValueError, match='하루 매수'):
+        A.save_one('live-1', {'budget': {**live['budget'], 'capital_krw': 20_000_000},
+                             'limits': {'order_max_krw': 10_000_000, 'daily_new_symbols': 5}}, path)
+    assert path.read_bytes() == before_failed_save
     A.set_match('live-1', 2, True, path)  # 다시 계산해 저장
     assert A.load(path)['paper-shared']['budget']['first_buy_krw'] == 333_333 and not A.load(path)['paper-shared']['match_live'].get('manual')
+    with pytest.raises(ValueError, match='하루 매수'):
+        A.set_match('live-1', on=False, path=path)
+    assert A.load(path)['paper-shared']['match_live']['account'] == 'live-1'
+    A.save_one('paper-shared', {'limits': {'daily_buy_krw': 12_000_000}}, path)
     A.set_match('live-1', on=False, path=path)
     back = A.load(path)['paper-shared']
-    assert back['budget'] == paper['budget'] and back['limits'] == paper['limits'] and back.get('match_live') is None
+    assert back['budget'] == paper['budget'] and back.get('match_live') is None
+    assert back['limits'] == {**paper['limits'], 'daily_buy_krw': 12_000_000}
 
 
 def test_a_live_account_may_set_its_daily_loss_limit_up_to_30000():
@@ -254,3 +273,40 @@ def test_a_live_account_may_set_its_daily_loss_limit_up_to_30000():
     assert not a.problems(live)
     assert a.problems({**live, 'budget': {**live['budget'], 'daily_loss_krw': 30_001}})
     assert a.DEFAULT_BUDGET['live']['daily_loss_krw'] == 20_000
+
+
+def test_concurrent_account_updates_keep_both_fields(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from src import file_lock
+
+    path = tmp_path / 'accounts.json'
+    a.save(a.load(path), path)
+    first_at_write, release_first, second_at_lock = Event(), Event(), Event()
+    original_write, original_lock = a._write, file_lock.lock
+
+    def write(records, *args):
+        if records['paper-shared']['label'] == '공유 모의 변경' and records['paper-shared']['auto']:
+            first_at_write.set()
+            assert release_first.wait(5)
+        return original_write(records, *args)
+
+    def lock(handle):
+        if first_at_write.is_set():
+            second_at_lock.set()
+        return original_lock(handle)
+
+    monkeypatch.setattr(a, '_write', write)
+    monkeypatch.setattr(file_lock, 'lock', lock)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(a.save_one, 'paper-shared', {'label': '공유 모의 변경'}, path)
+        assert first_at_write.wait(5)
+        second = pool.submit(a.save_one, 'paper-shared', {'auto': False}, path)
+        try:
+            assert second_at_lock.wait(5)
+        finally:
+            release_first.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+    actual = a.load(path)['paper-shared']
+    assert (actual['label'], actual['auto']) == ('공유 모의 변경', False)

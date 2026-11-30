@@ -109,17 +109,13 @@ def check_market(now):
 
 
 def request(payload, key, image):
-    import urllib.request
     from jev_activity import regular_request
+    from jev_request import post_jev
 
     ref = payload['state']['chart']
     body = encode_request(payload, image, ref)
-    req = urllib.request.Request('https://api.typesafe.ai/v1/systemone', data=body,
-                                 headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json',
-                                          'TypeSafe-Danger-Zone-Images': 'true'})
     with regular_request():
-        with urllib.request.urlopen(req, timeout=25) as response:
-            return json.load(response)
+        return post_jev(body, key)
 
 
 def answer(result, question, criteria, expected_model, *, include_probabilities=False):
@@ -149,7 +145,7 @@ def main():
         parser.error('choose either market tone or experience')
     if args.output and args.output.exists():
         parser.error('output already exists')
-    capture = json.loads(args.capture.read_text())
+    capture = json.loads(args.capture.read_text(encoding='utf-8'))
     if not isinstance(capture, dict) or not all(key in capture for key in ('state', 'criteria', 'instructions', 'chart_sha256')):
         parser.error('capture must include state, criteria, instructions and chart_sha256')
     if not isinstance(capture['state'], dict) or not isinstance(capture['criteria'], dict) or not capture['criteria']:
@@ -208,7 +204,7 @@ def main():
         if args.market_tone:
             baseline = copy.deepcopy(capture)
             baseline['state'].pop('market_tone_v1', None)
-            variant = with_market_tone(baseline, json.loads(args.market_tone.read_text()))
+            variant = with_market_tone(baseline, json.loads(args.market_tone.read_text(encoding='utf-8')))
             arms = [('original', baseline), ('market_tone', variant)]
             report.pop('condensed_bytes', None)
             report.update(comparison='market_tone_paired', compared_context=['market_tone_v1'],

@@ -270,6 +270,8 @@ def enrich(read, candidates, now, preopen=False):
         if not rows or len(rows) < 6 or not (preopen or fresh_series(rows, now) or opening_series(rows, now)) or quote_data.get('iem_cd') != code:
             continue
         info = {k: details.get(k) for k in ('name', 'index', 'reasons', 'price', 'change_pct', 'volume', 'value_mil')}
+        if 'early_candidate' in details:
+            info['early_candidate'] = details['early_candidate']
         # what Jev reads is NH's quote (2026-11-20 NH call plan P2, option 1): the ranking service may price from Kiwoom
         price, previous, volume, value = (quote_data.get(k) for k in ('stck_prpr', 'stck_prdy_clpr', 'acml_vol', 'acml_tr_pbmn'))
         if not preopen and all(type(v) in (int, float) for v in (price, previous, volume, value)) and price > 0 and previous > 0:
@@ -289,15 +291,17 @@ def select(read, candidates, now, preopen=False):
     from etf_news import headlines7
     from etf_universe import SYMBOLS as ETFS
     from nh_etf_auto_v2 import _jev7_question
-    from nh_paper_isolated import SPLIT_TRANCHE_KRW, recent_stock_headlines
+    from accounts import load as load_accounts
+    from nh_paper_isolated import recent_stock_headlines
     from stock_material import disclosures
     from market_context import load_cached, summary as market_summary
     from market_tone import FIELD, snapshot
     from src.tools.nh_buy_pause import buy_paused
     from concurrent.futures import ThreadPoolExecutor
     # A stock whose single share costs more than one buy tranche could never be bought; don't spend a slot on it.
+    tranche = load_accounts()['paper-shared']['budget']['first_buy_krw']
     affordable = {c: d for c, d in candidates.items() if not buy_paused(c)
-                  and type(d.get('price')) in (int, float) and 0 < d['price'] <= SPLIT_TRANCHE_KRW}
+                  and type(d.get('price')) in (int, float) and 0 < d['price'] <= tranche}
     stocks, bars = enrich(read, affordable, now, preopen)
     if not stocks:
         raise ValueError('no candidate with fresh data')

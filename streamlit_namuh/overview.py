@@ -1,6 +1,5 @@
 """종합 현황: every account (shared paper, the secondary engine's virtual ledger, each live account) on one screen —
-today's results, trades, holdings, judgments and executor activity, with charts. Read-only over local ledgers and logs
-(no broker calls), so it opens fast; each account's own tab has the broker view."""
+today's results, holdings, and executor activity, with read-only refresh for live balances."""
 from __future__ import annotations
 
 import json
@@ -10,6 +9,7 @@ from pathlib import Path
 import engine_compare as ec
 import status_cards as sc
 import live_labels as L
+from live_fills import KST, balance_is_fresh, balance_snapshots
 
 PALETTE = ['#a855f7', '#22c55e', '#f59e0b', '#06b6d4', '#ec4899', '#84cc16']
 
@@ -307,43 +307,20 @@ def realized_section(items, now):
     table_frame(frame.style.map(_tone, subset=['오늘 실현']))
 
 
-def balance_records(path):
-    """Read usable total-asset observations from the dashboard balance log (impossible ones skipped, live_fills.plausible)."""
-    from live_fills import plausible
-    try:
-        lines = Path(path).read_text(encoding='utf-8').splitlines()
-    except OSError:
-        return
-    for line in lines:
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if plausible(row) and isinstance(row.get('time'), str):
-            yield row
-
-
-def balance_snapshots(path, today):
-    """(latest row, today's first row) of a balance log."""
-    last = first = None
-    for row in balance_records(path):
-        last = row
-        if first is None and row['time'].startswith(today):
-            first = row
-    return last, first
-
-
-def balance_overview(items, runtime, today, principals=None, *, include_observed_at=False):
+def balance_overview(items, runtime, today, principals=None, *, include_observed_at=False, flow_records=None):
     """Balances of every account (user 2026-11-18): [{계좌, 구분, 총자산, 원금, 전체 손익, 전체 수익률, 매입, 평가손익,
     보유 수익률, 오늘 변동, 기준}] from the records the runners keep (no broker call), then '실계좌 합계' and '전체 합계'.
     전체 손익 = 총자산 − 원금 (the money put in, `principals` {item key: won}, set on the screen), so fees, taxes and
     trades outside the ledger all count; an account without a principal shows no whole gain. The long-term virtual
     account's 원금 is the 1억 start plus the 적립 paid in (last close). 평가손익 is the holdings alone."""
     import vibe_longterm as LT
+    from cash_flow import adjustment, anchor_of
+
     runtime, out, principals = Path(runtime), [], principals or {}
-    rate = lambda gain, base: round(gain / base * 100, 4) if base else None
+    rate = lambda gain, base: round(gain / base * 100, 4) if base and base > 0 else None
     for item in items:
-        last = first = None
+        last = first = flow = None
+        pending = ''
         principal = principals.get(item['key'])
         if item['key'] == 'jev':
             last, first = balance_snapshots(runtime / 'shared-etf-paper' / 'account-snapshots.jsonl', today)
@@ -363,34 +340,59 @@ def balance_overview(items, runtime, today, principals=None, *, include_observed
                     last.update(invested=round(sum(q * avg for q, avg in held.values())), evaluation=nav['actual'] - (cash - paid_since))
         elif item['kind'] == '실계좌':
             last, first = balance_snapshots(runtime / f"live-balance-{item['key']}.jsonl", today)
+            if flow_records is not None:
+                anchor = anchor_of(flow_records.get(item['key'], {}))
+                if anchor is None or principal is None:
+                    pending = '원금 기준일 설정 필요'
+                elif last and datetime.fromisoformat(last['time']).astimezone(KST).date().isoformat() == today:
+                    flow = adjustment(runtime, item['key'], anchor, datetime.fromisoformat(last['time']))
+                    if flow is None:
+                        pending = '입출금 확인 중'
+                    else:
+                        principal += flow.net
+                else:
+                    pending = '잔고 확인 필요'
+                if pending:
+                    principal = None
+
         realized = round(sum(r['pnl'] for r in item.get('rows') or [] if r.get('pnl') is not None and str(r.get('time', ''))[:10] == today))
-        row = {'계좌': item['label'], '구분': item['kind'], '오늘 실현': realized, '총자산': None, '원금': principal or None, '전체 손익': None,
+        row = {'계좌': item['label'], '구분': item['kind'], '오늘 실현': realized, '총자산': None, '원금': principal, '전체 손익': None,
                '전체 수익률': None, '매입': None, '평가손익': None, '보유 수익률': None, '오늘 변동': None, '기준': '기록 없음'}
         if last:
             invested, evaluation, assets = last.get('invested'), last.get('evaluation'), last['total_assets']
             pnl = evaluation - invested if isinstance(invested, (int, float)) and isinstance(evaluation, (int, float)) else None
             stamp = str(last['time'])
+            if item['key'] != 'longterm-virtual':
+                stamp = datetime.fromisoformat(stamp).astimezone(KST).isoformat()
             row.update({'총자산': assets, '매입': invested, '평가손익': pnl,
-                        '전체 손익': assets - principal if principal else None, '전체 수익률': rate(assets - principal, principal) if principal else None,
+                        '전체 손익': assets - principal if principal is not None else None, '전체 수익률': rate(assets - principal, principal) if principal is not None else None,
                         '보유 수익률': rate(pnl, invested) if pnl is not None else None,
-                        '오늘 변동': assets - first['total_assets'] if first else None,
+                        '오늘 변동': assets - first['total_assets'] if first and not pending and not (flow and flow.today_has_flows) else None,
                         '기준': f'{stamp[5:10]} 마감' if len(stamp) == 10 else stamp[11:16] if stamp.startswith(today) else stamp[5:16].replace('T', ' ')})
+        if flow_records is not None:
+            row['입출금 상태'] = pending
+            row['최근 순입출금'] = flow.recent_net if flow else None
+            row['입출금 거래일'] = flow.recent_day if flow else None
+            row['입출금 확인'] = flow.checked if flow else None
         if include_observed_at:
             row['observed_at'] = last['time'] if last else None
         out.append(row)
 
     def total(name, rows):
         known = [r for r in rows if r['총자산'] is not None]
-        based = [r for r in known if r['원금']]
+        pending = any(r.get('입출금 상태') for r in rows)
+        based = [r for r in known if r['원금'] is not None]
         def add(field, group):  # None when no account knows it: a '+0원' total under rows of '—' read as known
             values = [r[field] for r in group if r[field] is not None]
             return sum(values) if values else None
         invested, pnl, principal, gain = add('매입', known), add('평가손익', known), add('원금', based), add('전체 손익', based)
         return {'계좌': name, '구분': '' if len(based) == len(rows) else f'{len(based)}/{len(rows)} 계좌 기준', '오늘 실현': add('오늘 실현', rows),
-                '총자산': add('총자산', known) if known else None, '원금': principal or None,
-                '전체 손익': gain if based else None, '전체 수익률': rate(gain, principal) if based else None,
+                '총자산': add('총자산', known) if known else None, '원금': principal if not pending else None,
+                '전체 손익': gain if not pending else None, '전체 수익률': rate(gain, principal) if not pending and gain is not None else None,
                 '매입': invested, '평가손익': pnl if known else None, '보유 수익률': rate(pnl, invested) if pnl is not None else None,
-                '오늘 변동': add('오늘 변동', known) if known else None, '기준': ''}
+                '오늘 변동': add('오늘 변동', known) if known and not pending and all(
+                    r['오늘 변동'] is not None for r in known if r['구분'] == '실계좌') else None,
+                '기준': '', **({'입출금 상태': '입출금 확인 중' if pending else ''} if flow_records is not None else {})}
     live = [r for r in out if r['구분'] == '실계좌']
     return out + ([total('실계좌 합계', live)] if live else []) + [total('전체 합계', out)]
 
@@ -409,23 +411,35 @@ def principal_form(items, records):
     """'원금 설정': the money put into each account, saved to accounts.json principal_krw (settings history kept)."""
     import streamlit as st
     import accounts as A
+    from cash_flow import anchor_of
+
     current = principals_of(records)
-    with st.expander('원금 설정 · 전체 수익률 기준', icon=':material/savings:', expanded=any(
-            i['key'] not in current and i['key'] != 'longterm-virtual' for i in items)):
+    with st.popover('원금 설정', icon=':material/savings:', width='stretch'):
         st.caption('계좌에 넣은 돈(입금 합계 − 출금 합계)입니다. 전체 손익 = 총자산 − 원금이라 수수료·세금까지 반영됩니다. '
-                   '입금·출금을 하면 여기서 고쳐 주세요. 장기투자 가상 계좌는 1억 + 적립 누계로 자동 계산합니다.')
+                   '실계좌는 기준일 마감까지 반영된 원금을 입력하세요. 그 다음 날부터 NH 입출금을 조회해 반영합니다.')
         editable = [i for i in items if i['key'] != 'longterm-virtual']
         with st.form('principal_form', border=False):
-            values = {}
-            for col, item in zip(st.columns(len(editable) or 1), editable):
-                values[item['key']] = col.number_input(f"{item['label']} 원금(원)", min_value=0, step=10_000,
-                                                       value=int(current[item['key']]) if item['key'] in current else None,
-                                                       placeholder='입력 필요', key=f"principal_{item['key']}")
+            values, anchors = {}, {}
+            for item in editable:
+                values[item['key']] = st.number_input(f"{item['label']} 원금(원)", min_value=0, step=10_000,
+                                                      value=int(current[item['key']]) if item['key'] in current else None,
+                                                      placeholder='입력 필요', key=f"principal_{item['key']}")
+                if item['kind'] == '실계좌':
+                    anchors[item['key']] = st.date_input(f"{item['label']} 원금 기준일",
+                        value=anchor_of(records.get(item['key'], {})), max_value=datetime.now(KST).date() - timedelta(days=1),
+                        key=f"principal_date_{item['key']}")
             if st.form_submit_button('원금 저장', type='primary', icon=':material/save:'):
                 try:
                     for key, value in values.items():
-                        if value and value != current.get(key):
-                            A.save_one(PRINCIPAL_RECORD.get(key, key), {'principal_krw': int(value)})
+                        old_anchor = anchor_of(records.get(key, {}))
+                        anchor = anchors.get(key)
+                        if value and (value != current.get(key) or anchor != old_anchor):
+                            if key in anchors and anchor is None:
+                                raise ValueError('실계좌 원금 기준일을 함께 입력하세요.')
+                            changes = {'principal_krw': int(value)}
+                            if anchor is not None:
+                                changes['principal_as_of'] = anchor.isoformat()
+                            A.save_one(PRINCIPAL_RECORD.get(key, key), changes)
                 except (OSError, ValueError) as exc:
                     st.error(f'저장하지 못했습니다: {exc}')
                 else:
@@ -439,19 +453,42 @@ def balance_section(items, runtime, today, refresh=None, records=None):
     import streamlit as st
     from dialogs import _tone, table_frame
     principals = principals_of(records or {})
-    rows = balance_overview(items, runtime, today, principals)
     won = lambda v: '확인 불가' if v is None else f'{v:,.0f}원'
     signed_won = lambda v: '—' if v is None else f'{v:+,.0f}원'
     head, button = st.columns([4, 1], vertical_alignment='center')
     head.markdown('##### 잔고 현황 · 계좌별 · 전체',
                   help='카드 아래 줄은 오늘 실현손익(오늘 매도, 체결가 기준)입니다. 계좌 전체가 이익인지 손실인지는 표의 전체 손익·전체 수익률'
-                       '(총자산 − 원금, 수수료·세금 포함)에서 봅니다. 원금은 아래 "원금 설정"에서 정합니다. 표의 보유 수익률은 지금 보유한 종목만의 평가손익 ÷ 매입금액입니다. 모의계좌는 실행기의 5분 잔고 기록, 실계좌는 미러·장기 실행기의 '
-                       '5분 잔고 기록, 장기투자 가상 계좌는 최근 마감 순자산(원금 = 1억 + 적립 누계)입니다.')
-    if refresh and button.button('실계좌 잔고 조회', icon=':material/sync:', width='stretch', key='overview_live_balance',
-                                 help='증권사에서 실계좌 잔고를 한 번 조회해 잔고 기록에 남깁니다(조회 전용, 주문 없음).'):
-        for problem in refresh():
-            st.warning(problem)
-        rows = balance_overview(items, runtime, today, principals)
+                       '(총자산 − 원금, 수수료·세금 포함)에서 봅니다. 원금은 "원금 설정"에서 정합니다. 표의 보유 수익률은 지금 보유한 종목만의 평가손익 ÷ 매입금액입니다. 모의계좌는 실행기의 5분 잔고 기록, 실계좌는 미러·장기 실행기의 '
+                       '잔고 기록 또는 NH 조회를 사용합니다. 장기투자 가상 계좌는 최근 마감 순자산(원금 = 1억 + 적립 누계)입니다.')
+    force = bool(refresh and button.button('실계좌 잔고 지금 갱신', icon=':material/sync:', width='stretch',
+                                           key='overview_live_balance',
+                                           help='입금·출금 직후 NH에 잔고를 요청합니다. 수동 갱신을 연속으로 누르면 최근 15초 수동 조회를 재사용합니다.'))
+    problems = refresh(force) if refresh else {}
+    with button:
+        principal_form(items, records or {})
+    rows = balance_overview(items, runtime, today, principals, include_observed_at=True, flow_records=records or {})
+    now = datetime.now(KST)
+    stale = []
+    for item, row in zip(items, rows):
+        if item['kind'] != '실계좌':
+            continue
+        problem = problems.get(item['key'])
+        if problem:
+            st.warning(f"{item['label']} · {problem}")
+        if problem or not balance_is_fresh(row['observed_at'], now):
+            stale.append(row)
+            if row['총자산'] is not None:
+                row['기준'] += ' · 이전 잔고'
+    if stale:
+        notes = []
+        if any(row['총자산'] is not None for row in stale):
+            notes.append('이전 잔고 포함')
+        if any(row['총자산'] is None for row in stale):
+            notes.append('잔고 미확인 계좌 제외')
+        for row in rows[len(items):]:
+            row['기준'] = ' · '.join(notes)
+    st.caption('원금은 기준 원금과 NH 확인 순입출금의 합계입니다. 전체 수익률은 이 원금 대비 단순 수익률입니다. '
+               '거래시각이 제공되지 않아 당일 입출금이 있으면 오늘 변동은 확정하지 않습니다.')
     cards = []
     for r in rows:
         gain = r['오늘 실현']  # user 2026-11-18: the cards show today's realized P&L; the whole gain is in the table below
@@ -463,15 +500,22 @@ def balance_section(items, runtime, today, refresh=None, records=None):
     for start in range(0, len(cards), 3):  # three a row: a 50억 paper balance does not fit a sixth of the width
         sc.row(cards[start:start + 3], 3)
     if any(r['구분'] == '실계좌' and r['총자산'] is None for r in rows):
-        st.caption('잔고 기록이 없는 실계좌는 "실계좌 잔고 조회"로 한 번 읽어 오세요. 미러·장기 실행기가 다음에 시작한 뒤부터는 5분마다 자동으로 기록됩니다.')
+        st.caption('잔고 기록이 없는 실계좌는 "실계좌 잔고 지금 갱신"으로 다시 확인할 수 있습니다.')
     rate = lambda v: '—' if v is None else f'{v:+.2f}%' if abs(v) >= 0.01 or v == 0 else f'{v:+.4f}%'  # 50억 moves in thousandths
     frame = pd.DataFrame([{**r, '총자산': won(r['총자산']), '매입': '—' if r['매입'] is None else f"{r['매입']:,.0f}원",
-                           '원금': '입력 필요' if r['원금'] is None else f"{r['원금']:,.0f}원",
+                           '원금': (('확인 중' if r.get('입출금 상태') else '—')
+                                  if r['원금'] is None else f"{r['원금']:,.0f}원"),
                            **{k: signed_won(r[k]) for k in ('오늘 실현', '전체 손익', '평가손익', '오늘 변동')},
                            '전체 수익률': rate(r['전체 수익률']), '보유 수익률': rate(r['보유 수익률'])} for r in rows])
-    frame = frame[['계좌', '구분', '총자산', '원금', '전체 손익', '전체 수익률', '오늘 실현', '오늘 변동', '매입', '평가손익', '보유 수익률', '기준']]
+    frame['최근 순입출금'] = [signed_won(r.get('최근 순입출금')) for r in rows]
+    frame['입출금 거래일'] = [r.get('입출금 거래일') or '—' for r in rows]
+    frame['입출금 확인'] = [
+        r.get('입출금 상태') or (datetime.fromisoformat(r['입출금 확인']).astimezone(KST).strftime('%m-%d %H:%M')
+                               if r.get('입출금 확인') else '—') for r in rows
+    ]
+    frame = frame[['계좌', '구분', '총자산', '원금', '전체 손익', '전체 수익률', '오늘 실현', '오늘 변동', '매입',
+                   '평가손익', '보유 수익률', '최근 순입출금', '입출금 거래일', '입출금 확인', '기준']]
     table_frame(frame.style.map(_tone, subset=['전체 손익', '전체 수익률', '오늘 실현', '평가손익', '보유 수익률', '오늘 변동']))
-    principal_form(items, records or {})
 
 
 def render(runtime, records, states, names, refresh_balances=None):

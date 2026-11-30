@@ -22,10 +22,11 @@ MODEL = 'jev-1.14.0'
 MAX_AGE = timedelta(seconds=60)
 RESEARCH = 'jev-event-research'
 _NOT_SENT_MARKER = 'JEV_REQUEST_NOT_SENT_LOCK'
+_COOLDOWN_MARKER = 'JEV_REQUEST_NOT_SENT_COOLDOWN'
 
 
 class JevEventNotSent(ValueError):
-    """The child confirmed that the Jev lock failed before HTTP transmission."""
+    """The child confirmed that HTTP transmission did not start."""
 
 
 def _number(value):
@@ -277,7 +278,10 @@ payload = json.load(sys.stdin)
 try:
     result = jev_holding7(**payload)
 except Exception as exc:
-    from jev_activity import JevRequestBusy
+    from jev_activity import JevProviderCooldown, JevRequestBusy
+    if isinstance(exc, JevProviderCooldown):
+        print('JEV_REQUEST_NOT_SENT_COOLDOWN')
+        sys.exit(73)
     if isinstance(exc, JevRequestBusy):
         print('JEV_REQUEST_NOT_SENT_LOCK')
         sys.exit(73)
@@ -293,8 +297,12 @@ def _invoke(payload, directory):
     env = {**os.environ, 'PYTHONPATH': f"{REPO / 'agent'}:{REPO / 'scripts'}"}
     child = subprocess.run([sys.executable, '-c', _CHILD, str(directory)], cwd=str(REPO), env=env,
                            input=json.dumps(payload, ensure_ascii=False), capture_output=True, text=True, timeout=35, encoding='utf-8')
-    if child.returncode == 73 and child.stdout.strip() == _NOT_SENT_MARKER:
-        raise JevEventNotSent('jev_request_not_sent_lock')
+    if child.returncode == 73:
+        marker = child.stdout.strip()
+        if marker == _COOLDOWN_MARKER:
+            raise JevEventNotSent('jev_request_not_sent_cooldown')
+        if marker == _NOT_SENT_MARKER:
+            raise JevEventNotSent('jev_request_not_sent_lock')
     if child.returncode:
         raise ValueError('jev_call_failed')
     return json.loads(child.stdout.strip().splitlines()[-1])
@@ -359,10 +367,12 @@ def review(row, context, root, *, clock=None):
                            response_time=response_time, chart_sha256=chart_sha256,
                            sell_confidence=settings['sell_confidence'], strategy=strategy,
                            strategy_observed_at=now.isoformat())
-        payload = _fresh_inputs(root, row, context, now, strategy, position)
         from jev_activity import regular_request_busy
         if regular_request_busy():
             return _result('uncertain', 'unavailable', '정규 Jev 요청이 진행 중이거나 상태를 확인할 수 없습니다.')
+        payload = _fresh_inputs(root, row, context, now, strategy, position)
+        if regular_request_busy():
+            raise JevEventNotSent('jev_request_not_sent_lock')
         directory = Path(root).parent / 'vibe-event-analysis' / RESEARCH
         api_calls, started = None, time.monotonic()
         result = _invoke(payload, directory)
@@ -389,9 +399,11 @@ def review(row, context, root, *, clock=None):
                        response_time=response_at.isoformat(), chart_sha256=result['chart_sha256'],
                        sell_confidence=settings['sell_confidence'], strategy=strategy,
                        strategy_observed_at=now.isoformat(), api_calls=api_calls, elapsed_ms=elapsed_ms)
-    except JevEventNotSent:
+    except JevEventNotSent as exc:
         elapsed = round((time.monotonic() - started) * 1000) if started is not None else None
-        return _result('uncertain', 'unavailable', 'Jev 공통 잠금 경합 또는 잠금 오류로 전송 전 보류했습니다.',
+        reason = ('TypeSafe 호출 제한 대기 중이라 전송 전 보류했습니다.' if str(exc) == 'jev_request_not_sent_cooldown'
+                  else 'Jev 공통 잠금 경합 또는 잠금 오류로 전송 전 보류했습니다.')
+        return _result('uncertain', 'unavailable', reason,
                        api_calls=0, elapsed_ms=elapsed)
     except (OSError, ValueError, TypeError, KeyError, IndexError, sqlite3.Error, subprocess.SubprocessError):
         elapsed = round((time.monotonic() - started) * 1000) if started is not None else None

@@ -6,7 +6,6 @@ import hashlib
 import io
 import json
 import time
-import urllib.request
 
 from dotenv import dotenv_values
 import matplotlib
@@ -64,15 +63,11 @@ def jev(bars, news):
                 'criteria': {'WAIT': 'insufficient evidence or wait', 'K200': 'KODEX 200',
                              'INV': 'KODEX inverse', 'LEV': 'KODEX leverage', 'SAMSUNG': 'Samsung Electronics 005930',
                              'NAVER': 'NAVER 035420', 'KAKAO': 'Kakao 035720'}}}}
-    req = urllib.request.Request('https://api.typesafe.ai/v1/systemone',
-        data=json.dumps(payload, ensure_ascii=False).encode(),
-        headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json',
-                 'TypeSafe-Danger-Zone-Images': 'true'})
     start = time.monotonic()
     from jev_activity import regular_request
+    from jev_request import post_jev
     with regular_request():
-        with urllib.request.urlopen(req, timeout=25) as response:
-            result = json.load(response)
+        result = post_jev(json.dumps(payload, ensure_ascii=False).encode(), key)
     elapsed = round((time.monotonic() - start) * 1000)
     answers = result.get('answers')
     if not isinstance(answers, dict) or not all(isinstance(answers.get(x), dict) for x in ('candidate', 'direction')):

@@ -32,7 +32,8 @@ def test_job_state_reads_codex_status_and_claude_registration(tmp_path):
     jobs = {j['key']: j for j in sc.JOBS}
     assert sc.job_state({'key': 'automation', 'runner': 'Codex 자동화'}, tmp_path) == '일시 정지'
     assert sc.job_state({'key': 'automation-2', 'runner': 'Codex 자동화'}, tmp_path) == '없음'
-    assert sc.job_state(jobs['trading-journal'], tmp_path) == '등록됨'
+    assert sc.job_state({**jobs['trading-journal'], 'enabled': True}, tmp_path) == '등록됨'
+    assert sc.job_state({**jobs['trading-journal'], 'enabled': False}, tmp_path) == '꺼짐'
 
 
 def test_jobs_are_the_tasks_that_run():

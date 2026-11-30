@@ -120,6 +120,33 @@ def test_detailed_report_only_reads_brief_date_and_displays_missing(tmp_path):
     assert not any('확인된 상세 분석' in item.value for item in missing.markdown)
 
 
+def test_detailed_report_formats_markdown_and_shows_overnight_chart(tmp_path):
+    day = '2026-11-16'
+    reviews = tmp_path / 'reviews'
+    reviews.mkdir()
+    report = reviews / f'premarket-{day}.md'
+    raw = (
+        '# 장전 분석\n\n## 1. 수집 상태\n\n\\*\\*확인된 자료\\*\\*\n\n'
+        '## 2. 밤사이 시장\n\n'
+        '| 지표 | 기준일 | 종가 | 등락 |\n|---|---|---|---|\n'
+        '| 나스닥100 | 2026-11-13 | 25,000 | +1.20% |\n'
+        '| S&P500 | 2026-11-13 | 7,000 | −0.25% |\n'
+    )
+    report.write_text(raw, encoding='utf-8')
+    brief = {'trading_day': day, 'time': f'{day}T08:40:00+09:00', 'sections': {}}
+    with patch.object(premarket, 'load', return_value=brief), patch.object(premarket, 'ROOT', tmp_path):
+        app = AppTest.from_function(_view).run()
+    assert not app.exception
+    detail = next(item for item in app.expander if item.label == '오늘의 장전 상세 분석')
+    prose = '\n'.join(item.value for item in detail.markdown)
+    assert prose.startswith('# 장전 분석\n')
+    assert '**확인된 자료**' in prose
+    assert '\n---\n\n## 2. 밤사이 시장' in prose
+    assert ':red[+1.20%]' in prose and ':blue[−0.25%]' in prose
+    assert len(detail.get('vega_lite_chart')) == 1
+    assert report.read_text(encoding='utf-8') == raw
+
+
 def test_before_open_uses_previous_close_and_reports_no_breadth():
     from market_view import breadth, index_display
 
@@ -240,3 +267,64 @@ def test_dashboard_ranking_is_the_premarket_ranking():
     market = {'global': {'나스닥100': {'date': '2026-11-16', 'change_pct': -2.67}}}
     assert premarket_view.ranked_news(section, market, '2026-11-17') == premarket.rank_news(section, market, '2026-11-17')
     assert '나스닥 -2.7%' in premarket_view.ranked_news(section, market, '2026-11-17')[0]['why']
+
+
+def test_delayed_futures_show_timestamp_and_previous_close():
+    at = '2026-11-30T08:30:00+09:00'
+    brief = {'time': at, 'trading_day': '2026-11-30', 'sections': {
+        'futures': {'status': 'delayed', 'source': premarket.FUTURES_SOURCE, 'observed_at': at,
+                    'data': {'나스닥100 선물': {'price': 101, 'previous_close': 100, 'change_pct': 1,
+                                              'as_of': '2026-11-30T08:20+09:00'}}}}}
+    with patch.object(premarket, 'load', return_value=brief):
+        app = AppTest.from_function(_view).run()
+        app.selectbox(key='premarket_detail').select('futures').run()
+    assert not app.exception
+    row = app.dataframe[-1].value.iloc[0]
+    assert row['시세 기준 시각 (KST)'] == '11/30 08:20'
+    assert row['비교값'] == 100
+    assert any('지연 시세' in item.value for item in app.caption)
+
+
+def test_session_closed_nxt_shows_quote_and_receipt_not_an_empty_price_column():
+    at = '2026-11-30T08:45:00+09:00'
+    brief = {'time': '2026-11-30T08:55:00+09:00', 'trading_day': '2026-11-30', 'sections': {
+        'nxt_quotes': {'status': 'closed', 'source': 'NH NXT 실시간 호가', 'observed_at': at,
+                       'note': '프리마켓 종료 · 마지막 장전 호가 관측',
+                       'data': [{'code': '005930', 'bid': 101, 'ask': 102, 'bid_size': 4, 'ask_size': 7,
+                                 'as_of': '2026-11-30T08:45:01+09:00', 'received_at': '2026-11-30T08:45:02+09:00'}]}}}
+    with patch.object(premarket, 'load', return_value=brief):
+        app = AppTest.from_function(_view).run()
+        app.selectbox(key='premarket_detail').select('nxt_quotes').run()
+    assert not app.exception
+    row = app.dataframe[-1].value.iloc[0]
+    assert row['호가 시각 (KST)'] == '11/30 08:45:01'
+    assert row['수신 시각 (KST)'] == '11/30 08:45:02'
+    assert row['매수잔량'] == 4
+    assert '가격' not in row
+    assert any('마지막 장전 호가 관측' in item.value for item in app.caption)
+
+
+def test_legacy_nxt_quote_time_reports_missing_date():
+    at = '2026-11-30T08:30:00+09:00'
+    brief = {'time': at, 'trading_day': '2026-11-30', 'sections': {
+        'nxt_quotes': {'status': 'unknown', 'source': 'NH NXT 조회', 'observed_at': at,
+                       'data': [{'code': '005930', 'bid': 100, 'ask': 101, 'quote_time': '08:30:14'}]}}}
+    with patch.object(premarket, 'load', return_value=brief):
+        app = AppTest.from_function(_view).run()
+        app.selectbox(key='premarket_detail').select('nxt_quotes').run()
+    assert not app.exception
+    assert app.dataframe[-1].value.iloc[0]['호가 시각 (KST)'] == '날짜 미확인 08:30:14'
+
+
+def test_nxt_closed_status_is_consistent_across_summary_and_detail():
+    at = '2026-11-30T08:45:00+09:00'
+    brief = {'time': at, 'trading_day': '2026-11-30', 'sections': {
+        'nxt_quotes': {'status': 'closed', 'source': 'NH NXT 실시간 호가',
+                       'observed_at': at, 'data': [{'code': '005930'}]}}}
+    with patch.object(premarket, 'load', return_value=brief), patch.object(premarket, 'engine_brief', return_value=None):
+        app = AppTest.from_function(_view).run()
+        app.selectbox(key='premarket_detail').select('nxt_quotes').run()
+    assert not app.exception
+    assert any('NXT 장전 호가: 프리마켓 종료' in item.value for item in app.caption)
+    assert any('프리마켓 종료' in item.value for item in app.caption if '출처:' in item.value)
+    assert not any('NXT 장전 호가: 종료 세션 마감값' in item.value for item in app.caption)

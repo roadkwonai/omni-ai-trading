@@ -236,14 +236,17 @@ def test_paper_order_quantity_control_explains_buy_sell_and_protective_exits():
         assert any(s.label == '일반 주문 1회 최대 수량 (주)' for s in ui.slider)
 
 
-def _live_sizing_page():
+def _live_sizing_page(matched=False):
     import app
     from accounts import DEFAULT_LIVE_RULES
     record = {'label': '실계좌 T', 'kind': 'live', 'masked': '000-**-***00', 'hash': 'test', 'engine': 'jev', 'auto': False,
               'budget': {'capital_krw': 1_000_000, 'daily_loss_krw': 20_000, 'order_price_max_krw': 300_000},
               'rules': {**DEFAULT_LIVE_RULES, 'sizing': 'amount', 'tranche_krw': 300_000, 'max_order_qty': 100},
               'limits': {}, 'live_orders': False}
-    app.account_form('live-t', record, {'live-t': record}, prefix='sizing_test_')
+    records = {'live-t': record}
+    if matched:
+        records['paper-shared'] = {'kind': 'paper', 'engine': 'jev', 'match_live': {'account': 'live-t'}}
+    app.account_form('live-t', record, records, prefix='sizing_test_')
 
 
 def test_live_share_cap_is_disabled_under_amount_sizing():
@@ -586,7 +589,7 @@ class SubmitTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app.shared_etf_broker_snapshot(Adapter(), Adapter(), 'paper', now)
 
-    def test_shared_etf_ui_clears_previous_balance_after_query_failure(self):
+    def test_shared_etf_ui_keeps_previous_balance_after_query_failure(self):
         config = SimpleNamespace(args=['--mode', 'paper', '--account', 'paper'])
         configs = SimpleNamespace(mcp_servers={'nhplug_paper': config, 'nhplug_readonly': config})
         response = [{'Output_0': {'dca': 1000}, 'Output_1': [{'iem_cd': '114800', 'rsdl_qty': 1}]},
@@ -603,23 +606,22 @@ class SubmitTest(unittest.TestCase):
             pages.reset_mock()
             next(button for button in ui.button if button.label == 'ETF 현황 새로고침').click().run()
             pages.assert_not_called()
-            self.assertTrue(any(f'마지막 성공 조회 {observed:%m/%d %H:%M:%S} KST' in c.value for c in ui.caption))
+            self.assertTrue(any(f'마지막 잔고 성공 조회 {observed:%m/%d %H:%M:%S} KST' in c.value for c in ui.caption))
             from datetime import timedelta
-            ui.session_state['etf_broker_snapshot']['time'] -= timedelta(minutes=3)
+            ui.session_state['etf_broker_snapshot']['balance_confirmed_at'] -= timedelta(minutes=3)
             ui.session_state['etf_broker_attempt'] = 0
             pages.reset_mock()
             ui.run()
-            self.assertTrue(any('잔고·주문을 불러오는 중' in str(c.value) for c in ui.caption))
+            self.assertFalse(any('잔고·주문을 불러오는 중' in str(c.value) for c in ui.caption))
             self.assertEqual(pages.call_count, 0)
-            self.assertTrue(any('최근 2분 안의 증권사 잔고가 없어' in str(c.value) for c in ui.caption))
+            self.assertTrue(any('마지막 확인 보유 정보' in str(w.value) for w in ui.warning))
             pages.side_effect = ValueError('조회 실패')
             expire_broker_snapshot('paper', 'paper')
             next(button for button in ui.button if button.label == 'ETF 현황 새로고침').click().run()
             pages.assert_called_once()
             self.assertTrue(ui.session_state['etf_broker_error'])
-            with self.assertRaises(KeyError):
-                ui.session_state['etf_broker_snapshot']
-            self.assertTrue(any('빈 계좌로 간주하지' in str(error.value) for error in ui.error))
+            self.assertEqual(ui.session_state['etf_broker_snapshot']['holdings'][0]['보유수량'], 1)
+            self.assertTrue(any('잔고 갱신 실패' in str(w.value) for w in ui.warning))
             self.assertTrue(any('실행기가 작동하지 않아' in str(warning.value) for warning in ui.warning))
 
     def test_shared_etf_ui_shows_the_ledger_while_a_broker_read_is_pending(self):
@@ -852,18 +854,18 @@ class SubmitTest(unittest.TestCase):
 
     def test_holding_basis_follows_multiple_buys_since_position_opened(self):
         now = datetime(2026, 11, 11, 13, 10, tzinfo=app.KST)
-        snapshot = {'time': now, 'holdings': [{'종목코드': '229200', '보유수량': 15, '평균매입가': 1010, '현재가': 1020}]}
+        snapshot = {'time': now, 'holdings': [{'종목코드': '229200', '보유수량': 15, '평균매입가': 1013.33, '현재가': 1020}]}
         fills = [{'시각': '2026-11-11T10:00:00+09:00', '종목': '229200', '구분': 'BUY', '수량': 10, '체결가': 900},
                  {'시각': '2026-11-11T10:30:00+09:00', '종목': '229200', '구분': 'SELL', '수량': 10, '체결가': 950},
                  {'시각': '2026-11-11T11:00:00+09:00', '종목': '229200', '구분': 'BUY', '수량': 10, '체결가': 1000},
                  {'시각': '2026-11-11T12:00:00+09:00', '종목': '229200', '구분': 'SELL', '수량': 5, '체결가': 1005},
                  {'시각': '2026-11-11T12:30:00+09:00', '종목': '229200', '구분': 'BUY', '수량': 10, '체결가': 1020}]
         basis = app.holding_chart_basis(snapshot, fills, '229200', now)
-        self.assertEqual(basis['price'], 1010)
+        self.assertEqual(basis['price'], 1013.33)
         self.assertEqual(datetime.fromtimestamp(basis['start'], app.KST).hour, 11)
         self.assertIsNone(app.holding_chart_basis(snapshot, fills[2:3], '229200', now))
         self.assertIsNone(app.holding_chart_basis(
-            {**snapshot, 'holdings': [{**snapshot['holdings'][0], '평균매입가': 1015}]}, fills, '229200', now))
+            {**snapshot, 'holdings': [{**snapshot['holdings'][0], '평균매입가': 1010}]}, fills, '229200', now))
 
     def test_symbol_pnl_combines_broker_valuation_and_local_realized(self):
         import sqlite3
@@ -1126,6 +1128,11 @@ class SubmitTest(unittest.TestCase):
             self.assertTrue(any('마지막 성공 조회' in c.value and '기록 없음' not in c.value for c in ui.caption))
 
             from nh_live_broker import LiveOrderBlocked
+            paging.reset_mock()
+            next(b for b in ui.button if b.label == '실계좌 1 잔고·주문 조회').click().run()
+            paging.assert_not_called()
+            cache = sys.modules['__main__']._broker_snapshot_cache()
+            cache[('failure', 'broker-snapshot', 'live', 'paper')] -= app.SHARED_SNAPSHOT_S
             paging.side_effect = [
                 {'Output_0': {'dca': 12500}, 'Output_1': [], '_pagination_complete': True},
                 LiveOrderBlocked('broker response body empty'),
@@ -1594,7 +1601,7 @@ def test_desk_sale_button_selects_profit_chart():
 def test_with_broker_fills_counts_a_sale_the_mirror_has_not_recorded_yet():
     recorded = [{'time': '2026-11-17T00:00:00+09:00', 'symbol': '114800', 'side': 'BUY', 'qty': 10, 'price': 1000.0, 'order_no': 1},
                 {'time': '2026-11-17T00:00:00+09:00', 'symbol': '114800', 'side': 'BUY', 'qty': 10, 'price': 1100.0, 'order_no': 2}]
-    snapshot = {'orders': [{'종목코드': '114800', '구분': '현금매수', '체결수량': 20, '평균체결가': 1100, '주문번호': 2},  # later partial fill
+    snapshot = {'time': datetime(2026, 11, 17, 10, tzinfo=app.KST), 'orders': [{'종목코드': '114800', '구분': '현금매수', '체결수량': 20, '평균체결가': 1100, '주문번호': 2},  # later partial fill
                            {'종목코드': '114800', '구분': '현금매도', '체결수량': 30, '평균체결가': 1200, '주문번호': 3},
                            {'종목코드': '114800', '구분': '현금매도', '체결수량': 0, '평균체결가': 0, '주문번호': 4}]}
     rows = app.with_broker_fills(recorded, snapshot, '2026-11-17')
@@ -1655,7 +1662,7 @@ def test_take_profit_lines_follow_the_positions_own_plan(tmp_path):
     import json
     shared = _shared_root(tmp_path)
     (shared / 'exit-plans.json').write_text(json.dumps({
-        '114800': {'profile': 'trend', 'stop_pct': 2.0, 'half_pct': 1.0, 'all_pct': 2.0, 'trend_half_pct': 2.0, 'trend_trail_pct': 1.5},
+        '114800': {'profile': 'trend', 'stop_pct': 2.0, 'half_pct': 1.0, 'all_pct': 2.0, 'trend_half_pct': 2.0, 'trend_trail_pct': 1.5, 'peak': 1100},
         '005930': {'profile': 'oversold', 'stop_pct': 2.0, 'half_pct': 8.0, 'all_pct': 15.0}}))
     with patch.object(app, 'get_runtime_root', return_value=tmp_path), \
          patch('engine_roles.ledger_root', return_value=shared):
@@ -1663,6 +1670,10 @@ def test_take_profit_lines_follow_the_positions_own_plan(tmp_path):
         v2 = app.with_levels({'price': 1000.0, 'start': 0}, '005930', 'jev')
         plain = app.with_levels({'price': 1000.0, 'start': 0}, '069500', 'jev')  # no saved plan: the settings' defensive plan
     assert (round(trend['half']), trend['all']) == (1020, None)
+    assert '최고 매수호가 대비 1.5% 하락' in app.holding_exit_text(trend)
+    assert '추적 청산 기준 1,083.50원' in app.holding_exit_text(trend)
+    assert '추적 시작가 미도달' in app.holding_exit_text({**trend, 'peak': 1010, 'trail_price': None})
+    assert '고점·추적 기준가 미확인' in app.holding_exit_text({**trend, 'peak': None, 'trail_price': None})
     assert (round(v2['half']), round(v2['all'])) == (1080, 1150)
     defaults = app.STRATEGY_DEFAULTS
     assert (round(plain['half']), round(plain['all'])) == (round(1000 * (1 + defaults['take_profit_half_pct'] / 100)),
@@ -2135,3 +2146,475 @@ def test_a_failed_kiwoom_read_is_asked_once_more_before_nh(monkeypatch):
     monkeypatch.setattr(app.time, 'sleep', lambda s: None)
     monkeypatch.setattr(app, 'display_quotes', lambda *a: (_ for _ in ()).throw(AssertionError('NH asked')))
     assert app.display_prices(None, ['005930'], 0)['005930'][1] == 'kiwoom' and len(asked) == 2
+
+
+def test_repeated_manual_refresh_keeps_the_matched_cash_flow_and_balance(tmp_path, monkeypatch):
+    from cash_flow import adjustment, anchor_of
+    from live_fills import balance_file, balance_snapshots
+    import nh_live_broker
+
+    key = 'live-1'
+    now = datetime.now(app.KST)
+    record = {'kind': 'live', 'principal_krw': 100, 'principal_as_of': (now.date() - timedelta(days=1)).isoformat()}
+    root = tmp_path / 'nhplug'
+    root.mkdir()
+    broker_balance = Mock(return_value={'Output_0': {'tot_aet_amt': 100}})
+    broker_flows = Mock(return_value=([], []))
+    monkeypatch.setattr(app, 'get_runtime_root', lambda: tmp_path)
+    monkeypatch.setattr(app, 'live_linked_numbers', lambda *_: {key: 'account'})
+    monkeypatch.setattr(app, 'live_balance', broker_balance)
+    monkeypatch.setattr(nh_live_broker, 'read_cash_flow', broker_flows)
+    for _ in range(2):
+        assert app.record_live_balances(object(), {key: record}, force=True) == {}
+    latest, _ = balance_snapshots(balance_file(root, key), now.date().isoformat())
+    assert adjustment(root, key, anchor_of(record), datetime.fromisoformat(latest['time'])) is not None
+    assert broker_balance.call_count == 1
+    assert broker_flows.call_count == 2
+
+
+def test_concurrent_cash_flow_refresh_does_not_race_the_balance_read(tmp_path, monkeypatch):
+    from cash_flow import adjustment, anchor_of
+    from live_fills import balance_file, balance_snapshots
+    import nh_live_broker
+
+    key = 'live-1'
+    today = datetime.now(app.KST).date()
+    record = {'kind': 'live', 'principal_krw': 100, 'principal_as_of': (today - timedelta(days=1)).isoformat()}
+    records = {key: record}
+    root = tmp_path / 'nhplug'
+    root.mkdir()
+    broker_balance = Mock(return_value={'Output_0': {'tot_aet_amt': 100}})
+    monkeypatch.setattr(app, 'get_runtime_root', lambda: tmp_path)
+    monkeypatch.setattr(app, 'live_linked_numbers', lambda *_: {key: 'account'})
+    monkeypatch.setattr(app, 'live_balance', broker_balance)
+
+    def cash_flows(*_):
+        if broker_balance.call_count == 1:
+            app.record_live_balances(object(), records, force=True)
+        return [], []
+
+    monkeypatch.setattr(nh_live_broker, 'read_cash_flow', cash_flows)
+    assert app.record_live_balances(object(), records, force=True) == {}
+    latest, _ = balance_snapshots(balance_file(root, key), today.isoformat())
+    assert adjustment(root, key, anchor_of(record), datetime.fromisoformat(latest['time'])) is not None
+    assert broker_balance.call_count == 1
+
+
+def test_paper_snapshot_retains_verified_balance_when_orders_fail():
+    now = datetime(2026, 11, 30, 10, 48, tzinfo=app.KST)
+    balance = {'Output_0': {}, 'Output_1': [{'iem_cd': '005930', 'rsdl_qty': 1, 'phs_pr': 100}]}
+    with patch.object(app, 'verify_account'), patch.object(app, 'paper_pages', side_effect=[balance, ValueError('orders failed')]) as pages:
+        result = app.shared_etf_broker_snapshot(Adapter(), Adapter(), 'paper', now)
+    assert [row['보유수량'] for row in result['holdings']] == [1]
+    assert result['orders'] is None and result['orders_confirmed_at'] is None
+    assert result['balance_confirmed_at'].tzinfo is not None
+    assert pages.call_count == 2
+
+
+def test_chart_checks_moving_average_after_partial_sell_and_rebuy():
+    now = datetime(2026, 11, 30, 10, 48, tzinfo=app.KST)
+    def fill(minute, side, quantity, price):
+        return {'시각': f'2026-11-30T10:{minute}:00+09:00', '종목': '005930',
+                '구분': side, '수량': quantity, '체결가': price}
+    fills = [fill('35', 'BUY', 2, 100), fill('36', 'SELL', 1, 101), fill('37', 'BUY', 1, 120)]
+    snapshot = {'time': now, 'holdings': [{'종목코드': '005930', '보유수량': 2, '평균매입가': 110}]}
+    assert app.holding_chart_basis(snapshot, fills, '005930', now)['price'] == 110
+    assert app.holding_chart_basis(snapshot, fills + [fill('38', 'SELL', 2, 121)], '005930', now) is None
+    assert app.holding_chart_basis({**snapshot, 'holdings': []}, fills, '005930', now) is None
+
+
+def test_paper_shared_snapshot_reuses_failures_within_retry_age():
+    from unittest.mock import Mock
+
+    fetch = Mock(side_effect=ValueError('transient'))
+    for _ in range(2):
+        with pytest.raises((ValueError, RuntimeError)):
+            app.shared_snapshot('paper', 'test-paper-failure-cooldown', fetch)
+    fetch.assert_called_once()
+
+
+def test_two_paper_tabs_share_partial_balance_without_repeating_nh_queries():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+    now = datetime(2026, 11, 30, 10, 48, tzinfo=app.KST)
+
+    def page(adapter, operation, params, section):
+        if operation == 'krstockInquiryBalance':
+            started.set()
+            assert release.wait(3)
+            return {'Output_0': {}, 'Output_1': []}
+        raise ValueError('orders unavailable')
+
+    def fetch():
+        return app.shared_snapshot('paper', 'test-paper-two-tabs', lambda: app.shared_etf_broker_snapshot(
+            Adapter(), Adapter(), 'test-paper-two-tabs', now))
+
+    with patch.object(app, 'verify_account'), patch.object(app, 'paper_pages', side_effect=page) as pages:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(fetch)
+            assert started.wait(3)
+            second = pool.submit(fetch)
+            release.set()
+            assert first.result(timeout=4) is second.result(timeout=4)
+        assert [call.args[1] for call in pages.call_args_list] == [
+            'krstockInquiryBalance', 'krstockInquiryDailyOrderExecution']
+
+
+def test_orders_panel_keeps_missing_orders_distinct_from_no_orders():
+    from streamlit.testing.v1 import AppTest
+
+    def render():
+        from app import orders_view
+        orders_view({'orders': None})
+
+    page = AppTest.from_function(render).run()
+    assert not page.exception
+    assert any('주문 내역을 확인하지 못했습니다' in str(item.value) for item in page.info)
+
+
+def test_paper_balance_rejects_fractional_share_before_querying_orders():
+    now = datetime(2026, 11, 30, 10, 48, tzinfo=app.KST)
+    balance = {'Output_0': {}, 'Output_1': [{'iem_cd': '005930', 'rsdl_qty': 1.5, 'phs_pr': 100}]}
+    with patch.object(app, 'verify_account'), patch.object(app, 'paper_pages', side_effect=[balance, {'Output_0': []}]) as pages:
+        with pytest.raises(ValueError, match='보유 수량'):
+            app.shared_etf_broker_snapshot(Adapter(), Adapter(), 'paper', now)
+    assert pages.call_count == 1
+
+
+def test_manwon_money_slider_preserves_saved_exact_value_until_dragged():
+    def view():
+        import app
+        import streamlit as st
+        st.session_state['amount'] = app.money_input(
+            st, '분할 1회 매수 금액', 100_000, 3_000_000, 1_215_001,
+            'tranche', '100만원', slider=True, fixed_manwon=True)
+
+    at = AppTest.from_function(view).run()
+    assert not at.exception and at.session_state['amount'] == 1_215_001
+    slider = at.slider[0]
+    assert slider.label.endswith('(만원)') and slider.step == 1
+    assert slider.proto.format == '%d만원'
+    slider.set_value(123).run()
+    assert at.session_state['amount'] == 1_230_000
+    assert at.number_input[0].value == 123
+    at.number_input[0].increment().run()
+    assert at.session_state['amount'] == 1_240_000
+
+
+def test_live_amount_sizing_can_save_full_mirror_directly():
+    def save(key, changes):
+        return {'kind': 'live', 'label': '실계좌 T', **changes}
+
+    with patch('accounts.save_one', side_effect=save) as save_one:
+        ui = AppTest.from_function(_live_sizing_page, default_timeout=30).run()
+        basis = ui.radio(key='sizing_test_live-t_sizing')
+        assert '모의 매수와 동일하게 (100%)' in basis.options
+        basis.set_value('full').run()
+        assert not ui.exception
+        assert all(r.key != 'sizing_test_live-t_follow_mode' for r in ui.radio)
+        ui.button(key='sizing_test_save_live-t').click().run()
+        assert not ui.exception
+        rules = save_one.call_args.args[1]['rules']
+        assert (rules['sizing'], rules['follow_pct']) == ('amount', 100.0)
+        assert ui.radio(key='sizing_test_live-t_sizing').value == 'full'
+
+
+def test_paper_automatic_reads_respect_the_refresh_switch(monkeypatch):
+    monkeypatch.setattr(app, 'krx_open', lambda now=None: True)
+    now = datetime(2026, 11, 30, 14, 0, tzinfo=app.KST)
+    stale = {'time': now - timedelta(minutes=5)}
+    assert app.paper_snapshot_needed(False, None, None, now)
+    assert not app.paper_snapshot_needed(False, stale, 1, now)
+    assert not app.paper_snapshot_needed(False, None, 1, now)
+    assert app.paper_snapshot_needed(True, stale, 1, now)
+
+
+def test_order_watcher_advances_its_baseline_without_redrawing(monkeypatch):
+    monkeypatch.setattr(app, 'krx_open', lambda now=None: True)
+    at = datetime.now(app.KST)
+    old = {'time': at, 'orders': []}
+    fresh = {'time': at + timedelta(seconds=8), 'orders': []}
+    later = {'time': at + timedelta(seconds=20), 'orders': []}
+    state = {'snapshot': old}
+    ticks = []
+    reads = Mock(side_effect=[fresh, later])
+    rerun = Mock()
+    def fragment(**kwargs):
+        def register(fn):
+            ticks.append(fn)
+            return fn
+        return register
+    monkeypatch.setattr(app.st, 'fragment', fragment)
+    monkeypatch.setattr(app.st, 'session_state', state)
+    monkeypatch.setattr(app.st, 'rerun', rerun)
+    monkeypatch.setattr(app, 'follow_state', lambda key: {'action': 'SELL', 'time': (at + timedelta(seconds=5)).isoformat()})
+    monkeypatch.setattr(app, 'shared_snapshot', reads)
+    app.watch_live_order(None, 'a', 'k', old, 'snapshot')
+    ticks[0]()
+    ticks[0]()
+    assert reads.call_count == 1
+    assert state['snapshot'] == fresh
+    rerun.assert_not_called()
+
+
+def test_automatic_live_snapshot_failures_share_retry_cooldown():
+    attempts = Mock(side_effect=ValueError('offline'))
+    now = time.monotonic()
+    with patch.object(app.time, 'monotonic', return_value=now):
+        with pytest.raises(ValueError):
+            app.display_account_snapshot('live', 'offline-test', attempts)
+        with pytest.raises(RuntimeError):
+            app.display_account_snapshot('live', 'offline-test', attempts)
+    attempts.assert_called_once()
+
+
+def test_display_snapshots_share_automatic_and_manual_cache_by_account():
+    cache = app._broker_snapshot_cache()
+    first = Mock(return_value={'orders': []})
+    other = Mock(return_value={'orders': []})
+    start = time.monotonic()
+    for kind in ('paper', 'live'):
+        account = 'cache-limits-' + kind
+        cache.pop(('broker-snapshot', kind, account), None)
+        with patch.object(app.time, 'monotonic', return_value=start):
+            app.display_account_snapshot(kind, account, first)
+        with patch.object(app.time, 'monotonic', return_value=start + 31):
+            app.display_account_snapshot(kind, account, first)
+            assert app.display_account_snapshot(kind, account + '-other', other) == {'orders': []}
+            app.display_account_snapshot(kind, account, first, manual=True)
+        with patch.object(app.time, 'monotonic', return_value=start + 92):
+            app.display_account_snapshot(kind, account, first)
+    assert first.call_count == 6
+    assert other.call_count == 2
+
+
+def test_order_watcher_redraws_after_actual_progress(monkeypatch):
+    monkeypatch.setattr(app, 'krx_open', lambda now=None: True)
+    at = datetime.now(app.KST)
+    old = {'time': at, 'orders': [{'주문번호': 1, '미체결수량': 1, '체결수량': 0}]}
+    new = {'time': at + timedelta(seconds=6), 'orders': [{'주문번호': 1, '미체결수량': 0, '체결수량': 1}]}
+    state = {'snapshot': old}
+    ticks = []
+    rerun = Mock()
+    def fragment(**kwargs):
+        def register(fn):
+            ticks.append(fn)
+            return fn
+        return register
+    monkeypatch.setattr(app.st, 'fragment', fragment)
+    monkeypatch.setattr(app.st, 'session_state', state)
+    monkeypatch.setattr(app.st, 'rerun', rerun)
+    monkeypatch.setattr(app, 'follow_state', lambda key: None)
+    monkeypatch.setattr(app, 'shared_snapshot', Mock(return_value=new))
+    app.watch_live_order(None, 'a', 'k', old, 'snapshot')
+    ticks[0]()
+    assert state['snapshot'] == new
+    rerun.assert_called_once()
+
+
+def test_live_snapshot_is_discarded_when_account_or_day_changes():
+    state = {}
+    day = datetime(2026, 11, 30, 23, 59, tzinfo=app.KST)
+    app.bind_live_snapshot_session(state, 'live_snapshot_live-1', 'account-a', day)
+    state['live_snapshot_live-1'] = {'time': day, 'orders': []}
+    app.bind_live_snapshot_session(state, 'live_snapshot_live-1', 'account-a', day)
+    assert 'live_snapshot_live-1' in state
+    app.bind_live_snapshot_session(state, 'live_snapshot_live-1', 'account-a', day + timedelta(minutes=2))
+    assert 'live_snapshot_live-1' not in state
+    state['live_snapshot_live-1'] = {'time': day, 'orders': []}
+    app.bind_live_snapshot_session(state, 'live_snapshot_live-1', 'account-b', day + timedelta(minutes=2))
+    assert 'live_snapshot_live-1' not in state
+
+
+def test_shared_snapshot_never_reuses_previous_day_data():
+    account = 'snapshot-new-day'
+    before = datetime(2026, 11, 30, 23, 59, 59, tzinfo=app.KST)
+    after = before + timedelta(seconds=2)
+    old = {'time': before, 'orders': []}
+    current = {'time': after, 'orders': []}
+    clock = time.monotonic()
+    cache = app._broker_snapshot_cache()
+    cache[('broker-snapshot', 'live', account)] = (clock, old)
+    class Tomorrow(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return after
+
+    old['time'] = Tomorrow.fromtimestamp(before.timestamp(), app.KST)
+    with patch.object(app.time, 'monotonic', return_value=clock + 2), patch.object(app, 'datetime', Tomorrow):
+        assert app.display_account_snapshot('live', account, lambda: current) == current
+
+
+def test_previous_day_broker_orders_are_not_counted_as_today():
+    previous = datetime(2026, 11, 30, 23, 59, 59, tzinfo=app.KST)
+    snapshot = {'time': previous, 'balance_confirmed_at': previous + timedelta(seconds=2),
+                'orders': [{'종목코드': '114800', '구분': '현금매도', '체결수량': 1,
+                            '평균체결가': 1000, '주문번호': 42}]}
+    assert app.with_broker_fills([], snapshot, '2026-12-01') == []
+
+
+def test_display_failure_cooldown_covers_other_account_read_paths():
+    attempts = Mock(side_effect=ValueError('NH unavailable'))
+    clock = 20_000
+    with patch.object(app, '_broker_snapshot_cache', return_value={}), \
+         patch.object(app.time, 'monotonic', side_effect=lambda: clock):
+        with pytest.raises(ValueError, match='NH unavailable'):
+            app.display_account_snapshot('live', 'same-account', attempts)
+        for fresh in (False, True):
+            with pytest.raises(RuntimeError, match='재시도 대기'):
+                app.shared_snapshot('live', 'same-account', attempts, fresh=fresh)
+        assert attempts.call_count == 1
+        with pytest.raises(ValueError, match='NH unavailable'):
+            app.shared_snapshot('live', 'different-account', attempts)
+        clock += app.SHARED_SNAPSHOT_S
+        assert app.shared_snapshot('live', 'same-account', lambda: {'orders': []}) == {'orders': []}
+
+
+def test_live_order_details_only_reads_ledger_for_missing_times(monkeypatch):
+    import live_fills
+
+    lookup = Mock(return_value={3: '2026-11-30T14:20:12+09:00'})
+    monkeypatch.setattr(live_fills, 'order_times', lookup)
+    timed = {'주문번호': 2, '주문 시각': '14:19:00'}
+    untimed = {'주문번호': 3}
+    assert app.live_order_details([], 'live-1', '2026-11-30') == []
+    assert app.live_order_details([timed], 'live-1', '2026-11-30') == [timed]
+    lookup.assert_not_called()
+    result = app.live_order_details([timed, untimed], 'live-1', '2026-11-30')
+    lookup.assert_called_once()
+    assert result == [timed, {**untimed, '주문 시각': '14:20:12'}]
+    assert untimed == {'주문번호': 3}
+
+
+def test_running_paper_fragment_stops_automatic_reads_at_market_close(monkeypatch):
+    monkeypatch.setattr('nh_paper_isolated.is_trading_day', lambda day: True)
+    before = datetime(2026, 11, 30, 15, 29, 59, tzinfo=app.KST)
+    kept = {'time': before - timedelta(minutes=5)}
+    assert app.paper_snapshot_needed(True, kept, 1, before)
+    assert not app.paper_snapshot_needed(True, kept, 1, before + timedelta(seconds=1))
+
+
+def test_running_order_watcher_does_not_read_nh_after_close(monkeypatch):
+    at = datetime(2026, 11, 30, 15, 29, tzinfo=app.KST)
+    snapshot = {'time': at, 'orders': [{'주문번호': 1, '미체결수량': 1}]}
+    ticks = []
+    reads = Mock(return_value=snapshot)
+    monkeypatch.setattr(app.st, 'fragment', lambda **kw: lambda fn: ticks.append(fn) or fn)
+    monkeypatch.setattr(app.st, 'session_state', {'snapshot': snapshot})
+    monkeypatch.setattr(app, 'krx_open', lambda now=None: False)
+    monkeypatch.setattr(app, 'follow_state', lambda key: None)
+    monkeypatch.setattr(app, 'shared_snapshot', reads)
+    app.watch_live_order(None, 'a', 'k', snapshot, 'snapshot')
+    ticks[0]()
+    reads.assert_not_called()
+
+
+
+def test_matched_full_mirror_hides_cap_but_other_ratios_keep_it():
+    ui = AppTest.from_function(_live_sizing_page, args=(True,), default_timeout=30).run()
+    assert not ui.exception
+    assert any('_tranche_' in (slider.key or '') for slider in ui.slider)
+    ui.radio(key='sizing_test_live-t_sizing').set_value('full').run()
+    assert not ui.exception
+    assert all('_tranche_' not in (slider.key or '') for slider in ui.slider)
+    assert any('별도 미러 상한은 사용하지 않습니다' in note.value for note in ui.caption)
+
+
+def test_linked_paper_settings_are_readonly_but_paper_daily_limit_remains_editable():
+    def page():
+        import app
+        from accounts import DEFAULTS
+
+        record = {**DEFAULTS['accounts']['paper-shared'], 'match_live': {'account': 'live-1', 'positions': 2}}
+        live = {'kind': 'live', 'engine': 'jev', 'label': '실계좌 1'}
+        app.account_form('paper-shared', record, {'paper-shared': record, 'live-1': live}, prefix='linked_')
+
+    ui = AppTest.from_function(page).run()
+    assert not ui.exception
+    keys = [slider.key or '' for slider in ui.slider]
+    assert any('daily_buy_krw' in key for key in keys)
+    assert not any(any(field in key for field in ('first_buy_krw', 'per_symbol_krw', 'order_max_krw')) for key in keys)
+    ui.button(key='linked_match_open').click().run()
+    assert not ui.exception
+    assert '실계좌 1' in ui.session_state['account_settings_tab']
+    with patch('accounts.set_match') as change:
+        ui.toggle(key='linked_match_switch_1').set_value(False).run()
+        assert not ui.exception
+        change.assert_called_once_with('live-1', on=False)
+
+
+
+def test_target_match_editor_previews_current_manual_amounts_without_resetting_them():
+    def page():
+        import app
+        from accounts import DEFAULTS
+
+        paper = {**DEFAULTS['accounts']['paper-shared'],
+                 'budget': {'first_buy_krw': 1_500_000, 'per_symbol_krw': 3_000_000},
+                 'match_live': {'account': 'live-1', 'positions': 2,
+                                'manual': {'first_buy_krw': 1_500_000, 'per_symbol_krw': 3_000_000}}}
+        live = {'kind': 'live', 'engine': 'jev', 'label': '실계좌 1', 'auto': False,
+                'budget': {'capital_krw': 5_040_000, 'order_price_max_krw': 1_500_000, 'daily_loss_krw': 20_000},
+                'limits': {'order_max_krw': 3_000_000, 'daily_new_symbols': 5}}
+        app.match_live_panel(paper, {'live-1': live}, 'target_', target='live-1')
+
+    with patch('accounts.set_match') as save:
+        ui = AppTest.from_function(page).run()
+        assert not ui.exception
+        assert [slider.value for slider in ui.slider] == [150, 300]
+        ui.checkbox(key='target_match_confirm').check().run()
+        ui.button(key='target_match_on').click().run()
+        assert not ui.exception
+        assert save.call_args.kwargs['manual'] == {'first_buy_krw': 1_500_000, 'per_symbol_krw': 3_000_000}
+
+
+def test_match_switch_turns_on_only_after_preview_is_confirmed():
+    def page():
+        import app
+        from accounts import DEFAULTS
+        paper = DEFAULTS['accounts']['paper-shared']
+        live = {'kind': 'live', 'engine': 'jev', 'label': '실계좌 1',
+                'budget': {'capital_krw': 5_000_000}}
+        app.match_live_panel(paper, {'live-1': live}, 'switch_test_')
+
+    with patch('accounts.set_match') as save:
+        ui = AppTest.from_function(page).run()
+        assert not ui.button
+        ui.toggle(key='switch_test_match_switch_0').set_value(True).run()
+        assert not ui.exception and not save.called
+        assert ui.button(key='switch_test_match_on').disabled
+        ui.checkbox(key='switch_test_match_confirm').check().run()
+        ui.button(key='switch_test_match_on').click().run()
+        assert not ui.exception
+        save.assert_called_once_with('live-1', 2, True, manual={})
+
+
+def test_open_match_selects_target_tab_and_renders_its_settings():
+    def page():
+        import app
+        import streamlit as st
+        from accounts import DEFAULTS
+
+        paper = {**DEFAULTS['accounts']['paper-shared'], 'match_live': {'account': 'live-1', 'positions': 2}}
+        live = {'kind': 'live', 'engine': 'jev', 'label': '실계좌 1', 'auto': False,
+                'budget': {'capital_krw': 5_000_000, 'order_price_max_krw': 1_500_000, 'daily_loss_krw': 20_000}}
+        records = {'paper-shared': paper, 'live-1': live}
+        paper_tab, live_tab = st.tabs(['공유 모의계좌', app.account_settings_label('live-1', live)],
+                                      key='account_settings_tab', on_change='rerun')
+        if paper_tab.open:
+            with paper_tab:
+                app.account_form('paper-shared', paper, records)
+        if live_tab.open:
+            with live_tab:
+                app.match_live_panel(paper, records, 'target_', target='live-1')
+
+    ui = AppTest.from_function(page).run()
+    assert not ui.exception
+    button = ui.button(key='match_open')
+    assert all(text in button.help for text in ('실계좌 1', '분할 1회 매수 금액', '종목당 최대'))
+    button.click().run()
+    assert not ui.exception
+    assert ui.button(key='target_match_on').label == '맞춤 설정 저장'
+    assert not any(button.key == 'match_open' for button in ui.button)

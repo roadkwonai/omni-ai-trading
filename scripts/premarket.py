@@ -34,7 +34,7 @@ STRATEGY = [
     '상승 출발 시: 상승 추격 대신 최신 호가·스프레드와 완료 분봉을 확인하고 기존 진입 조건이 맞는 후보만 검토합니다.',
     '하락 출발 시: 보유 종목의 기존 손절을 우선 점검하고 인버스·관망 대안을 비교하며 역방향 중복 보유 제한을 따릅니다.',
     '혼조·자료 부족 시: 방향을 단정하지 않고 대기하며 기존 수급·거래량·진입 확인 조건을 따릅니다.',
-    '미국 선물과 NXT 호가는 기준 시각 미확인으로 방향 판단에서 제외합니다. 공시도 접수 시각 미확인으로 야간 발생이라 단정하지 않습니다.',
+    '공시는 접수 시각이 없는 경우 야간 발생으로 분류하지 않습니다.',
 ]
 
 
@@ -455,30 +455,40 @@ def _dart(now, codes, key, previous):
 
 
 def _nxt_quotes(now, codes):
-    if now.weekday() >= 5 or not '08:00' <= now.strftime('%H:%M') < '08:50':
-        return _section('NH NXT 조회', now, [], 'unavailable', note='프리마켓 시간 밖')
-    try:
-        from src.config.loader import load_agent_config
-        from src.tools.mcp import MCPServerAdapter
-        from nxt_virtual import quote
-        reader = MCPServerAdapter('nhplug_readonly', load_agent_config().mcp_servers['nhplug_readonly'])
-        rows = []
-        for code in codes:
-            try:
-                data = quote(reader, code, 'NXT')
-                if data:
-                    rows.append({'code': code, 'price': data.get('stck_prpr'), 'bid': data.get('bidp'),
-                                 'ask': data.get('askp'), 'quote_time': data.get('hoga_bsop_hour')})
-            except Exception:
-                continue
-        return _section('NH NXT 조회', now, rows, 'unknown' if rows else 'unavailable',
-                        note='호가 날짜·진행 여부 미검증: 참고만 가능')
-    except Exception:
-        return _section('NH NXT 조회', now, [], 'error', error='조회 연결 실패')
+    import nxt_quotes_ws
+    result = nxt_quotes_ws.collect(codes, now)
+    return {'source': nxt_quotes_ws.SOURCE, 'observed_at': now.isoformat(), **result}
 
 
 def _nxt_snapshot(now, codes, previous):
-    return _kept_pre_market(now, previous) or _nxt_quotes(now, codes)
+    from nxt_quotes_ws import SOURCE, is_premarket, requested_symbols
+
+    previous = previous if isinstance(previous, dict) else {}
+    last_valid = previous if previous.get('data') else previous.get('last_valid')
+    if kept := _kept_pre_market(now, last_valid):
+        if kept.get('source') == SOURCE:
+            kept['note'] = '프리마켓 종료 · 마지막 장전 호가 관측'
+            kept['status'] = 'closed'
+        return kept
+    if (is_premarket(now) and previous.get('source') == SOURCE
+            and previous.get('symbols') == requested_symbols(codes)):
+        try:
+            at = datetime.fromisoformat(previous['observed_at'])
+            if at.tzinfo and is_premarket(at.astimezone(KST)) and timedelta(0) <= now - at < timedelta(minutes=2):
+                return previous
+        except (KeyError, TypeError, ValueError):
+            pass
+    snapshot = _nxt_quotes(now, codes)
+    if (is_premarket(now) and not snapshot.get('data') and isinstance(last_valid, dict)
+            and last_valid.get('source') == SOURCE and last_valid.get('symbols') == snapshot.get('symbols')):
+        try:
+            at = datetime.fromisoformat(last_valid['observed_at'])
+            at = at.astimezone(KST) if at.tzinfo else None
+            if at and at.date() == now.date() and at <= now and is_premarket(at):
+                snapshot = {**snapshot, 'last_valid': last_valid}
+        except (KeyError, TypeError, ValueError):
+            pass
+    return snapshot
 
 
 def _closed_session(market, day):
@@ -536,6 +546,37 @@ def _night_section(now, night):
     return _section('TradingView', now, night, 'unavailable', note='야간 세션 자료 없음 또는 주간 세션 값(현재가 아님)')
 
 
+FUTURES_TICKERS = frozenset(('NQ=F', 'ES=F', 'GC=F', 'CL=F'))
+FUTURES_SOURCE = 'Yahoo Finance 5분봉'
+
+
+def _fresh_futures(now, markets):
+    rows = {}
+    for name, row in markets.items():
+        try:
+            at = datetime.fromisoformat(row['as_of'])
+            price, previous = row['price'], row['previous_close']
+            if (row['ticker'] in FUTURES_TICKERS and at.tzinfo and
+                    timedelta(0) <= now - at <= BRIEF_MAX_AGE and
+                    all(type(value) in (int, float) and math.isfinite(value) and value > 0
+                        for value in (price, previous))):
+                rows[name] = {'ticker': row['ticker'], 'price': price, 'previous_close': previous,
+                              'change_pct': round((price / previous - 1) * 100, 2),
+                              'as_of': at.astimezone(KST).isoformat(timespec='minutes')}
+        except (KeyError, TypeError, ValueError):
+            continue
+    return rows
+
+
+def _futures_section(now, market):
+    data = market.get('global_intraday')
+    markets = data.get('markets') if isinstance(data, dict) else None
+    rows = _fresh_futures(now, markets) if isinstance(markets, dict) else {}
+    status = 'delayed' if {row['ticker'] for row in rows.values()} == FUTURES_TICKERS else 'partial' if rows else 'unavailable'
+    return _section(FUTURES_SOURCE, now, rows, status,
+                    note='제공처 직전 종가 대비. 지연 5분봉 기준이며 월물과 공식 정산가는 미확인입니다.')
+
+
 def collect(now=None, root=None):
     import market_context
     import nxt_virtual
@@ -564,12 +605,7 @@ def collect(now=None, root=None):
     except Exception:
         market = {}
         sections['market'] = _section('네이버 금융·Yahoo Finance', now, {}, 'error', error='시황 조회 실패')
-    try:
-        futures = nxt_virtual.futures()
-        sections['futures'] = _section('Yahoo Finance', now, futures, 'unknown' if futures else 'unavailable',
-                                        note='거래 시각·지연 및 비교 기준 미확인, 실시간으로 사용 불가')
-    except Exception:
-        sections['futures'] = _section('Yahoo Finance', now, {}, 'error', error='선물 조회 실패')
+    sections['futures'] = _futures_section(now, market)
     try:
         sections['night_futures'] = _night_section(now, nxt_virtual.night_futures(now))
     except Exception:
@@ -896,9 +932,13 @@ def report_md(brief, now=None):
             for name, item in found.items()] or ['| 자료 없음 | — | — | — |']
     futures = get('futures').get('data') if isinstance(get('futures').get('data'), dict) else {}
     if futures:
-        out += ['', '지수 선물(Yahoo, 거래 시각·비교 기준 미확인 — 참고만, 현재가 아님): ' +
-                ', '.join(f"{name} {_n(item.get('price'))} ({_n(item.get('pct'), '+.2f', '%')})"
-                          for name, item in futures.items() if isinstance(item, dict))]
+        status = get('futures').get('status')
+        basis = '지연 5분봉 · 제공처 직전 종가 대비' if status in ('delayed', 'partial') else '비교 기준 미확인'
+        out += ['', f'해외 선물(Yahoo) · {basis}', '',
+                '| 상품 | 가격 | 비교값 | 등락 | 기준 시각 (KST) |', '|---|---:|---:|---:|---|']
+        out += [f"| {_cell(name)} | {_n(item.get('price'))} | {_n(item.get('previous_close', item.get('previous')))} | "
+                f"{_n(item.get('change_pct', item.get('pct')), '+.2f', '%')} | {_hm(item.get('as_of'), '%m/%d %H:%M')} |"
+                for name, item in futures.items() if isinstance(item, dict)]
     night = get('night_futures')
     data = night.get('data') if isinstance(night.get('data'), dict) else {}
     if data.get('traded_at'):
@@ -955,8 +995,12 @@ def report_md(brief, now=None):
                 for row in filings[:20] if str(row.get('link', '')).startswith('https://')]
     quotes = [row for row in get('nxt_quotes').get('data') or [] if isinstance(row, dict)]
     if quotes:
-        out += ['', 'NXT 장전 호가(날짜·진행 여부 미검증): ' + ', '.join(
-            f"{row.get('code')} {_n(row.get('price'), ',.0f')} (매수 {_n(row.get('bid'), ',.0f')}/매도 {_n(row.get('ask'), ',.0f')})" for row in quotes)]
+        out += ['', 'NXT 장전 호가 (KST)', '',
+                '| 종목 | 매수호가 | 매도호가 | 호가 시각 | 수신 시각 |',
+                '|---|---:|---:|---|---|']
+        out += [f"| {row.get('code')} | {_n(row.get('bid'), ',.0f')} | {_n(row.get('ask'), ',.0f')} | "
+                f"{_hm(row.get('as_of'), '%m/%d %H:%M:%S')} | {_hm(row.get('received_at'), '%m/%d %H:%M:%S')} |"
+                for row in quotes]
     out += ['', T.WRITE, '']
 
     out += [f'## {next(heading)}', '', '브리프의 규칙 기반 조건(참고, 주문 지시 아님):', '']

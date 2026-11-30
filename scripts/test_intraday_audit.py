@@ -52,6 +52,7 @@ def _nhplug(tmp_path):
 
 def test_collect_reports_facts_and_keys(tmp_path):
     nhplug = _nhplug(tmp_path)
+    (nhplug / 'shared-etf-paper' / 'movers.json').write_text(json.dumps({'rows': {'090710': {'name': '휴림로봇'}}}))
     facts = audit.collect(nhplug, NOW, since=datetime(2026, 11, 17, 10, 0, tzinfo=KST), run=_launchctl, holidays=frozenset())
     shared = facts['ledgers']['shared-etf-paper']
     assert shared['fills'] == {'BUY': {'count': 1, 'qty': 3}}  # yesterday's fill is not today's
@@ -60,6 +61,7 @@ def test_collect_reports_facts_and_keys(tmp_path):
     assert shared['long_gaps'] == [{'after': '09:11:00', 'minutes': 9.0}, {'after': '09:20:00', 'minutes': 59.5}]
     assert shared['entry_blocks'] == {'volume_not_rising': 1}  # only the --since window
     assert shared['strength_blocks'] == {'090710': {'careful_reentry_chase': 1}, '005930': {'jev_below_min': 1}}
+    assert shared['strength_block_labels']['090710'] == '휴림로봇 (090710)'
     assert shared['jev_busy'] == 1 and shared['errors'] == {'v2_error': 1}
     assert shared['oversold']['oversold_signal']['premarket_audit'] == {'included_in_recorded_input': 1}
     # vibe's intraday book, quote snapshots, event pipeline and replay are retired (user 2026-11-17): not read, no keys
@@ -632,3 +634,125 @@ def test_the_cli_check_reaches_the_findings_and_its_absence_resolves_nothing(tmp
     assert 'cli.failed:live-status' in {f['key'] for f in facts['findings']}
     later = audit.collect(nhplug, NOW.replace(minute=40), run=_launchctl, holidays=frozenset())  # not asked
     assert 'cli.failed:live-status' not in {i['key'] for i in later['incidents'].get('resolved', [])}
+
+
+def test_premarket_reports_dated_brief_and_recorded_fields(tmp_path):
+    nhplug = _nhplug(tmp_path)
+    shared = nhplug / 'shared-etf-paper'
+    (shared / 'premarket-brief.json').write_text(json.dumps({
+        'time': '2026-11-17T08:30:00+09:00', 'trading_day': '2026-11-17',
+        'sections': {'futures': {'status': 'partial', 'data': {'나스닥100 선물': {}}},
+                     'nxt_quotes': {'status': 'unknown', 'data': [{'code': '005930'}]},
+                     'nxt_premarket': {'status': 'unavailable', 'data': []}}}))
+    with sqlite3.connect(shared / 'market-research.sqlite3') as db:
+        db.execute('CREATE TABLE model_inputs (time TEXT, engine TEXT, question TEXT, inputs TEXT)')
+        values = [
+            ('2026-11-17T09:10:00+09:00', 'jev', 'candidate', {'state': {'premarket_context': {
+                'as_of': '2026-11-17T08:30:00+09:00', 'futures': {'rows': {'NQ': {}}}, 'nxt_quotes': {'rows': []}}}}),
+            ('2026-11-17T09:11:00+09:00', 'jev', 'candidate', {'state': {'premarket_context': {
+                'as_of': '2026-11-16T08:30:00+09:00', 'nxt_premarket': {'rows': [{'code': '005930'}]}}}}),
+            ('2026-11-17T09:12:00+09:00', 'jev', 'holding', {'state': {}}),
+            ('2026-11-18T09:12:00+09:00', 'jev', 'candidate', {'state': {'premarket_context': {
+                'as_of': '2026-11-18T08:30:00+09:00', 'nxt_quotes': {'rows': [{'code': '000660'}]}}}}),
+        ]
+        db.executemany('INSERT INTO model_inputs VALUES (?, ?, ?, ?)',
+                       [(t, e, q, json.dumps(i)) for t, e, q, i in values])
+        db.execute('INSERT INTO model_inputs VALUES (?, ?, ?, ?)',
+                   ('2026-11-17T09:13:00+09:00', 'jev', 'candidate', '{'))
+    result = audit.premarket(nhplug, '2026-11-17')
+    assert result['brief_data']['futures'] == {'status': 'partial', 'count': 1}
+    assert result['brief_data']['nxt_quotes'] == {'status': 'unknown', 'count': 1}
+    assert result['brief_data']['nxt_premarket'] == {'status': 'unavailable', 'count': 0}
+    assert result['recorded_premarket']['jev.candidate'] == {
+        'dated': 1, 'other_day': 1, 'undated': 0, 'without': 0, 'unreadable': 1,
+        'futures': 1, 'nxt_quotes': 0, 'nxt_premarket': 0}
+    assert result['recorded_premarket']['jev.holding']['without'] == 1
+
+
+def test_premarket_missing_db_or_other_day_brief_is_unavailable(tmp_path):
+    shared = tmp_path / 'shared-etf-paper'
+    shared.mkdir()
+    (shared / 'premarket-brief.json').write_text(json.dumps({
+        'time': '2026-11-16T08:30:00+09:00', 'trading_day': '2026-11-16',
+        'sections': {'futures': {'status': 'delayed', 'data': {'NQ': {}}}}}))
+    result = audit.premarket(tmp_path, '2026-11-17')
+    assert result['brief_data'] is None
+    assert result['recorded_premarket'] is None
+
+
+def test_premarket_survives_malformed_stored_brief_and_classifies_invalid_inputs(tmp_path):
+    shared = tmp_path / 'shared-etf-paper'
+    shared.mkdir()
+    (shared / 'premarket-brief.json').write_text(json.dumps({
+        'time': '2026-11-17T08:30:00+09:00', 'trading_day': '2026-11-17',
+        'sections': {'futures': 'invalid', 'nxt_quotes': []}}))
+    with sqlite3.connect(shared / 'market-research.sqlite3') as db:
+        db.execute('CREATE TABLE model_inputs (time TEXT, engine TEXT, question TEXT, inputs TEXT)')
+        values = [
+            {'state': {'premarket_context': {'as_of': '2026-11-17T08:30:00', 'futures': {'rows': {'NQ': {}}}}}},
+            {'state': {'premarket_context': {'as_of': '2026-11-17T08:30:00+09:00', 'futures': {'rows': 'bad'}}}},
+            {'state': []},
+        ]
+        db.executemany('INSERT INTO model_inputs VALUES (?, ?, ?, ?)',
+                       [('2026-11-17T09:10:00+09:00', 'jev', 'candidate', json.dumps(v)) for v in values])
+    result = audit.premarket(tmp_path, '2026-11-17')
+    assert result['brief_data']['futures'] is None
+    assert result['brief_sections']['futures'] is None
+    counts = result['recorded_premarket']['jev.candidate']
+    assert counts['undated'] == 1
+    assert counts['dated'] == 1
+    assert counts['futures'] == 0
+    assert counts['unreadable'] == 1
+
+
+def test_premarket_handles_nonobject_brief(tmp_path):
+    shared = tmp_path / 'shared-etf-paper'
+    shared.mkdir()
+    (shared / 'premarket-brief.json').write_text('["malformed"]')
+    result = audit.premarket(tmp_path, '2026-11-17')
+    assert result['brief_time'] is None
+    assert result['brief_data'] is None
+
+
+def test_premarket_brief_without_timezone_does_not_claim_day_match(tmp_path):
+    shared = tmp_path / 'shared-etf-paper'
+    shared.mkdir()
+    (shared / 'premarket-brief.json').write_text(json.dumps({
+        'time': '2026-11-17T08:30:00', 'trading_day': '2026-11-17',
+        'sections': {'futures': {'status': 'delayed', 'data': {'NQ': {}}}}}))
+    assert audit.premarket(tmp_path, '2026-11-17')['brief_data'] is None
+
+
+def test_premarket_audit_reports_aware_source_time_range(tmp_path):
+    shared = tmp_path / 'shared-etf-paper'
+    shared.mkdir()
+    (shared / 'premarket-brief.json').write_text(json.dumps({
+        'time': '2026-11-17T08:40:00+09:00', 'trading_day': '2026-11-17',
+        'sections': {'futures': {'status': 'partial', 'observed_at': '2026-11-17T08:40:00+09:00',
+                    'data': {'NQ': {'as_of': '2026-11-17T08:30:00+09:00'},
+                             'ES': {'as_of': '2026-11-16T23:31:00+00:00'},
+                             'bad': {'as_of': '2026-11-17T08:32:00'}}},
+                     'nxt_quotes': {'status': 'partial', 'data': [
+                         {'as_of': '2026-11-17T08:39:31+09:00'},
+                         {'as_of': '2026-11-17T08:39:38+09:00'}]}}}))
+    data = audit.premarket(tmp_path, '2026-11-17')['brief_data']
+    assert data['futures']['observed_at'] == '2026-11-17T08:40:00+09:00'
+    assert data['futures']['as_of_min'] == '2026-11-17T08:30:00+09:00'
+    assert data['futures']['as_of_max'] == '2026-11-17T08:31:00+09:00'
+    assert data['nxt_quotes']['as_of_min'] == '2026-11-17T08:39:31+09:00'
+    assert data['nxt_quotes']['as_of_max'] == '2026-11-17T08:39:38+09:00'
+
+
+def test_nh_audit_counts_local_deferral_separately_from_provider_rejection(tmp_path):
+    nhplug = _nhplug(tmp_path)
+    with sqlite3.connect(nhplug / 'api-calls.sqlite3') as db:
+        db.executescript("""
+            CREATE TABLE failures (time TEXT, caller TEXT, detail TEXT);
+            CREATE TABLE nh_budget_diagnostics (time TEXT, caller TEXT, outcome TEXT);
+        """)
+        db.execute('INSERT INTO failures VALUES (?,?,?)', (f'{DAY}10:20:00+09:00', 'market_movers', 'IGW42902'))
+        db.execute('INSERT INTO nh_budget_diagnostics VALUES (?,?,?)',
+                   (f'{DAY}10:20:00.250+09:00', 'dashboard', 'NHReadBudgetDeferred'))
+    now = datetime.fromisoformat(f'{DAY}10:20:01+09:00')
+    assert audit.nh_limits(nhplug, now, None) == {
+        'market_movers': {'IGW42902': 1}, 'dashboard': {'local_read_deferred': 1}}

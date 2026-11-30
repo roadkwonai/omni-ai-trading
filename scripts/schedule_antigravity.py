@@ -91,7 +91,7 @@ def response(stdout, stderr=''):
 def test_model(profile, binary, prompt, work, timeout=60):
     try:
         out = subprocess.run(command(binary, profile['model'], work), input=input_text(prompt), capture_output=True,
-                             text=True, cwd=str(work), env=env(profile), timeout=timeout)
+                             text=True, cwd=str(work), env=env(profile), timeout=timeout, encoding='utf-8')
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError('Antigravity 모델 검증에 실패했습니다.') from exc
     return response(out.stdout, out.stderr) if out.returncode == 0 else (None, None)

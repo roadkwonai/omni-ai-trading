@@ -146,6 +146,12 @@ def nh_limits(nhplug, now, since):
     out = {}
     for caller, code, n in rows:
         out.setdefault(caller, {})[code] = n
+    deferred = _query(Path(nhplug) / 'api-calls.sqlite3',
+                      "SELECT caller, COUNT(*) FROM nh_budget_diagnostics WHERE time >= ? AND time <= ? "
+                      "AND outcome = 'NHReadBudgetDeferred' GROUP BY caller",
+                      (start, now.isoformat(timespec='milliseconds')))
+    for caller, n in deferred or ():
+        out.setdefault(caller, {})['local_read_deferred'] = n
     return out
 
 
@@ -256,6 +262,9 @@ def ledger(root, day, since):
                                   if e.get('event') in ('v2_entry_gate', 'v2_execution_gate') and e.get('permitted') is False
                                   ).most_common()),
         strength_blocks={symbol: dict(reasons) for symbol, reasons in strength_blocks.items()},
+        strength_block_names={e['symbol']: e['symbol_name'] for e in window
+                              if e.get('event') == 'strength_priority_review' and isinstance(e.get('symbol'), str)
+                              and isinstance(e.get('symbol_name'), str) and e['symbol_name'].strip()},
         repeat_blocks=repeat_blocks(window),
         pick_cooldowns=sum(e.get('event') == 'pick_cooldown' for e in window),
         errors=dict(Counter(e.get('event') for e in window if 'error' in str(e.get('event'))).most_common()),
@@ -276,24 +285,94 @@ def ledger(root, day, since):
 
 def premarket(nhplug, day):
     shared = Path(nhplug) / 'shared-etf-paper'
-    brief = _json(shared / 'premarket-brief.json') or {}
+    brief = _json(shared / 'premarket-brief.json')
+    brief = brief if isinstance(brief, dict) else {}
+    sections = brief.get('sections')
+    sections = sections if isinstance(sections, dict) else {}
     detail = shared / 'reviews' / f'premarket-{day}.md'
     rows = _query(shared / 'market-research.sqlite3',
-                  'SELECT engine, question, inputs FROM model_inputs WHERE time >= ?', (day,))
+                  'SELECT engine, question, inputs FROM model_inputs WHERE time >= ? AND time < ?',
+                  (day, (datetime.fromisoformat(day) + timedelta(days=1)).date().isoformat()))
     received = Counter()
+    fields = ('futures', 'nxt_quotes', 'nxt_premarket')
+    recorded = {}
     for engine, question, inputs in rows or ():
         try:
             data = json.loads(inputs)
-            context = data.get('state' if engine == 'jev' else 'context') or {}
+            context = data.get('state' if engine == 'jev' else 'context')
+            if context is None:
+                context = {}
+            if not isinstance(context, dict):
+                raise ValueError('invalid model context')
             has = isinstance(context.get('premarket_context'), dict)
-        except (ValueError, AttributeError):
+        except (ValueError, TypeError, AttributeError):
             has = None
-        received[(f'{engine}.{question}', {True: 'with', False: 'without', None: 'unreadable'}[has])] += 1
+        name = f'{engine}.{question}'
+        received[(name, {True: 'with', False: 'without', None: 'unreadable'}[has])] += 1
+        counts = recorded.setdefault(name, dict.fromkeys(('dated', 'other_day', 'undated', 'without', 'unreadable', *fields), 0))
+        if has is None:
+            counts['unreadable'] += 1
+        elif not has:
+            counts['without'] += 1
+        else:
+            snapshot = context['premarket_context']
+            try:
+                at = datetime.fromisoformat(snapshot.get('as_of'))
+                if at.tzinfo is None:
+                    at = None
+            except (TypeError, ValueError):
+                at = None
+            if at is None:
+                counts['undated'] += 1
+            elif at.astimezone(KST).date().isoformat() != day:
+                counts['other_day'] += 1
+            else:
+                counts['dated'] += 1
+                for field in fields:
+                    item = snapshot.get(field)
+                    rows_data = item.get('rows') if isinstance(item, dict) else None
+                    if isinstance(rows_data, (dict, list)) and rows_data:
+                        counts[field] += 1
     by_question = {}
     for (name, state), n in received.items():
         by_question.setdefault(name, {})[state] = n
-    return {'brief_time': brief.get('time'), 'brief_trading_day': brief.get('trading_day'),
-            'brief_sections': {k: (v or {}).get('status') for k, v in (brief.get('sections') or {}).items()},
+    brief_data = None
+    try:
+        brief_time = datetime.fromisoformat(brief.get('time'))
+        if brief_time.tzinfo is None:
+            brief_time = None
+    except (TypeError, ValueError):
+        brief_time = None
+    if (brief.get('trading_day') == day and brief_time and
+            brief_time.astimezone(KST).date().isoformat() == day):
+        brief_data = {}
+        for field in fields:
+            section = sections.get(field)
+            if not isinstance(section, dict):
+                brief_data[field] = None
+                continue
+            data = section.get('data')
+            brief_data[field] = {'status': section.get('status'),
+                                 'count': len(data) if isinstance(data, (dict, list)) else None}
+            if section.get('observed_at') is not None:
+                brief_data[field]['observed_at'] = section['observed_at']
+            values = data.values() if isinstance(data, dict) else data if isinstance(data, list) else ()
+            times = []
+            for value in values:
+                if not isinstance(value, dict):
+                    continue
+                try:
+                    stamp = datetime.fromisoformat(value.get('as_of'))
+                    if stamp.tzinfo:
+                        times.append(stamp.astimezone(KST))
+                except (TypeError, ValueError):
+                    continue
+            if times:
+                brief_data[field]['as_of_min'] = min(times).isoformat()
+                brief_data[field]['as_of_max'] = max(times).isoformat()
+    return {'brief_data': brief_data, 'recorded_premarket': recorded if rows is not None else None,
+            'brief_time': brief.get('time'), 'brief_trading_day': brief.get('trading_day'),
+            'brief_sections': {k: v.get('status') if isinstance(v, dict) else None for k, v in sections.items()},
             'detail_report': detail.name if detail.exists() else None,
             'detail_written': datetime.fromtimestamp(detail.stat().st_mtime, KST).isoformat() if detail.exists() else None,
             'model_inputs': by_question if rows is not None else None}
@@ -693,6 +772,14 @@ def collect(nhplug=NHPLUG, now=None, since=None, run=subprocess.run, holidays=No
              'sources': sources(Path(nhplug) / 'shared-etf-paper'), 'nh_limits': nh_limits(nhplug, now, since),
              'zero_totals': zero_totals(nhplug, now, since), 'api_load': api_load.findings(api_load.collect(nhplug, now)),
              'cli': cli(nhplug, now) if cli else None}  # None = the omni CLI was not asked
+    from stock_names import load as load_stock_names
+
+    names = load_stock_names(nhplug)
+    for row in facts['ledgers'].values():
+        recorded = row.pop('strength_block_names', {})
+        row['strength_block_labels'] = {
+            code: f'{recorded.get(code) or names.get(code) or "종목명 미확인"} ({code})' for code in row.get('strength_blocks', {})
+        }
     reviews = Path(nhplug) / 'shared-etf-paper' / 'reviews'
     facts['checks'] = checks(reviews, checks_file)
     skipped = set()

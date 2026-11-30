@@ -416,3 +416,47 @@ def test_totals_stay_unknown_when_no_account_knows_the_value(tmp_path):
     for name in ('실계좌 합계', '전체 합계'):
         total = rows[name]
         assert (total['총자산'], total['오늘 변동'], total['평가손익'], total['매입']) == (990_000, None, None, None), name
+
+
+def test_balance_section_refreshes_and_discloses_partial_totals(tmp_path):
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_string(f"""
+from datetime import datetime, timedelta
+from pathlib import Path
+from live_fills import KST, record_balance
+from overview import balance_section
+import streamlit as st
+
+root = Path({str(tmp_path)!r})
+now = datetime.now(KST)
+items = [dict(key=f'live-{{i}}', label=f'실계좌 {{i}}', kind='실계좌') for i in (1, 2)]
+if not (root / 'live-balance-live-2.jsonl').exists():
+    record_balance(root, 'live-2', {{'Output_0': {{'tot_aet_amt': 500_070}}}}, now - timedelta(days=3))
+
+def refresh(force):
+    st.session_state['force'] = force
+    record_balance(root, 'live-1', {{'Output_0': {{'tot_aet_amt': 5_042_616}}}}, now, every=0)
+    return {{'live-2': '잔고 조회 실패'}}
+
+balance_section(items, root, now.date().isoformat(), refresh)
+""").run()
+    assert not at.exception
+    assert at.session_state['force'] is False
+    assert at.dataframe[0].value.loc[2, '총자산'] == '5,542,686원'
+    assert at.dataframe[0].value.loc[2, '기준'] == '이전 잔고 포함'
+    assert any('실계좌 2 · 잔고 조회 실패' in warning.value for warning in at.warning)
+    at.button(key='overview_live_balance').click().run()
+    assert not at.exception
+    assert at.session_state['force'] is True
+
+
+def test_balance_labels_use_seoul_date_for_utc_snapshots(tmp_path):
+    (tmp_path / 'live-balance-live-1.jsonl').write_text(
+        '{"time":"2026-11-29T16:30:00+00:00","total_assets":100}\n'
+    )
+    rows = overview.balance_overview(
+        [{'key': 'live-1', 'label': '실계좌 1', 'kind': '실계좌'}], tmp_path, '2026-11-30'
+    )
+    assert rows[0]['기준'] == '01:30'
+    assert rows[0]['오늘 변동'] == 0

@@ -542,6 +542,7 @@ def system(day):
     return {'trading_day': facts.get('trading_day'), 'health': facts.get('health'), 'entry_gates': facts.get('entry_gates'),
             'guard': facts.get('guard'), 'restriction_blocks': facts.get('restriction_blocks'), 'errors': dict(errors),
             'by_entry_route': facts.get('by_entry_route'), 'by_exit': facts.get('by_exit'),
+            'selection_replay': facts.get('selection_replay'),
             'daily_review_lessons': facts.get('daily_review_lessons'),
             'improvement_report': improvement_report(day)}
 

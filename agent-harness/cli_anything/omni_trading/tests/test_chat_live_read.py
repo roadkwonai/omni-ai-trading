@@ -19,7 +19,7 @@ def test_private_summary_uses_broker_values_and_seoul_time(home, monkeypatch):
     import nh_live_broker
     configured(home, monkeypatch)
     response = {'_pagination_complete': True, 'Output_0': {'tot_aet_amt': 1_000_000, 'orr_pbl_amt1': 50_000,
-                'act_no': '11122233344'}, 'Output_1': [{'iem_cd': '005930', 'iem_nm': '삼성전자', 'rsdl_qty': 2,
+                'act_no': '11122233344', 'tot_byn_amt': 130_000}, 'Output_1': [{'iem_cd': '005930', 'iem_nm': '삼성전자', 'rsdl_qty': 2,
                 'now_pr': 70_000, 'eal_pls_amt': 500, 'act_no': '11122233344'}]}
     monkeypatch.setattr(nh_live_broker, 'read_linked_balance', lambda *args: (response, datetime(2026, 11, 27, 1, tzinfo=timezone.utc)))
     result = view.read_live('live-1')
@@ -27,6 +27,12 @@ def test_private_summary_uses_broker_values_and_seoul_time(home, monkeypatch):
     assert '총자산 1,000,000원' in result and '주문가능금액 50,000원' in result
     assert '삼성전자 (005930) · 2주' in result and '평가손익 +500원' in result
     assert '11122233344' not in result
+    from live_fills import balance_file, balance_snapshots
+    path = balance_file(home, 'live-1')
+    latest, _ = balance_snapshots(path, '2026-11-27')
+    assert latest['total_assets'] == 1_000_000
+    assert '11122233344' not in path.read_text()
+
 
 
 def test_account_validation_precedes_broker_access(home, monkeypatch):

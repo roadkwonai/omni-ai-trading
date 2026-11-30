@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import sqlite3
 from datetime import datetime
@@ -34,12 +33,15 @@ REASONS = frozenset(('careful_reentry_chase', 'careful_reentry_weak', 'careful_r
 
 
 STRENGTH_WHYS = {'no_strength_candidate', 'strength_weak_tape', 'strength_change_out_of_range', 'trend_not_rising', 'reentry_below_last_exit',
-                 'one_share_over_buy', 'pick_cooldown', 'not_in_movers', 'held', 'jev_below_min', 'bars_missing', 'picked'}
+                 'one_share_over_buy', 'pick_cooldown', 'strength_recheck_wait_new_bar', 'not_in_movers', 'held', 'jev_below_min', 'bars_missing', 'picked'}
 
 
 EVENT_TYPES.update(('split_review', 'strength_entry_review_trial', 'entry_market_check',
-                    'ipo_open_observation', 'strength_priority_review'))
-REASONS |= frozenset(('add_data_invalid', 'add_rebound_missing', 'add_history_unavailable', 'add_interval',
+                    'ipo_open_observation', 'strength_priority_review', 'blocked_entry_quote',
+                    'strength_volume_observation', 'strength_volume_outcome',
+                    'early_trim_decision', 'post_stop_reentry_check', 'post_stop_reentry_pre_submit',
+                    'profit_ladder_evidence', 'early_pullback_check'))
+REASONS |= frozenset(('strength_recheck_wait_new_bar', 'strength_recheck_bars_unavailable', 'add_data_invalid', 'add_rebound_missing', 'add_history_unavailable', 'add_interval',
                       'add_price_not_reached', 'add_trend_eligible', 'add_dip_eligible', 'add_take_profit_priority',
                       'add_profile_blocked', 'add_step_disabled', 'add_queued', 'add_other_holding_queued',
                       'add_not_selected', 'add_projected_exit', 'manual_amount_below_one_share',
@@ -95,6 +97,60 @@ def sanitize(event):
         for key in ('offer_price', 'price'):
             if type(event.get(key)) in (int, float) and 0 < event[key] < 1e9:
                 result[key] = event[key]
+    if event['event'] in ('strength_volume_observation', 'strength_volume_outcome'):
+        from market_tone import valid_observation
+        for key in ('observed_at', 'quote_time', 'bar_end'):
+            if stamp := valid_observation(event.get(key), timestamp):
+                result[key] = stamp
+        for key in ('ask', 'ask_qty', 'close', 'bar_low', 'return_pct', 'max_drawdown_pct'):
+            value = event.get(key)
+            if type(value) in (int, float) and (-100 if key.endswith('_pct') else 0) <= value < 10**12:
+                result[key] = value
+        if event.get('horizon') in ('next', 5, 10, 20):
+            result['horizon'] = event['horizon']
+        if event.get('status') in ('observed', 'incomplete'):
+            result['status'] = event['status']
+        if event.get('drawdown_scope') == 'complete_bars_after_quote':
+            result['drawdown_scope'] = event['drawdown_scope']
+    if event['event'] == 'blocked_entry_quote':
+        from market_tone import valid_observation
+        for key in ('gate_time', 'quote_time_kst'):
+            if stamp := valid_observation(event.get(key), timestamp):
+                result[key] = stamp
+        for key in ('ask_price', 'ask_qty'):
+            if type(event.get(key)) is int and 0 <= event[key] < 10**12:
+                result[key] = event[key]
+        if type(event.get('quote_offset_seconds')) in (int, float) and abs(event['quote_offset_seconds']) < 86400:
+            result['quote_offset_seconds'] = event['quote_offset_seconds']
+        if event.get('quote_status') in ('observed', 'outside_window', 'unavailable'):
+            result['quote_status'] = event['quote_status']
+        if event.get('market') == 'KRX':
+            result['market'] = 'KRX'
+    if event['event'] in ('early_pullback_check', 'post_stop_reentry_check', 'post_stop_reentry_pre_submit'):
+        from market_tone import valid_observation
+
+        status, decision, reason = event.get('status'), event.get('decision'), event.get('reason')
+        if status in ('ready', 'wait', 'unknown', 'expired'):
+            result['status'] = status
+        if decision in ('allowed', 'blocked', 'unknown', 'out_of_scope'):
+            result['decision'] = decision
+        if isinstance(reason, str) and re.fullmatch(r'[a-z_]{1,48}', reason):
+            result['reason'] = reason
+        for key in ('first_seen', 'observed_at', 'pullback_at', 'trough_at', 'bar_at', 'market_at', 'exit_time'):
+            if stamp := valid_observation(event.get(key), timestamp):
+                result[key] = stamp
+        for key in ('first_price', 'pullback_low', 'trigger_price', 'ask', 'observed_price', 'last_exit_price'):
+            value = event.get(key)
+            if type(value) in (int, float) and 0 < value < 10**12:
+                result[key] = value
+        clock = event.get('quote_time_kst')
+        if isinstance(clock, str) and re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d', clock):
+            result['quote_time_kst'] = clock
+        fraction = event.get('size_fraction')
+        if type(fraction) in (int, float) and 0 < fraction <= 1:
+            result['size_fraction'] = fraction
+        if event.get('stop_reason') in ('stop_loss', 'trailing_stop'):
+            result['stop_reason'] = event['stop_reason']
     if (event['event'] in ('market_context', 'decision') and
             event.get('observation_only_symbols') == ['114800']):
         result['observation_only_symbols'] = ['114800']

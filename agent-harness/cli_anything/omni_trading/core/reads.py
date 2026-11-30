@@ -139,7 +139,7 @@ def balance(nh, engine=None, account=None):
     if engine or account:
         found = [i for i in found if (engine is None or i['engine_key'] == engine)
                  and (account is None or i['account_key'] == account)]
-    rows = overview.balance_overview(found, nh, today(), overview.principals_of(saved), include_observed_at=True)
+    rows = overview.balance_overview(found, nh, today(), overview.principals_of(saved), include_observed_at=True, flow_records=saved)
     for item, row in zip(found, rows):
         row.update(account_key=item['account_key'], account_type=item['account_type'], engine=item['engine_key'],
                    observed_at=seoul(row['observed_at']))

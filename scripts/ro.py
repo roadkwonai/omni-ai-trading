@@ -31,7 +31,8 @@ SCRIPTS = set('''longterm_report.py longterm_audit.py longterm_cases.py us_ideas
  oversold_outcomes.py oversold_research.py oversold_cases.py daily_improvement.py trading_journal.py journal_template.py
  premarket.py premarket_template.py report_quality.py preflight.py launchd_services.py nh_live_shadow.py etf_regime_observer.py market_movers.py
  jev_explain.py audit_incidents.py strategy_compare.py ipo_shadow.py fade_shadow.py api_load.py
- overnight_catalysts.py mirror_gap.py'''.split())
+ overnight_catalysts.py mirror_gap.py profit_ladder_replay.py profit_fade_replay.py adaptive_reentry_replay.py strength_entry_replay.py
+ strength_recovery_observer.py early_pullback_replay.py'''.split())
 NEEDS = {'market_movers.py': '--once', 'ipo_shadow.py': '--summary', 'fade_shadow.py': '--summary', 'overnight_catalysts.py': '--summary'}
 PATHS = ['agent', 'scripts', 'streamlit_namuh']
 

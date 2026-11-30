@@ -1,4 +1,8 @@
 """NH shared call budget (docs/nh-call-reduction-plan.md 3-1): one app key, eight processes, NH refuses past 5 a second."""
+import json
+
+import pytest
+
 from src.tools import nh_budget as B
 
 
@@ -42,14 +46,14 @@ def test_orders_never_wait_and_a_broken_budget_lets_the_call_through(tmp_path):
     assert take(tmp_path / 'missing-dir' / 'x' / 'budget.json', clock, 'market_movers') == 0
 
 
-def test_a_background_wait_is_capped_and_then_the_call_goes(tmp_path):
+def test_a_background_wait_is_capped_without_exceeding_reserved_capacity(tmp_path):
     path, clock = tmp_path / 'budget.json', Clock()
     for _ in range(2):
         take(path, clock, 'dashboard')
-    frozen = Clock()  # its sleep is a no-op: the slots never free up and the clock never reaches the cap
-    frozen.sleep = lambda seconds: None
-    assert take(path, frozen, 'dashboard') == 0  # bounded loop: it gives up waiting and lets the call go
-    assert len(__import__('json').loads(path.read_text())) == 3  # and it is counted
+    clock.sleep = lambda seconds: None
+    with pytest.raises(B.NHReadBudgetDeferred):
+        take(path, clock, 'dashboard')
+    assert len(json.loads(path.read_text())) == 2
 
 
 def test_the_tier_is_by_program_and_unknown_programs_are_background():
@@ -84,11 +88,14 @@ def test_the_same_account_query_starts_a_second_apart_across_programs(tmp_path):
     assert '11111111' not in text and '22222222' not in text      # account numbers are never written
 
 
-def test_a_queue_for_one_query_is_capped_and_an_order_never_joins_it(tmp_path):
+def test_a_queue_for_one_query_is_capped_and_an_order_never_joins_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(B, 'RATE', 10)
     path, clock = tmp_path / 'budget.json', Clock()
     clock.sleep = lambda seconds: clock.slept.append(seconds)     # everyone asks at the same moment
-    waits = [inquiry(path, clock, 'dashboard') for _ in range(4)]
-    assert waits[:3] == [0, B.SAME_GAP, round(2 * B.SAME_GAP, 3)] and max(clock.slept) <= B._same_deadline['low']
+    waits = [inquiry(path, clock, 'dashboard') for _ in range(3)]
+    with pytest.raises(B.NHReadBudgetDeferred):
+        inquiry(path, clock, 'dashboard')
+    assert waits == [0, B.SAME_GAP, round(2 * B.SAME_GAP, 3)] and max(clock.slept) <= B._same_deadline['low']
     assert inquiry(path, clock, 'nh_paper_isolated') <= B._same_deadline['high'] + 1.0  # the runner does not queue behind the dashboard
     order = {'operationId': 'krstockOrderCashSell', 'input': {'act_no': '11111111'}}
     before = len(clock.slept)
@@ -125,15 +132,19 @@ def test_the_same_query_gap_is_kept_after_a_wait_for_a_slot(tmp_path):
     assert started[1] - started[0] >= B.SAME_GAP
 
 
-def test_inquiry_diagnostics_show_a_capped_reservation_without_account_data(tmp_path):
+def test_inquiry_diagnostics_show_a_capped_reservation_without_account_data(tmp_path, monkeypatch):
+    monkeypatch.setattr(B, 'RATE', 10)
     path, clock = tmp_path / 'budget.json', Clock()
     clock.sleep = lambda seconds: None
     args = {'operationId': 'krstockInquiryBalance', 'input': {'act_no': '12345678'}}
-    for _ in range(4):
-        info = {}
+    for _ in range(3):
+        B.take('call_api', args, caller='dashboard', clock=clock, sleep=clock.sleep, path=path)
+    info = {}
+    with pytest.raises(B.NHReadBudgetDeferred):
         B.take('call_api', args, caller='dashboard', clock=clock, sleep=clock.sleep, path=path, diagnostic=info)
+    assert len(json.loads(path.read_text())) == 3
     assert info['same_cap_exceeded'] is True
     assert info['requested_wait'] > B._same_deadline['low']
     assert info['same_wait'] == 0
-    assert info['admitted_at'] == clock.now
+    assert 'admitted_at' not in info
     assert '12345678' not in str(info)

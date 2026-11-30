@@ -107,10 +107,10 @@ def run(now=None, source=SOURCE, root=RESEARCH, fetch_program=None, fetch_bars=N
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     bucket = now.replace(minute=now.minute // BUCKET_MINUTES * BUCKET_MINUTES, second=0, microsecond=0)
     path = folder / f'{bucket:%H%M}.json'
-    with (folder / '.lock').open('a') as lock:
+    with (folder / '.lock').open('a', encoding='utf-8') as lock:
         file_lock.lock(lock)
         if path.exists():
-            return json.loads(path.read_text())
+            return json.loads(path.read_text(encoding='utf-8'))
         result = {'status': 'ok', 'time': now.isoformat(), 'comparison': 'retrospective_download', 'path': str(path),
                   'decisions': [], 'captures': {}}
         try:

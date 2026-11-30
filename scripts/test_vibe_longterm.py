@@ -1017,3 +1017,134 @@ def test_the_days_asks_are_recorded_with_the_savings_decision(tmp_path, monkeypa
     L.dca(tmp_path, Read(), now)
     seen = json.loads(L.connect(tmp_path).execute("SELECT indicators FROM decisions WHERE kind='dca'").fetchone()[0])
     assert seen['asks'] and set(seen['asks'].values()) == {10_000} and seen['bought'] is True
+
+
+def test_dca_auto_wait_checks_only_selected_prices_before_buy_is_ready(tmp_path, monkeypatch):
+    now = decided(tmp_path, monkeypatch).replace(hour=10)
+    L.save_settings(tmp_path, {'execute': True, 'dca': {'actual': {
+        'on': True, 'mode': 'regular', 'amount_krw': 100_000, 'frequency': 'daily',
+        'time_mode': 'auto', 'pick_on': True, 'picks': ['NDX']}}})
+    state = L.read_state(tmp_path)
+    L.put_state(L.connect(tmp_path), plan={**state['plan'], 'indicators': {
+        **state['plan']['indicators'], 'krx_close': {'NDX': 9_000}}})
+
+    class OneMarketDown(Read):
+        def __init__(self):
+            super().__init__()
+            self.codes = []
+
+        def call_tool(self, tool, params):
+            self.codes.append(params['stock_code'])
+            if params['stock_code'] != L.code_of('NDX'):
+                return {'status': 'error', 'error': 'unavailable'}
+            return super().call_tool(tool, params)
+
+    read = OneMarketDown()
+    assert L.dca(tmp_path, read, now) == 'waiting'
+    assert read.codes == [L.code_of('NDX')]
+    assert L.read_state(tmp_path).get('dca:actual', {}).get('last_check') != now.date().isoformat()
+    assert L.dca(tmp_path, Read(), now.replace(hour=14, minute=20)) == 'dca_traded'
+
+
+def test_dca_auto_reuses_timing_quote_and_ignores_unselected_unheld_assets(tmp_path, monkeypatch):
+    now = decided(tmp_path, monkeypatch).replace(hour=10)
+    L.save_settings(tmp_path, {'execute': True, 'dca': {'actual': {
+        'on': True, 'mode': 'regular', 'amount_krw': 100_000, 'frequency': 'daily',
+        'time_mode': 'auto', 'pick_on': True, 'picks': ['NDX']}}})
+    state = L.read_state(tmp_path)
+    L.put_state(L.connect(tmp_path), plan={**state['plan'], 'indicators': {
+        **state['plan']['indicators'], 'krx_close': {'NDX': 10_000}}})
+
+    class ReadWithUnavailableAsset(Read):
+        def __init__(self):
+            super().__init__()
+            self.codes = []
+
+        def call_tool(self, tool, params):
+            self.codes.append(params['stock_code'])
+            if params['stock_code'] == L.code_of('SPX'):
+                return {'status': 'error', 'error': 'unavailable'}
+            return super().call_tool(tool, params)
+
+    read = ReadWithUnavailableAsset()
+    assert L.dca(tmp_path, read, now) == 'dca_traded'
+    assert read.codes == [L.code_of('NDX'), L.code_of('NDX')]  # planning and fresh fill quote
+    assert L.read_state(tmp_path)['dca:actual']['contributed_krw'] == 100_000
+
+
+def test_dca_auto_does_not_fetch_unmanaged_yeo_pick(tmp_path, monkeypatch):
+    now = decided(tmp_path, monkeypatch).replace(hour=10)
+    L.save_settings(tmp_path, {'execute': True, 'dca': {'actual': {
+        'on': True, 'mode': 'regular', 'amount_krw': 100_000, 'frequency': 'daily',
+        'time_mode': 'auto', 'pick_on': True, 'picks': ['0261H0']}}})
+    state = L.read_state(tmp_path)
+    L.put_state(L.connect(tmp_path), plan={**state['plan'], 'indicators': {
+        **state['plan']['indicators'], 'krx_close': {'NDXMIX': 10_000}}})
+
+    class RecordingRead(Read):
+        def __init__(self):
+            super().__init__()
+            self.codes = []
+
+        def call_tool(self, tool, params):
+            self.codes.append(params['stock_code'])
+            return super().call_tool(tool, params)
+
+    read = RecordingRead()
+    assert L.dca(tmp_path, read, now) == 'waiting'
+    assert '0261H0' not in read.codes
+    assert L.read_state(tmp_path).get('dca:actual', {}).get('last_check') != now.date().isoformat()
+
+
+@pytest.mark.parametrize('recovers', [True, False])
+def test_dca_retries_local_quote_budget_once_before_any_claim(tmp_path, monkeypatch, recovers):
+    now = decided(tmp_path, monkeypatch).replace(hour=14, minute=20)
+    dca_on(tmp_path)
+    pauses = []
+    calls_before_claim = []
+    monkeypatch.setattr(L.time, 'sleep', pauses.append)
+
+    class BudgetRead(Read):
+        calls = 0
+
+        def call_tool(self, tool, params):
+            if params['stock_code'] == L.code_of('NDX'):
+                self.calls += 1
+                with L.connect(tmp_path) as db:
+                    if db.execute('SELECT COUNT(*) FROM claims').fetchone()[0] == 0:
+                        calls_before_claim.append(self.calls)
+                if self.calls == 1 or not recovers:
+                    return {'status': 'error', 'error_type': 'NHReadBudgetDeferred'}
+            return super().call_tool(tool, params)
+
+    read = BudgetRead()
+    if recovers:
+        assert L.dca(tmp_path, read, now) == 'dca_traded'
+        assert L.read_state(tmp_path)['dca:actual']['contributed_krw'] == 2_000_000
+    else:
+        with pytest.raises(ValueError, match='local read budget'):
+            L.dca(tmp_path, read, now)
+        assert L.connect(tmp_path).execute('SELECT COUNT(*) FROM claims').fetchone()[0] == 0
+        assert L.broker_for(tmp_path, read).cash() == L.CAPITAL
+    assert calls_before_claim == [1, 2]
+    assert len(pauses) == 1 and pauses[0] > 0
+
+
+def test_dca_defers_before_claim_if_watchlist_quote_hits_local_budget(tmp_path, monkeypatch):
+    now = decided(tmp_path, monkeypatch).replace(hour=10)
+    sleeve_on(tmp_path)
+    monkeypatch.setattr(L.time, 'sleep', lambda _: None)
+
+    class BudgetRead(Read):
+        def call_tool(self, tool, params):
+            if params['stock_code'] == '005930':
+                return {'status': 'error', 'error_type': 'NHReadBudgetDeferred'}
+            return super().call_tool(tool, params)
+
+    with pytest.raises(ValueError, match='005930 .*local read budget'):
+        L.dca(tmp_path, BudgetRead(), now)
+    assert L.broker_for(tmp_path, Read()).cash() == L.CAPITAL
+    assert L.read_state(tmp_path).get('dca:actual', {}).get('last_check') is None
+
+    assert L.dca(tmp_path, Read(), now.replace(minute=5)) == 'dca_traded'
+    assert set(L.broker_for(tmp_path, Read()).holdings()) == {L.code_of('NDX'), '005930'}

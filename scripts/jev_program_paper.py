@@ -286,7 +286,7 @@ def main():
         if args.save:
             import os
 
-            with os.fdopen(os.open(args.save, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as stream:
+            with os.fdopen(os.open(args.save, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8') as stream:
                 json.dump(quote_capture(args.symbol, known, rows, bars), stream)
     tape = Tape(day, rows, bars)
     start, end = session_bounds(day)

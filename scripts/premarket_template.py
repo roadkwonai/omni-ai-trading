@@ -29,7 +29,7 @@ SECTIONS = (
 )
 SOURCES = {'market': '시황(지수·수급·해외 일봉)', 'news': '뉴스', 'futures': '해외 선물', 'night_futures': '코스피200 야간선물',
            'nxt_quotes': 'NXT 장전 호가', 'krx': 'KRX 일별 통계', 'dart': '공시', 'overnight_news': '장 마감 뒤 재료'}
-STATUS = {'ok': '수집됨', 'partial': '일부 수집', 'empty': '빈 결과(미공개·대상 없음)', 'closed': '종료 세션 마감값(지연)',
+STATUS = {'delayed': '지연 시세', 'ok': '수집됨', 'partial': '일부 수집', 'empty': '빈 결과(미공개·대상 없음)', 'closed': '종료 세션 마감값(지연)',
           'unavailable': '조회 불가', 'error': '오류', 'unknown': '확인 불가'}
 TITLE = '# 장전 분석 · '
 WRITTEN = '작성: '  # the line under the summary: when it was written (before the open or after) and the brief's age

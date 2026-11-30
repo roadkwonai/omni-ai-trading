@@ -13,7 +13,7 @@ def locked(path):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_path = folder / (path.name + '.lock')
     fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600)
-    with os.fdopen(fd, 'a') as stream:
+    with os.fdopen(fd, 'a', encoding='utf-8') as stream:
         file_lock.lock(stream)
         try:
             yield

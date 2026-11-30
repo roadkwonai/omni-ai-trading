@@ -47,7 +47,7 @@ def _gate(work: Path) -> Path:
         encoding='utf-8',
     )
     handler = {'type': 'command', 'command': f'{shlex.quote(str(HOOK_PYTHON))} {shlex.quote(str(gate))}', 'timeout': 5}
-    (folder / 'hooks.json').write_text(json.dumps({'search-only': {'PreToolUse': [{'matcher': '*', 'hooks': [handler]}]}}))
+    (folder / 'hooks.json').write_text(json.dumps({'search-only': {'PreToolUse': [{'matcher': '*', 'hooks': [handler]}]}}), encoding='utf-8')
     return marker
 
 
@@ -180,7 +180,7 @@ def search(binary: str, env: dict[str, str], model: str,
                       + json.dumps(messages, ensure_ascii=False))
             user_input = json.dumps({'event': 'user', 'message': {'content': prompt}}, ensure_ascii=False) + '\n'
             result = subprocess.run(args, input=user_input, capture_output=True, text=True, cwd=str(work),
-                                    env=clean_env, timeout=TIMEOUT, check=False)
+                                    env=clean_env, timeout=TIMEOUT, check=False, encoding='utf-8')
             if result.returncode:
                 diagnostic = result.stderr
                 if re.search(r'\b429\b|rate[ _-]?limit|usage limit', diagnostic, re.I):
@@ -188,7 +188,7 @@ def search(binary: str, env: dict[str, str], model: str,
                 if re.search(r'authenticat|login|log in|oauth', diagnostic, re.I):
                     raise LoginRequired('Antigravity에 Google 계정으로 로그인하세요.')
                 raise ValueError('Antigravity 웹 검색 요청이 실패했습니다.')
-            answer, used_model = _parse(result.stdout, marker.is_file() and marker.read_text() == 'search_web')
+            answer, used_model = _parse(result.stdout, marker.is_file() and marker.read_text(encoding='utf-8') == 'search_web')
             answer, sources = _resolve(answer)
             return answer, sources, used_model
         except subprocess.TimeoutExpired:

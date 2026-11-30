@@ -37,7 +37,7 @@ EVIDENCE = {
         'NEWS': 'recent_news_headlines', 'REGIME': 'market_regime_themes_global regime (20/60-day trend)',
         'TODAY': "market_regime_themes_global today's tone, index flows and themes",
         'GLOBAL': 'overseas markets (global_last_daily_change_pct)', 'FLOWS': 'investor_daily_net_qty per ETF',
-        'PREMARKET': 'premarket_context', 'HISTORY': 'own_track_record and trading_journal',
+        'PREMARKET': 'premarket_context', 'HISTORY': 'selection_learning, own_track_record or trading_journal',
         'STOCK': 'watchlist_details or stock facts', 'POSITION': 'position (return, stop, target, peak)',
         'PLAYBOOK': 'market_playbook checks',
         'NOTHING': 'nothing was convincing'}),
@@ -47,7 +47,7 @@ EVIDENCE = {
     'why_news': ('Where do recent_news_headlines point for Korean stocks today?', DIRECTION),
     'why_market': ("Where do market_regime_themes_global (today's tone, flows, themes, overseas) point today?", DIRECTION),
     'why_flows': ('Where do the investor flows point?', DIRECTION),
-    'why_history': ('What do own_track_record and trading_journal suggest for this decision?', {
+    'why_history': ('What does the available selection_learning, own_track_record or trading_journal suggest?', {
         'SUPPORT': 'they support the answer', 'AGAINST': 'they argue against it', 'NONE': 'no bearing'}),
     'why_data': ('Was the data enough for a confident decision?', {
         'ENOUGH': 'enough and consistent', 'CONFLICT': 'inputs conflict', 'CHART_SHORT': 'the chart window is too short',
@@ -190,3 +190,84 @@ def parse(answers):
             item['probabilities'] = {k: round(v, 3) for k, v in probabilities.items() if k in choices and type(v) in (int, float)}
         out[key] = item
     return out
+
+
+def compact_history(state, *, candidate_codes=()):
+    """Keep current-session evidence and shorten historical material for regular requests."""
+    compact = dict(state)
+    brief = state.get('premarket_context')
+    if isinstance(brief, dict):
+        selected = {key: value for key, value in brief.items() if key not in ('strategy', 'impact_context')}
+        position = state.get('position') or {}
+        watched = (set(state.get('watchlist_details') or ()) | set(state.get('stocks') or ())
+                   | {code for code in candidate_codes if len(code) == 6 and code.isascii() and code.isalnum()})
+        if position.get('symbol'):
+            watched.add(position['symbol'])
+        overnight = brief.get('overnight_material')
+        if watched and isinstance(overnight, dict) and isinstance(overnight.get('stocks'), dict):
+            selected['overnight_material'] = {**overnight, 'stocks': {
+                code: row for code, row in overnight['stocks'].items() if code in watched
+            }}
+        news = brief.get('news')
+        if isinstance(news, list):
+            selected['news'] = [{k: v for k, v in row.items() if k != 'link'}
+                                for row in news[:5] if isinstance(row, dict)]
+        filings = brief.get('disclosures')
+        if isinstance(filings, list):
+            filings = sorted((row for row in filings if isinstance(row, dict)),
+                             key=lambda row: (row.get('code') == position.get('symbol'),
+                                              row.get('code') in watched, row.get('receipt_date') or ''),
+                             reverse=True)
+            selected['disclosures'] = [{k: v for k, v in row.items() if k != 'link'} for row in filings[:6]]
+        compact['premarket_context'] = selected
+    journal = state.get('trading_journal')
+    if isinstance(journal, dict) and isinstance(journal.get('sessions'), list):
+        compact['trading_journal'] = {
+            'sessions': [{key: value for key, value in row.items() if key != 'execution_comparisons'}
+                         for row in journal['sessions'][:1] if isinstance(row, dict)]
+        }
+    return compact
+
+
+def _article_identity(row, source_key):
+    keys = ('title', source_key, 'published')
+    if isinstance(row, dict) and all(isinstance(row.get(key), str) and row[key] for key in keys):
+        return tuple(row[key] for key in keys)
+    return None
+
+
+def compact_current_context(state):
+    """Reduce repeated chart detail while keeping current decision evidence."""
+    summaries = state.get('intraday_summary')
+    priority = set(state.get('watchlist_details') or ()) | {'K200', 'KQ150'}
+    position = state.get('position') or {}
+    priority.update(position.get(key) for key in ('symbol', 'chart_title'))
+    brief = state.get('premarket_context')
+    result = {key: value for key, value in state.items() if key != 'market_playbook'}
+    stocks = state.get('stocks')
+    if isinstance(stocks, dict):
+        result['stocks'] = {}
+        for code, stock in stocks.items():
+            coverage = stock.get('news_coverage') if isinstance(stock, dict) else None
+            if isinstance(coverage, dict):
+                stock = {**stock, 'news_coverage': {key: coverage[key] for key in ('status', 'checked_at') if key in coverage}}
+            result['stocks'][code] = stock
+    if isinstance(summaries, dict):
+        common = ('to', 'vs_open_pct', 'vs_vwap_pct', 'from_high_pct')
+        detailed = (*common, 'from', 'bars', 'last', 'range_position_pct', 'change_30m_pct', 'change_60m_pct')
+        result['intraday_summary'] = {
+            name: {key: row[key] for key in (detailed if name in priority else common) if key in row}
+            for name, row in summaries.items() if isinstance(row, dict)
+        }
+        result.pop('intraday_note', None)
+    if isinstance(brief, dict):
+        reduced = dict(brief)
+        if isinstance(brief.get('news'), list):
+            live_articles = {_article_identity(row, 'source') for row in state.get('recent_news_headlines') or []}
+            live_articles.discard(None)
+            reduced['news'] = [row for row in brief['news'] if isinstance(row, dict)
+                               and _article_identity(row, 'publisher') not in live_articles][:2]
+        if isinstance(brief.get('disclosures'), list):
+            reduced['disclosures'] = brief['disclosures'][:2]
+        result['premarket_context'] = reduced
+    return result

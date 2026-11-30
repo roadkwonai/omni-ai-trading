@@ -108,15 +108,17 @@ def test_changed_position_or_expired_answer_is_never_accepted(tmp_path):
     assert result['source'] == 'unavailable' and json.loads(result['text'])['stance'] == 'uncertain'
 
 
-def test_regular_jev_inflight_is_not_competed_with(tmp_path):
+@pytest.mark.parametrize('inflight', [(True,), (False, True)])
+def test_regular_jev_inflight_is_not_competed_with(tmp_path, inflight):
     item, context = inputs()
     with patch.object(jev, '_same_vibe_root', return_value=True), patch.object(jev, 'current_position', return_value=True), \
          patch.object(jev, '_position_plan', return_value={'quantity': 10}), patch.object(jev, '_recent_existing', return_value=None), \
-         patch.object(jev, '_fresh_inputs', return_value={}), patch('jev_activity.regular_request_busy', return_value=True), \
+         patch.object(jev, '_fresh_inputs', return_value={}) as fresh, patch('jev_activity.regular_request_busy', side_effect=inflight), \
          patch.object(jev, '_invoke') as invoke:
         result = jev.review(item, context, tmp_path / 'vibe-paper', clock=lambda: NOW)
     assert result['source'] == 'unavailable' and result['api_calls'] == 0
     invoke.assert_not_called()
+    assert fresh.call_count == (0 if inflight[0] else 1)
 
 
 def test_missing_market_bars_never_queries_broker(tmp_path):
@@ -239,24 +241,25 @@ def test_jev_child_redirects_research_to_isolated_directory(tmp_path):
     assert not (tmp_path / 'operational').exists()
 
 
-def test_child_reports_only_pre_send_lock_failure_as_not_sent(tmp_path):
+@pytest.mark.parametrize(('failure', 'marker', 'reason'), [
+    ('JevRequestBusy', 'JEV_REQUEST_NOT_SENT_LOCK', 'jev_request_not_sent_lock'),
+    ('JevProviderCooldown', 'JEV_REQUEST_NOT_SENT_COOLDOWN', 'jev_request_not_sent_cooldown'),
+])
+def test_child_reports_only_pre_send_failure_as_not_sent(tmp_path, failure, marker, reason):
     (tmp_path / 'research_store.py').write_text("ROOT = 'operational'\n")
-    (tmp_path / 'jev_activity.py').write_text('class JevRequestBusy(ValueError): pass\n')
+    (tmp_path / 'jev_activity.py').write_text(
+        'class JevRequestBusy(ValueError): pass\nclass JevProviderCooldown(JevRequestBusy): pass\n')
     (tmp_path / 'nh_etf_auto_v2.py').write_text(
-        'from jev_activity import JevRequestBusy\n'
-        'def jev_holding7(**kwargs):\n raise JevRequestBusy("sensitive detail")\n')
+        f'from jev_activity import {failure}\n'
+        f'def jev_holding7(**kwargs):\n raise {failure}("sensitive detail")\n')
     child = subprocess.run([sys.executable, '-c', jev._CHILD, str(tmp_path)], input='{}', text=True,
                            capture_output=True, cwd=tmp_path,
                            env={**os.environ, 'PYTHONPATH': str(tmp_path)}, timeout=10)
-    assert child.returncode == 73 and child.stdout.strip() == jev._NOT_SENT_MARKER
+    assert child.returncode == 73 and child.stdout.strip() == marker
     assert 'sensitive detail' not in child.stdout and 'sensitive detail' not in child.stderr
     with patch.object(jev.subprocess, 'run', return_value=child):
-        try:
+        with pytest.raises(jev.JevEventNotSent, match=reason):
             jev._invoke({}, tmp_path)
-        except jev.JevEventNotSent:
-            pass
-        else:
-            raise AssertionError('confirmed pre-send lock failure not classified')
     # Exit status alone is not enough to prove a lock failure before transmission.
     with patch.object(jev.subprocess, 'run', return_value=SimpleNamespace(returncode=73, stdout='other')):
         try:
@@ -271,6 +274,7 @@ def test_review_distinguishes_confirmed_lock_skip_and_unknown_failure(tmp_path):
     item, context = inputs()
     root = tmp_path / 'vibe-paper'
     for error, expected in ((jev.JevEventNotSent('lock'), 0),
+                            (jev.JevEventNotSent('jev_request_not_sent_cooldown'), 0),
                             (subprocess.TimeoutExpired('child', 35), None),
                             (ValueError('child failed'), None)):
         with patch.object(jev, '_same_vibe_root', return_value=True), \
@@ -283,6 +287,8 @@ def test_review_distinguishes_confirmed_lock_skip_and_unknown_failure(tmp_path):
             result = jev.review(item, context, root, clock=lambda: NOW)
         assert result['source'] == 'unavailable' and result['api_calls'] == expected
         assert json.loads(result['text'])['stance'] == 'uncertain'
+        if str(error) == 'jev_request_not_sent_cooldown':
+            assert '호출 제한 대기' in result['text']
 
 
 def test_new_jev_digest_must_resolve_to_exact_isolated_inputs_and_answer(tmp_path):

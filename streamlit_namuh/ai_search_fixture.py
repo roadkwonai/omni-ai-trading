@@ -8,7 +8,7 @@ import liner_search
 
 def mock_search_runtime(tmp_path, monkeypatch):
     env = tmp_path / 'search.env'
-    env.write_text('LINER_API_KEY=test-key\n')
+    env.write_text('LINER_API_KEY=test-key\n', encoding='utf-8')
     monkeypatch.setattr(liner_search.local_env, 'ENV', env)
     monkeypatch.setattr(ai_search, 'path', lambda: tmp_path / 'ai-search.json')
     monkeypatch.setattr(ai_search, '_connections', {})

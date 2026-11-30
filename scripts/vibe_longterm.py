@@ -1249,20 +1249,57 @@ def dca(root, read, now, execute=False):
     want = today_want(plan, last.get('want') if last.get('day') == day else None)
     yeo_cfg = yeo_settings(settings, 'actual')
     want = dca_targets(want, yeo_cfg)  # what the book's strategy buys (2026-11-18 v2): a 여운봉 book its pair, else no KOFR
+    from virtual_paper_broker import QuoteBudgetDeferred
+
     broker = broker_for(root, read)
-    res = reservoir_code(settings, 'actual', CAPITAL, broker.holdings())
-    quotes = {k: broker.quote(code_of(k, res)) for k in ASSETS}  # raises before any claim or deposit
-    for k in want:
-        if k not in quotes:  # a 여운봉 매매법 ETF
-            quotes[k] = broker.quote(code_of(k))
-    for code in longterm_dca.sleeve(cfg):
-        try:
-            quotes[code] = broker.quote(code)
-        except ValueError:  # no price today: plan() leaves its part in the cash and says so
-            pass
-    if not longterm_dca.ready(cfg, plan.get('indicators') or {}, want, {k: q[1] for k, q in quotes.items()}, now):
-        return 'waiting'  # 매수 시각 자동: still above yesterday's close; looked at again in a few minutes
     held = broker.holdings()
+    quotes_by_code = {}
+    budget_retry_used = False
+
+    def quote(code, optional=False):
+        nonlocal budget_retry_used
+        if code not in quotes_by_code:
+            try:
+                try:
+                    quotes_by_code[code] = broker.quote(code)
+                except QuoteBudgetDeferred:
+                    if budget_retry_used:
+                        raise
+                    budget_retry_used = True
+                    time.sleep(8)
+                    quotes_by_code[code] = broker.quote(code)
+            except QuoteBudgetDeferred:
+                raise
+            except ValueError:
+                if not optional or code in held:
+                    raise
+                quotes_by_code[code] = None
+        return quotes_by_code[code]
+
+    res = reservoir_code(settings, 'actual', CAPITAL, held)
+    indicators = plan.get('indicators') or {}
+    quotes = {}
+    sleeve = set(longterm_dca.sleeve(cfg))
+    candidates = [k for k in longterm_dca.universe(cfg, want) if k in ASSETS or k in want or k in sleeve]
+    timing_keys = longterm_dca.timing_keys(cfg, indicators, want, now)
+    for key in timing_keys:
+        if key in candidates and (price := quote(code_of(key, res), optional=key in sleeve)):
+            quotes[key] = price
+    if timing_keys and not longterm_dca.ready(cfg, indicators, want, {k: q[1] for k, q in quotes.items()}, now):
+        return 'waiting'
+
+    values, shares = {}, {}
+    for code, (qty, _) in held.items():
+        key = key_of(code)
+        bid, _ = quote(code)
+        values[key] = values.get(key, 0) + qty * bid
+        shares[key] = shares.get(key, 0) + qty
+    if longterm_dca.quantity_on_signal(cfg):
+        candidates = list(dict.fromkeys([*candidates, *want]))
+    for key in candidates:
+        if key not in quotes and (price := quote(code_of(key, res), optional=key in sleeve)):
+            quotes[key] = price
+    prices = {k: q[1] for k, q in quotes.items()}
     if execute and not claim(db, f'dca:{day}', now):  # another run did today's 적립식 (or stopped after its claim)
         claimed_elsewhere(db, f'dca:{day}', day, now, lambda s: (s.get('dca:actual') or {}).get('last_check') == day,
                           {'dca:actual': {**state, 'last_check': day}})
@@ -1270,15 +1307,13 @@ def dca(root, read, now, execute=False):
     # the contribution: amount_krw (얼마나 · 거장 too), or (종목별 수량 기준, 얼마나 · 내가) N shares of each chosen ETF at today's ask; None (a price missing)
     # takes no deposit claim, so the contribution waits for the next trading day
     stories = (st.get('story') or {}).get('stories')
-    amount = longterm_dca.contribution(cfg, want, {k: q[1] for k, q in quotes.items()}, stories)  # 린치: what plan() buys
-    due = longterm_dca.due_today(cfg, state, now, plan.get('indicators') or {}, plan.get('regime'), want, {k: q[1] for k, q in quotes.items()})
+    amount = longterm_dca.contribution(cfg, want, prices, stories)
+    due = longterm_dca.due_today(cfg, state, now, indicators, plan.get('regime'), want, prices)
     if execute and amount and due and claim(db, 'deposit:' + longterm_dca.deposit_period(cfg, now), now):
         broker.deposit(round(amount))  # the month's (week's) contribution arrives, once even if this run fails later
-    values = {key_of(c): q * quotes[key_of(c)][0] for c, (q, _) in held.items() if q and key_of(c) in quotes}
-    planned, new_state, notes = longterm_dca.plan(cfg, state, now, plan.get('indicators') or {}, plan.get('regime'), want,
-                                                  values, broker.cash(), shares={key_of(c): q for c, (q, _) in held.items()},
-                                                  prices={k: q[1] for k, q in quotes.items()}, yeo=yeo_cfg is not None,
-                                                  stories=stories)
+    planned, new_state, notes = longterm_dca.plan(cfg, state, now, indicators, plan.get('regime'), want,
+                                                  values, broker.cash(), shares=shares, prices=prices,
+                                                  yeo=yeo_cfg is not None, stories=stories)
     # the contribution is counted before anything is sent, so a failure after this point never counts or deposits it twice
     put_state(db, **({'dca:actual': new_state} if execute else {'dca_planned_day': day}))
     sent, error = (send_orders(broker, planned, quotes, held, execute, reserved=longterm_dca.reserved(new_state), res=res)
@@ -1292,12 +1327,13 @@ def dca(root, read, now, execute=False):
     seen = {k: cfg.get(k) for k in ('style', 'profile', 'when_by', 'size_by', 'me_when', 'buy_every', 'amount_krw', 'size', 'shares_n',
                                     'frequency', 'day', 'weekday', 'time', 'time_mode', 'tune')}
     bought = new_state.get('last_buy') == day != state.get('last_buy')
-    seen.update(due=due, bought=bought, asks={k: quotes[k][1] for k in want if k in quotes}, waiting_before=state.get('waiting_krw', 0),
-                waiting_after=new_state.get('waiting_krw', 0), contributed=new_state.get('contributed_krw', 0), cash_after=broker.cash())
+    cash_after = broker.cash()
+    seen.update(due=due, bought=bought, asks=prices, waiting_before=state.get('waiting_krw', 0),
+                waiting_after=new_state.get('waiting_krw', 0), contributed=new_state.get('contributed_krw', 0), cash_after=cash_after)
     log(db, 'dca', day, regime=plan.get('regime'), mode=plan.get('mode'), orders=sent, indicators=seen,
         targets={'want': want, 'planned': {k: round(v) for k, v in planned.items()}},
         reason=reason + ('' if execute else ' (dry-run: 주문·입금 안 함)') + (f'; 오류 {error}' if error else ''), now=now)
-    value = broker.cash() + sum(values.values())
+    value = cash_after + sum(values.values())
     evidence(lambda E: E.record_dca(db, root, day, plan, cfg, want, notes, sent, now, yeo=yeo_cfg is not None, value=value))
     if error:
         raise RuntimeError(error)

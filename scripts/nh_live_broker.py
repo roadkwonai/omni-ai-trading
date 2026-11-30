@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import time
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from src.tools.nhplug_live_guard import LiveOrderBlocked, SYMBOL
 
 KST = ZoneInfo('Asia/Seoul')
+CASH_FLOW_OPERATION = 'commonInquiryDepositWithdrawal'
 BALANCE_FIELDS = {'bnc_bse_cd': '5', 'ltg_aot_dit_cd': '9', 'aet_bse': '2', 'qut_dit_cd': 'UNT', 'aly_qut_cd': '1'}
 
 
@@ -77,7 +78,10 @@ def _pages(adapter, operation, fields, block, clock=time.monotonic, sleep=time.s
         code, msg = data.get('rsp_cd'), data.get('rsp_msg')
         if not isinstance(msg, str):
             raise LiveOrderBlocked('broker page message missing')
-        empty = code == '11512' and msg.strip().rstrip('.') == '데이터가 존재하지 않습니다'
+        message = msg.strip().rstrip('.')
+        empty = (code, message) == ('11512', '데이터가 존재하지 않습니다') or (
+            operation == CASH_FLOW_OPERATION and (code, message) == ('13578', '조회할 내역이 없습니다')
+            and data.get(block) in (None, []))
         continued = code == '00218' and msg.strip().rstrip('.') == '계속 조회시 다음(연속조회) 버튼을 누르시기 바랍니다'
         if not empty and not continued and (code not in ('00000', '00166') or msg.strip().rstrip('.') != '조회가 완료되었습니다'):
             raise LiveOrderBlocked('broker page business failure')
@@ -121,6 +125,26 @@ def read_balance(adapter, account):
             or not isinstance(data.get('Output_1'), list)):
         raise ValueError('실계좌 잔고 확인 불가')
     return data
+
+
+
+def read_cash_flow(adapter, account, start, end):
+    """Read all deposit and withdrawal pages using the broker's readonly transport."""
+    require_readonly(adapter)
+    if (not isinstance(account, str) or len(account) != 11 or not account.isascii() or not account.isdigit()
+            or type(start) is not date or type(end) is not date or start > end):
+        raise ValueError('입출금 조회 조건이 올바르지 않습니다')
+    fields = {'act_no': account, 'iqr_tp_cd': '1', 'iqr_sta_dt': start.strftime('%Y%m%d'),
+              'iqr_end_dt': end.strftime('%Y%m%d')}
+    results = []
+    for kind in ('AA', 'BB'):
+        data = _pages(adapter, CASH_FLOW_OPERATION, {**fields, 'act_trd_dtl_cd': kind}, 'Output_0')
+        rows = data.get('Output_0')
+        if data.get('_pagination_complete') is not True or not isinstance(rows, list) or any(
+                not isinstance(row, dict) for row in rows):
+            raise ValueError('입출금 내역이 완전하지 않습니다')
+        results.append(rows)
+    return tuple(results)
 
 
 def read_linked_balance(adapter, account_key, record):

@@ -27,6 +27,7 @@ def read_live(account: str) -> str:
     record = live_record(root, account)
     try:
         from etf_universe import is_code
+        from live_fills import record_balance
         from nh_live_broker import orderable_cash, read_linked_balance
 
         balance, observed = read_linked_balance(omni_backend.readonly(), account, record)
@@ -62,6 +63,7 @@ def read_live(account: str) -> str:
             lines.append('보유 종목 없음')
         elif len(active) > MAX_HOLDINGS:
             lines.append(f'그 밖의 보유 {len(active) - MAX_HOLDINGS}종목은 CLI에서 확인')
+        record_balance(root, account, balance, observed.astimezone(KST), every=0)
         return '\n'.join(lines)
     except Exception as exc:
         raise Refused(f'실계좌 잔고를 조회하지 못했습니다({type(exc).__name__}).', code=6) from None

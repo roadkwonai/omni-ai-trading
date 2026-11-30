@@ -12,7 +12,9 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from sqlite_ro import ro_connect
@@ -104,9 +106,14 @@ def days_order_times(root, account_key, days):
                 sent.setdefault((day, e['intent']), e['time'])
     if not sent:
         return {}
+    fingerprints = json.dumps(list({fingerprint for _, fingerprint in sent}))
     try:
         with ro_connect(Path(root) / 'live-orders.sqlite3', 2) as db:
-            found = db.execute('SELECT day, fingerprint, order_number FROM live_intents WHERE order_number IS NOT NULL').fetchall()
+            found = db.execute(
+                'SELECT i.day, i.fingerprint, i.order_number FROM json_each(?) AS wanted '
+                'JOIN live_intents AS i ON i.fingerprint = wanted.value WHERE i.order_number IS NOT NULL',
+                (fingerprints,),
+            ).fetchall()
     except sqlite3.Error:
         return {}
     out = {}
@@ -140,6 +147,9 @@ def rows(root, account_key):
 
 
 BALANCE_MINUTES = 5
+BALANCE_MAX_AGE = BALANCE_MINUTES * 60
+BALANCE_MANUAL_INTERVAL = 15
+BALANCE_RETRY_INTERVAL = 60
 REJECTED = 'balance-rejected.jsonl'
 
 
@@ -147,13 +157,112 @@ def plausible(row):
     """Whether a balance record can be true: a number for the total, and no zero total while the account has cash,
     holdings or an evaluation (11-23: the zero totals of a paged balance's first page). Writers and readers share it."""
     total = row.get('total_assets') if isinstance(row, dict) else None
-    if type(total) not in (int, float) or total != total or total < 0:
+    if type(total) not in (int, float) or not 0 <= total < float('inf'):
         return False
     return total > 0 or not any((row.get(k) or 0) for k in ('cash', 'invested', 'evaluation'))
 
 
 def balance_file(root, account_key):
     return Path(root) / f'live-balance-{account_key}.jsonl'
+
+
+def balance_snapshots(path, today):
+    """Return the most recent valid observation and the first of today."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None, None
+    return _balance_snapshots(path, today, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def balance_rows(path):
+    """Yield validated balance records with their observation time in KST."""
+    try:
+        with path.open('rb') as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                    stamp = datetime.fromisoformat(row['time'])
+                    if stamp.tzinfo is not None and plausible(row):
+                        yield stamp.astimezone(KST), row
+                except (TypeError, KeyError, ValueError, OverflowError):
+                    continue
+    except OSError:
+        return
+
+
+@lru_cache(maxsize=64)
+def _balance_snapshots(path, today, inode, size, mtime_ns):
+    latest = first = None
+    for stamp, row in balance_rows(path):
+        if latest is None or stamp > latest[0]:
+            latest = stamp, row
+        if stamp.date().isoformat() == today and (first is None or stamp < first[0]):
+            first = stamp, row
+    return (latest[1] if latest else None), (first[1] if first else None)
+
+
+def balance_is_fresh(stamp, now, seconds=BALANCE_MAX_AGE):
+    try:
+        age = (now - datetime.fromisoformat(stamp)).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return 0 <= age < seconds
+
+
+def refresh_balance(root, key, fetch, now, *, force=False):
+    """Refresh a display balance once per account across concurrent dashboard sessions."""
+    from src import file_lock
+
+    path = balance_file(root, key)
+    day = now.date().isoformat()
+
+    def already_fresh():
+        latest, _ = balance_snapshots(path, day)
+        return latest is not None and balance_is_fresh(latest['time'], now)
+
+    if not force and already_fresh():
+        return None
+    try:
+        with path.with_suffix('.refresh').open('a+', encoding='utf-8') as attempt:
+            file_lock.lock(attempt, blocking=False)
+            if not force and already_fresh():
+                return None
+            attempt.seek(0)
+            state, _, stamp = attempt.read().strip().rpartition(' ')
+            if state == 'manual':
+                if force and already_fresh() and balance_is_fresh(stamp, now, BALANCE_MANUAL_INTERVAL):
+                    return None
+            elif balance_is_fresh(stamp, now, BALANCE_RETRY_INTERVAL):
+                return '잠시 후 다시 조회할 수 있습니다'
+
+            def save_attempt(value):
+                attempt.seek(0)
+                attempt.truncate()
+                attempt.write(value)
+
+            started = time.monotonic()
+            try:
+                balance, observed = fetch()
+                saved = record_balance(root, key, balance, observed, every=0)
+            except Exception:
+                problem = '잔고 조회 실패'
+            else:
+                latest, _ = balance_snapshots(path, day)
+                if saved or (latest and datetime.fromisoformat(latest['time']) >= observed):
+                    if force:
+                        save_attempt(f'manual {observed.isoformat()}')
+                    elif state != 'manual':
+                        save_attempt('')
+                    return None
+                problem = '잔고 합계를 저장하지 못했습니다'
+            finished = now + timedelta(seconds=time.monotonic() - started)
+            save_attempt(f'failed {finished.isoformat()}')
+            return problem
+    except BlockingIOError:
+        return '다른 화면에서 잔고 갱신 중'
+    except OSError:
+        return '잔고 갱신 기록에 접근할 수 없습니다'
 
 
 def record_balance(root, account_key, balance, now, every=BALANCE_MINUTES):
@@ -166,8 +275,11 @@ def record_balance(root, account_key, balance, now, every=BALANCE_MINUTES):
             out = float(str(value).replace(',', ''))
         except (TypeError, ValueError):
             return None
-        return out if out == out and out >= 0 else None
+        return out if 0 <= out < float('inf') else None
     try:
+        if now.tzinfo is None:
+            return False
+        now = now.astimezone(KST)
         from nh_live_broker import orderable_cash
         summary = (balance or {}).get('Output_0') or {}
         if isinstance(summary, list):
@@ -186,16 +298,25 @@ def record_balance(root, account_key, balance, now, every=BALANCE_MINUTES):
                 stream.write(json.dumps({**row, 'account': account_key, 'reason': reason}, ensure_ascii=False) + '\n')
             (Path(root) / REJECTED).chmod(0o600)
             return False
+        from src import file_lock
+
         path = balance_file(root, account_key)
-        try:
-            last = json.loads(path.read_text(encoding='utf-8').strip().splitlines()[-1])['time']
-            if last[:10] == now.date().isoformat() and (now - datetime.fromisoformat(last)).total_seconds() < every * 60:
-                return False
-        except (OSError, ValueError, IndexError, KeyError, TypeError):
-            pass
-        with path.open('a', encoding='utf-8') as stream:
-            stream.write(json.dumps(row) + '\n')
-        path.chmod(0o600)
+        with path.with_suffix('.write').open('a', encoding='utf-8') as writer:
+            file_lock.lock(writer)
+            last, _ = balance_snapshots(path, now.date().isoformat())
+            if last:
+                previous = datetime.fromisoformat(last['time'])
+                if previous >= now or (previous.date() == now.date() and balance_is_fresh(last['time'], now, every * 60)):
+                    return False
+            with path.open('ab+') as stream:
+                stream.seek(0, 2)
+                prefix = b''
+                if stream.tell():
+                    stream.seek(-1, 2)
+                    if stream.read(1) != b'\n':
+                        prefix = b'\n'
+                stream.write(prefix + (json.dumps(row) + '\n').encode('utf-8'))
+            path.chmod(0o600)
         return True
     except Exception:
         return False
@@ -203,19 +324,9 @@ def record_balance(root, account_key, balance, now, every=BALANCE_MINUTES):
 
 def balances(root, account_key, day):
     """Today's balance snapshots of one live account, oldest first ([] when none)."""
-    try:
-        lines = balance_file(root, account_key).read_text(encoding='utf-8').splitlines()
-    except OSError:
-        return []
-    out = []
-    for line in lines:
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if plausible(row) and str(row.get('time', '')).startswith(day):
-            out.append(row)
-    return out
+    found = [(stamp, row) for stamp, row in balance_rows(balance_file(root, account_key))
+             if stamp.date().isoformat() == day]
+    return [row for _, row in sorted(found, key=lambda entry: entry[0])]
 
 
 def main():

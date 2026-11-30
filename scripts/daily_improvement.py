@@ -460,6 +460,12 @@ def build(day, days=10):
         review = next((r for r in research_history('daily_review', 5) if r.get('day') == day), None)
     except Exception:
         review = None
+    from strength_entry_replay import replay as replay_strength_entries
+
+    try:
+        selection_replay = replay_strength_entries(root, day)['recovery_summary']
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        selection_replay = {'status': 'unavailable'}
     return {
         'day': day, 'generated': datetime.now(KST).isoformat(timespec='seconds'),
         'trading_day': bool(events),
@@ -469,6 +475,7 @@ def build(day, days=10):
         'round_trips': trips,
         'by_entry_route': _stats([t for t in trips if t['close']], 'entry_route'),
         'by_exit': _stats([t for t in trips if t['close']], 'exit'),
+        'selection_replay': selection_replay,
         'reentries': reentries(trips),
         'late_entries_after_1400': [f"{t['symbol']} {t['open']} {t['pnl']:+,}" for t in trips if t['open'] >= '14:00:00'],
         'undersized_buys': undersized_buys(buys, tranche, events),

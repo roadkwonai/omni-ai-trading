@@ -94,17 +94,25 @@ def test_inquiry_diagnostics_keep_shared_and_fallback_attempts(nh, monkeypatch):
     from src.tools import nh_budget
 
     diagnostics = []
-    monkeypatch.setattr(nh_budget, 'take', lambda *a, diagnostic, **kw: diagnostic.update(operation='krstockInquiryBalance'))
+    attempts = []
+
+    def admit(*args, diagnostic, **kwargs):
+        attempts.append(time.time())
+        diagnostic.update(operation='krstockInquiryBalance')
+
+    monkeypatch.setattr(nh_budget, 'take', admit)
     monkeypatch.setitem(sys.modules, 'api_calls', SimpleNamespace(
         mcp_call=lambda *a: None,
         nh_budget_diagnostic=lambda data, result, error: diagnostics.append(dict(data))))
 
     async def lost_shared(*args, before_send=None):
-        before_send()
+        assert not attempts
+        await before_send()
         return None  # shared process lost its read; the normal fallback sends it again
 
     monkeypatch.setattr(S, 'call', lost_shared)
     read(nh(), tool='call_api', operationId='krstockInquiryBalance', input={'act_no': 'secret-account'})
+    assert len(attempts) == 2
     assert [s['path'] for s in diagnostics[0]['send_attempts']] == ['shared', 'fresh']
     assert diagnostics[0]['send_attempts'][0]['at'] <= diagnostics[0]['send_attempts'][1]['at']
     assert 'secret-account' not in str(diagnostics)
@@ -252,3 +260,22 @@ def test_a_fresh_import_keeps_using_the_same_process(nh):
     finally:
         sys.modules['src.tools.nh_sessions'] = kept
         src.tools.nh_sessions = kept
+
+
+def test_local_read_deferral_does_not_send_or_discard_shared_session(nh, monkeypatch):
+    from src.tools import nh_budget
+
+    adapter = nh()
+    first = read(adapter)['pid']
+    attempts = []
+
+    def defer(*args, **kwargs):
+        attempts.append(1)
+        raise nh_budget.NHReadBudgetDeferred('local budget full')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(nh_budget, 'take', defer)
+        with pytest.raises(nh_budget.NHReadBudgetDeferred):
+            read(adapter)
+    assert attempts == [1]
+    assert read(adapter)['pid'] == first

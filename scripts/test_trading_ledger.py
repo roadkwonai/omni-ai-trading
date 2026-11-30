@@ -615,7 +615,7 @@ def test_ingest_never_opens_an_existing_ledger_outside_sqlite(tmp_path):
     with source.open('a') as f:
         f.write(json.dumps({'time': '2026-11-19T10:01:00+09:00', 'event': 'market_context'}) + '\n')
     real_open = os.open
-    with patch.object(t.os, 'open', side_effect=lambda path, *a, **k: (_ for _ in ()).throw(AssertionError(path))
+    with patch.object(os, 'open', side_effect=lambda path, *a, **k: (_ for _ in ()).throw(AssertionError(path))
                       if Path(path) == database else real_open(path, *a, **k)):
         assert t.ingest(source, database) == 1
     keep.close()

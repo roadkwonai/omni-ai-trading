@@ -216,3 +216,21 @@ def test_a_slow_answer_is_judged_by_the_time_it_arrived(tmp_path):
         assert 'stale' in str(exc)
     else:
         raise AssertionError('an old quote was accepted')
+
+
+def test_quote_failure_reports_symbol_and_local_budget_without_retry(tmp_path):
+    import pytest
+
+    class Deferred:
+        calls = 0
+
+        def call_tool(self, tool, params):
+            self.calls += 1
+            return {'status': 'error', 'error_type': 'NHReadBudgetDeferred',
+                    'error': 'private provider details'}
+
+    read = Deferred()
+    broker = VirtualBroker(tmp_path / 'virtual.sqlite3', read)
+    with pytest.raises(ValueError, match=r'quote unavailable 379810 \(local read budget\)'):
+        broker.quote('379810')
+    assert read.calls == 1

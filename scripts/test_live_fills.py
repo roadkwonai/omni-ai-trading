@@ -134,3 +134,107 @@ def test_a_fill_keeps_the_time_it_was_first_confirmed(tmp_path):
         with sqlite3.connect(tmp_path / live_fills.NAME) as db:
             recorded.append(db.execute('SELECT quantity,substr(recorded,12,5) FROM fills').fetchall())
     assert recorded == [[(1, '09:37')], [(1, '09:37')], [(2, '15:18')]]
+
+
+def test_display_refresh_reuses_fresh_balance_and_backs_off_on_failure(tmp_path):
+    from datetime import datetime, timedelta
+
+    now = datetime(2026, 11, 30, 8, 20, tzinfo=lf.KST)
+    balance = {'Output_0': {'tot_aet_amt': 5_042_616}}
+    assert lf.record_balance(tmp_path, 'live-1', {'Output_0': {'tot_aet_amt': 1_543_893}},
+                             now - timedelta(days=3))
+    calls = []
+
+    def fetch():
+        calls.append(True)
+        return balance, observed
+
+    observed = now + timedelta(seconds=2)
+    assert lf.refresh_balance(tmp_path, 'live-1', fetch, now) is None
+    assert lf.balances(tmp_path, 'live-1', '2026-11-30')[-1]['total_assets'] == 5_042_616
+    assert lf.refresh_balance(tmp_path, 'live-1', fetch, now + timedelta(seconds=20)) is None
+    assert len(calls) == 1
+    observed = now + timedelta(seconds=22)
+    assert lf.refresh_balance(tmp_path, 'live-1', fetch, now + timedelta(seconds=20), force=True) is None
+    assert len(calls) == 2
+
+    def unavailable():
+        calls.append(False)
+        raise TimeoutError
+
+    later = now + timedelta(minutes=6)
+    assert lf.refresh_balance(tmp_path, 'live-1', unavailable, later) == '잔고 조회 실패'
+    assert lf.refresh_balance(tmp_path, 'live-1', unavailable, later + timedelta(seconds=1), force=True)
+    assert calls.count(False) == 1
+    latest = lf.balances(tmp_path, 'live-1', '2026-11-30')[-1]
+    assert latest['total_assets'] == 5_042_616
+    assert latest['time'] == observed.isoformat()
+
+
+def test_concurrent_dashboard_refresh_uses_one_broker_call(tmp_path):
+    from datetime import datetime
+
+    now = datetime(2026, 11, 30, 8, 20, tzinfo=lf.KST)
+
+    def concurrent_fetch():
+        raise AssertionError('second screen must not reach the broker')
+
+    def fetch():
+        assert lf.refresh_balance(tmp_path, 'live-1', concurrent_fetch, now, force=True) == '다른 화면에서 잔고 갱신 중'
+        return {'Output_0': {'tot_aet_amt': 5_042_616}}, now
+
+    assert lf.refresh_balance(tmp_path, 'live-1', fetch, now, force=True) is None
+    assert lf.refresh_balance(tmp_path, 'live-1', concurrent_fetch, now, force=True) is None
+
+
+def test_latest_balance_uses_observation_time_and_skips_bad_records(tmp_path):
+    path = tmp_path / 'live-balance-live-1.jsonl'
+    path.write_text(
+        '{"time":"2026-11-30T09:30:00+09:00","total_assets":200}\n'
+        '{"time":"2026-11-30T09:00:00+09:00","total_assets":100}\n'
+        '{"time":"2026-11-30T10:00:00+09:00","total_assets":0,"cash":100}\n'
+        '{"time":'
+    )
+    with path.open('ab') as stream:
+        stream.write(b'\xff\n')
+    latest, first = lf.balance_snapshots(path, '2026-11-30')
+    assert (latest['total_assets'], first['total_assets']) == (200, 100)
+
+
+def test_first_manual_refresh_sees_deposit_after_recent_automatic_snapshot(tmp_path):
+    from datetime import datetime, timedelta
+
+    now = datetime(2026, 11, 30, 8, 20, tzinfo=lf.KST)
+    assert lf.record_balance(tmp_path, 'live-1', {'Output_0': {'tot_aet_amt': 100}}, now)
+    observed = now + timedelta(seconds=3)
+    assert lf.refresh_balance(tmp_path, 'live-1', lambda: (
+        {'Output_0': {'tot_aet_amt': 200}}, observed), observed, force=True) is None
+    latest, _ = lf.balance_snapshots(lf.balance_file(tmp_path, 'live-1'), '2026-11-30')
+    assert latest['total_assets'] == 200
+
+
+def test_slow_failed_query_gets_full_backoff_after_completion(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    import time
+
+    now = datetime(2026, 11, 30, 8, 20, tzinfo=lf.KST)
+    ticks = iter((0.0, 70.0, 71.0))
+    monkeypatch.setattr(time, 'monotonic', lambda: next(ticks))
+
+    def fetch():
+        raise TimeoutError
+
+    assert lf.refresh_balance(tmp_path, 'live-1', fetch, now) == '잔고 조회 실패'
+    assert lf.refresh_balance(tmp_path, 'live-1', fetch, now + timedelta(seconds=71), force=True) == '잠시 후 다시 조회할 수 있습니다'
+
+
+def test_new_snapshot_remains_readable_after_an_interrupted_append(tmp_path):
+    from datetime import datetime
+
+    path = lf.balance_file(tmp_path, 'live-1')
+    path.write_bytes(b'{"time":"2026-11-30T08:00:00+09:00","total_assets":100}\n{"broken":"\xff')
+    now = datetime(2026, 11, 30, 8, 20, tzinfo=lf.KST)
+    assert lf.record_balance(tmp_path, 'live-1', {'Output_0': {'tot_aet_amt': 200}}, now)
+    latest, first = lf.balance_snapshots(path, '2026-11-30')
+    assert (latest['total_assets'], first['total_assets']) == (200, 100)
+    assert [row['total_assets'] for row in lf.balances(tmp_path, 'live-1', '2026-11-30')] == [100, 200]

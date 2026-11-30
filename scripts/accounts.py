@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
@@ -213,26 +214,54 @@ def stored(path=FILE):
     return {k: v for k, v in (_file(path)[0] or {}).items() if isinstance(v, dict)}
 
 
+@contextmanager
+def _settings_lock(path):
+    from src import file_lock
+
+    location = Path(path).resolve()
+    location.parent.mkdir(parents=True, exist_ok=True)
+    with location.with_name(location.name + '.lock').open('a', encoding='utf-8') as lock:
+        file_lock.lock(lock)
+        yield
+
+
 def save_one(key, changes, path=FILE, required=False, who='dashboard'):
     """Change one account only: read the file as it is now, apply `changes` to that record, validate that record and
     write. Other accounts stay byte-for-byte what is on disk (an invalid one is not replaced by defaults), and keys the
     caller did not pass (live_orders, hash, ...) keep their current value, so a stale screen cannot undo a newer change."""
+    with _settings_lock(path):
+        return _save_one(key, changes, path, required, who)
+
+
+def _save_one(key, changes, path, required, who):
     accounts = stored(path)
     base = accounts.get(key) or (load(path).get(key) or {})
     record = {**{k: v for k, v in base.items() if k not in ('invalid', 'mode')}, **changes}
     match = record.get('match_live') if isinstance(record.get('match_live'), dict) else None
-    if key == 'paper-shared' and match and 'budget' in changes and 'match_live' not in changes:
-        live = accounts.get(match.get('account'))
-        auto = match_values(record, live, match['positions'])['budget'] if live and not problems(live) else {}
-        manual = {k: record['budget'][k] for k in ('first_buy_krw', 'per_symbol_krw') if record['budget'].get(k) != auto.get(k)}
-        record['match_live'] = {**match, 'manual': manual or None}  # 직접 정한 값 (user 2026-11-20): kept when the live side changes
+    if key == 'paper-shared' and match and 'match_live' not in changes:
+        if 'budget' in changes and changes['budget'] != base.get('budget'):
+            raise ValueError('운용금 맞춤 중에는 대상 실계좌의 맞춤 설정에서 매수 금액을 변경하세요.')
+        if 'limits' in changes:
+            limits = paper_limits(base)
+            incoming = changes['limits']
+            if not isinstance(incoming, dict) or any(
+                    field != 'daily_buy_krw' and value != limits.get(field) for field, value in incoming.items()):
+                raise ValueError('운용금 맞춤 중에는 대상 실계좌에서 공유 보호 한도를 변경하세요.')
+            record['limits'] = {**limits, **incoming}
     issues = problems(record)
     if issues:
         raise ValueError(f'{record.get("label", key)}: ' + ' '.join(issues))
     accounts[key] = record
+    paper = accounts.get('paper-shared') or {}
+    link = paper.get('match_live')
+    if key != 'paper-shared' and isinstance(link, dict) and link.get('account') == key:
+        if record.get('kind') != 'live' or record.get('engine') != 'jev':
+            raise ValueError('맞춤을 끈 뒤 대상 계좌의 운용 방식을 변경하세요.')
+        matched = {**paper, **matched_values(paper, record, link['positions'], link.get('manual'))}
+        if issues := problems(matched):
+            raise ValueError('공유 모의계좌 맞춤 설정: ' + ' '.join(issues))
+        accounts['paper-shared'] = matched
     _write(accounts, path, required, who)
-    if key != 'paper-shared' and ((accounts.get('paper-shared') or {}).get('match_live') or {}).get('account') == key:
-        resync_match(path, who)  # the paper follows this live account's capital and limits
     return record
 
 
@@ -262,9 +291,26 @@ def match_values(paper, live, positions):
     return {'budget': {**(paper.get('budget') or {}), 'first_buy_krw': first, 'per_symbol_krw': per_symbol}, 'limits': limits}
 
 
-def set_match(account, positions=2, on=True, path=FILE, who='dashboard'):
+def matched_values(paper, live, positions, manual=None):
+    values = match_values(paper, live, positions)
+    budget, limits = values['budget'], values['limits']
+    overrides = manual if isinstance(manual, dict) else {}
+    for field in ('first_buy_krw', 'per_symbol_krw'):
+        if field in overrides:
+            budget[field] = overrides[field]
+    budget['first_buy_krw'] = min(budget['first_buy_krw'], limits['order_max_krw'])
+    budget['per_symbol_krw'] = max(budget['first_buy_krw'], min(budget['per_symbol_krw'], limits['held_max_krw']))
+    return values
+
+
+def set_match(account, positions=2, on=True, path=FILE, who='dashboard', *, manual=None):
     """Switch the paper account's match to a live account on (values written now, the previous ones kept) or off
     (the previous budget and limits restored). Returns the paper record written."""
+    with _settings_lock(path):
+        return _set_match(account, positions, on, path, who, manual)
+
+
+def _set_match(account, positions, on, path, who, manual):
     accounts = stored(path)
     paper = accounts.get('paper-shared') or load(path)['paper-shared']
     current = paper.get('match_live') if isinstance(paper.get('match_live'), dict) else None
@@ -272,34 +318,27 @@ def set_match(account, positions=2, on=True, path=FILE, who='dashboard'):
         if not current:
             return paper
         before = current.get('before') or {}
-        return save_one('paper-shared', {'budget': before.get('budget') or paper['budget'], 'limits': before.get('limits') or paper.get('limits'),
-                                         'match_live': None}, path, who=who)
+        limits = dict(before.get('limits') or paper_limits(paper))
+        limits['daily_buy_krw'] = paper_limits(paper)['daily_buy_krw']
+        return _save_one('paper-shared', {'budget': before.get('budget') or paper['budget'],
+                                         'limits': limits, 'match_live': None}, path, False, who)
     live = accounts.get(account)
-    if not live or live.get('kind') != 'live' or problems(live):
+    if not live or live.get('kind') != 'live' or live.get('engine') != 'jev' or problems(live):
         raise ValueError('맞출 실계좌를 찾지 못했습니다.')
     if type(positions) is not int or not MATCH_POSITIONS[0] <= positions <= MATCH_POSITIONS[1]:
         raise ValueError(f'동시 보유 종목 수는 {MATCH_POSITIONS[0]}~{MATCH_POSITIONS[1]}개입니다.')
     before = current['before'] if current else {'budget': paper.get('budget'), 'limits': paper.get('limits')}
-    return save_one('paper-shared', {**match_values(paper, live, positions),
-                                     'match_live': {'account': account, 'positions': positions, 'before': before}}, path, who=who)
-
-
-def resync_match(path=FILE, who='dashboard'):
-    """Rewrite the matched paper values after the live account's capital or limits changed; None when off or unchanged."""
-    accounts = stored(path)
-    paper = accounts.get('paper-shared') or {}
-    match = paper.get('match_live') if isinstance(paper.get('match_live'), dict) else None
-    live = accounts.get((match or {}).get('account'))
-    if not match or not live or problems(live):
-        return None
-    values = match_values(paper, live, match['positions'])
-    manual = match.get('manual') if isinstance(match.get('manual'), dict) else {}
-    values['budget'] = {**values['budget'], **{k: v for k, v in manual.items() if k in ('first_buy_krw', 'per_symbol_krw')}}
-    values['budget']['first_buy_krw'] = min(values['budget']['first_buy_krw'], values['limits']['order_max_krw'])
-    values['budget']['per_symbol_krw'] = max(values['budget']['first_buy_krw'], min(values['budget']['per_symbol_krw'], values['limits']['held_max_krw']))
-    if values['budget'] == paper.get('budget') and values['limits'] == paper.get('limits'):
-        return None
-    return save_one('paper-shared', values, path, who=who)
+    if manual is not None:
+        bounds = BUDGET_LIMITS['paper']
+        if (not isinstance(manual, dict) or any(k not in bounds or type(v) is not int
+                or not bounds[k][0] <= v <= bounds[k][1] for k, v in manual.items())):
+            raise ValueError('직접 지정한 매수 금액이 올바르지 않습니다.')
+    values = matched_values(paper, live, positions, manual)
+    if manual and any(values['budget'][k] != v for k, v in manual.items()):
+        raise ValueError('직접 지정한 매수 금액은 회당 매수·보유 금액 한도와 종목당 최대를 넘을 수 없습니다.')
+    return _save_one('paper-shared', {**values, 'match_live': {
+        'account': account, 'positions': positions, 'before': before, **({'manual': manual} if manual else {}),
+    }}, path, False, who)
 
 
 def _write(accounts, path, required=False, who='dashboard'):
@@ -322,7 +361,8 @@ def save(accounts, path=FILE):
         issues = problems(record)
         if issues:
             raise ValueError(f'{record.get("label", key)}: ' + ' '.join(issues))
-    _write(accounts, path)
+    with _settings_lock(path):
+        _write(accounts, path)
 
 
 def mask(number):

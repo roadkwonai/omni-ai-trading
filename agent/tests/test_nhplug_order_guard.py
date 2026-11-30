@@ -925,3 +925,12 @@ def test_paper_buy_window_moves_with_a_shifted_exchange_day(tmp_path, monkeypatc
         before = len(broker.sent)
         adapter(broker).call_tool('call_api', BUY)
         assert (len(broker.sent) > before) is allowed, (h, m)
+
+
+def test_readonly_allows_only_exact_nh_cash_flow_operation():
+    broker = Broker(result({'Output_0': []}))
+    reader = adapter(broker, mode='readonly')
+    operation = 'commonInquiryDepositWithdrawal'
+    assert reader.call_tool('call_api', {'operationId': operation, 'input': {}})['status'] == 'ok'
+    assert reader.call_tool('call_api', {'operationId': operation + 'Other', 'input': {}})['status'] == 'error'
+    assert [args['operationId'] for _, args in broker.sent] == [operation]

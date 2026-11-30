@@ -17,13 +17,14 @@ import base64
 import io
 from datetime import datetime
 from decimal import Decimal
+from functools import lru_cache
 
 from src import file_lock
 from src.config.loader import load_agent_config
 from src.tools.mcp import MCPServerAdapter
 from src.tools.nhplug_calendar import check_session
 from kr_swing_v5_forward import read_paginated
-from jev_request import JevRequestRejected, JevResponseRejected, prepare_request, usage_tokens, validate_choice
+from jev_request import JevRequestRejected, JevResponseRejected, post_jev, prepare_request, usage_tokens, validate_choice
 from jev_request import jev_json_safe as jev_json_safe
 from paper_ai_modes import DECISIONS_MODEL, JEV_MODEL
 import nh_etf_paper_runner as old
@@ -253,12 +254,9 @@ def jev(bars, news):
         'assets': {ref: {'type': 'image', 'format': 'png', 'data_base64': base64.b64encode(image).decode('ascii')}},
         'questions': {'candidate': {'type': 'choice', 'instructions': 'Which paper-trading candidate is supported by the chart and news?',
         'criteria': {'WAIT': 'insufficient evidence', 'K200': 'KODEX 200', 'INV': 'KODEX inverse'}}}}
-    req = urllib.request.Request('https://api.typesafe.ai/v1/systemone', data=json.dumps(payload, ensure_ascii=False).encode(),
-        headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', 'TypeSafe-Danger-Zone-Images': 'true'})
     from jev_activity import regular_request
     with regular_request():
-        with urllib.request.urlopen(req, timeout=25) as response:
-            result = json.load(response)
+        result = post_jev(json.dumps(payload, ensure_ascii=False).encode(), key)
     answer = result.get('answers', {}).get('candidate', {})
     if answer.get('choice') not in ('WAIT', *SYMBOLS):
         raise ValueError('invalid Jev response')
@@ -393,11 +391,30 @@ def record_jev_http_error(exc, payload, body, image, question, path=None, *, tim
     record('jev_http_error', details, path=path)
 
 
+@lru_cache(maxsize=8)
+def render_jev_chart(panels):
+    from nh_jev_compare import plt
+
+    columns = 2 if len(panels) <= 8 else 3
+    rows = -(-len(panels) // columns)
+    fig, axes = plt.subplots(rows, columns, figsize=(12, min(12, 3 * rows)), layout='constrained', squeeze=False)
+    try:
+        for ax, (name, closes) in zip(axes.flat, panels):
+            ax.plot(closes)
+            ax.set_title(f'{name} 1-minute closes, last {len(closes)} min')
+        for ax in list(axes.flat)[len(panels):]:
+            ax.axis('off')
+        out = io.BytesIO()
+        fig.savefig(out, format='png', dpi=100)
+        return out.getvalue()
+    finally:
+        plt.close(fig)
+
+
 def _jev7_question(bars, news, question, criteria, position=None, investor=None, instructions=None, extra_state=None, *,
                     program_research_db=None):
     from etf_news import JEV_NEWS_MAX_MINUTES, JEV_NEWS_PRIORITY_MINUTES, jev_market_headlines, no_fresh_news, supplement_jev_topics
     from etf_universe import SYMBOLS as universe
-    from nh_jev_compare import plt
     from research_store import record, record_input
 
     started = time.monotonic()
@@ -409,22 +426,9 @@ def _jev7_question(bars, news, question, criteria, position=None, investor=None,
     if not key:
         raise ValueError('JEV_API_KEY missing')
     names = [name for name in universe if name in bars] + sorted(name for name in bars if name not in universe)
-    columns = 2 if len(names) <= 8 else 3
-    rows = -(-len(names) // columns)
     chart_started = time.monotonic()
-    # Jev rejects larger images ("Invalid image dimensions" at 1200x1800); keep the original 1200x1200 canvas.
-    fig, axes = plt.subplots(rows, columns, figsize=(12, min(12, 3 * rows)), layout='constrained', squeeze=False)
-    try:
-        for ax, name in zip(axes.flat, names):
-            ax.plot([int(Decimal(str(row['stck_prpr']))) for row in reversed(chart_bars[name])])
-            ax.set_title(f'{name} 1-minute closes, last {len(chart_bars[name])} min')
-        for ax in list(axes.flat)[len(names):]:
-            ax.axis('off')
-        out = io.BytesIO()
-        fig.savefig(out, format='png', dpi=100)
-        image = out.getvalue()
-    finally:
-        plt.close(fig)
+    panels = tuple((name, tuple(int(Decimal(str(row['stck_prpr']))) for row in reversed(chart_bars[name]))) for name in names)
+    image = render_jev_chart(panels)
     chart_ms = round((time.monotonic() - chart_started) * 1000, 2)
     digest = hashlib.sha256(image).hexdigest()
     ref = 'chart-' + digest[:20]
@@ -438,6 +442,14 @@ def _jev7_question(bars, news, question, criteria, position=None, investor=None,
                                   'estimate and a type in its not_tallied_yet is unknown, not zero, as is any type left out. ETF figures include liquidity-provider trades.')
     if extra_state:
         state.update(extra_state)
+    include_learning = not program_review and question in ('watchlist', 'candidate')
+    if include_learning:
+        from selection_learning import brief
+
+        if learning := brief(now=datetime.now(old.KST)):
+            state['selection_learning'] = learning
+    if not program_review:
+        state = jev_context.compact_history(state, candidate_codes=criteria)
     state['chart_as_of'] = {name: str((bars[name] or [{}])[0].get('bsop_time', '')) for name in names}  # newest bar per panel (HHMMSS)
     instructions = instructions or (
         'Should this held paper position be kept or sold early? Read position (return, exit profile, stop/target/trailing '
@@ -473,32 +485,35 @@ def _jev7_question(bars, news, question, criteria, position=None, investor=None,
             state['recent_news_headlines'] = [
                 {k: item[k] for k in ('title', 'published', 'source', 'topic', 'news_role') if k in item} for item in fresh_news]
         try:
-            prepared = prepare_request(payload, image, ref)
+            optional = () if program_review else ('trading_journal', 'past_falls_reference', 'own_track_record')
+            prepared = prepare_request(payload, image, ref, optional_state=optional, learning_summary=include_learning,
+                                       compact_state=None if program_review else jev_context.compact_current_context)
         except JevRequestRejected as exc:
             record('jev_request_rejected', {'time': datetime.now(old.KST).isoformat(), 'model': JEV_MODEL, 'question': question,
-                   'reason': str(exc), 'image_bytes': len(image), 'criteria_count': len(criteria), 'chart_ms': chart_ms},
+                   'reason': str(exc), 'image_bytes': len(image), 'criteria_count': len(criteria), 'chart_ms': chart_ms,
+                   **({'context_preflight': exc.context} if exc.context else {})},
                    path=program_research_db)
             raise
+        local_summary = state.get('intraday_summary') if prepared.context.get('compacted') else None
         payload, body = prepared.payload, prepared.body
         state = payload['state']
-        req = urllib.request.Request('https://api.typesafe.ai/v1/systemone', data=body,
-            headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', 'TypeSafe-Danger-Zone-Images': 'true'})
         api_started = time.monotonic()
 
         def reject_response(reason, kind='jev_response_rejected'):
             ended = time.monotonic()
             record(kind, {'time': datetime.now(old.KST).isoformat(), 'model': JEV_MODEL,
                    'question': question, 'reason': reason, 'request_bytes': len(body), 'request_metrics': {
-                       'chart_ms': chart_ms, 'api_ms': round((ended - api_started) * 1000, 2),
+                       'chart_ms': chart_ms, 'context_preflight': prepared.context,
+                       'api_ms': round((ended - api_started) * 1000, 2),
                        'total_ms': round((ended - started) * 1000, 2)}}, path=program_research_db)
 
         try:
-            with urllib.request.urlopen(req, timeout=25) as response:
-                result = json.load(response)
+            result = post_jev(body, key)
         except HTTPError as exc:
             failed_at = time.monotonic()
             record_jev_http_error(exc, payload, body, image, question, path=program_research_db,
-                                  timings={'chart_ms': chart_ms, 'api_ms': round((failed_at - api_started) * 1000, 2),
+                                  timings={'chart_ms': chart_ms, 'context_preflight': prepared.context,
+                                           'api_ms': round((failed_at - api_started) * 1000, 2),
                                            'total_ms': round((failed_at - started) * 1000, 2)})
             raise
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -519,15 +534,20 @@ def _jev7_question(bars, news, question, criteria, position=None, investor=None,
     metrics = {'model': result['model'], 'input_tokens': usage_tokens(result), 'request_bytes': len(body),
                'image_pixels': prepared.image_pixels, 'image_bytes': len(image), 'criteria_count': len(criteria),
                'question_count': len(questions), 'chart_ms': chart_ms, 'api_ms': api_ms,
+               'context_preflight': prepared.context,
                'total_ms': round((time.monotonic() - started) * 1000, 2)}
     # The full input (state, choices, instructions; not the image) is kept once, so a decision can be replayed later.
     engine = 'jev_program_paper' if program_review else 'jev'
     store = {'path': program_research_db} if program_review else {}
     sent_question = payload['questions'][question]
+    archived_answer = {**candidate, 'request_metrics': metrics}
+    if local_summary:
+        # Keep the display snapshot in the same row as the transmitted input.
+        archived_answer['local_intraday_summary'] = jev_json_safe(local_summary)
     input_digest = record_input(engine, question, {'state': state, 'question': question, 'model': payload['model'],
                                                    'criteria': sent_question['criteria'], 'instructions': sent_question['instructions'],
                                                    'chart_sha256': digest, **({'news_backfill': backfill} if backfill else {})},
-                                {**candidate, 'request_metrics': metrics}, **store)
+                                archived_answer, **store)
     evidence = {} if program_review else jev_context.parse(answers)
     if evidence and input_digest:
         from research_store import record_evidence

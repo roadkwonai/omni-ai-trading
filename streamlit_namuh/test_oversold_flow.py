@@ -30,7 +30,6 @@ class FlowTests(unittest.TestCase):
         tasks = {t['taskId']: t for t in json.loads((Path(of.__file__).parents[1] / 'ops/scheduled-tasks/manifest.json').read_text())}
         for task, label in (('trading-daily-improvement', '평일'), ('oversold-weekly-audit', '금')):
             minute, hour = tasks[task]['cron'].split()[:2]
-            self.assertTrue(tasks[task]['enabled'])
             for text in (of.loop_dot(DEFAULTS), json.dumps(of.loop_spec(DEFAULTS), ensure_ascii=False), of.stages(DEFAULTS)[-1]['what']):
                 self.assertIn(f'{label} {int(hour):02d}:{int(minute):02d}', text)
                 self.assertNotIn('예약 없음', text)

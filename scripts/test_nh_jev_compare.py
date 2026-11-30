@@ -25,7 +25,7 @@ class JevComparisonTests(unittest.TestCase):
             self.assertTrue(data['assets'][data['state']['chart']]['data_base64'])
             self.assertEqual(set(data['questions']['candidate']['criteria']), set(bars) | {'WAIT'})
             return Result()
-        with patch.object(j,'dotenv_values',return_value={'JEV_API_KEY':'test'}), patch.object(j.urllib.request,'urlopen',side_effect=call):
+        with patch.object(j,'dotenv_values',return_value={'JEV_API_KEY':'test'}), patch('jev_request.urllib.request.urlopen',side_effect=call):
             answer=j.jev(bars,[])
         self.assertEqual(answer['candidate']['choice'],'WAIT')
         self.assertAlmostEqual(answer['estimated_usd'],0.000042)

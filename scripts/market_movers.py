@@ -53,6 +53,8 @@ RATE_LIMIT_WAIT = 1.0  # one more ask after a rate-limit refusal, so the stock s
 
 def scan(read, universe, gap=0.0, clock=time.monotonic, sleep=time.sleep):
     from nh_live_broker import rate_limited
+    from src.tools.nh_budget import NHReadBudgetDeferred
+
     rows, last = [], None
     for code, meta in universe.items():
         try:
@@ -61,6 +63,8 @@ def scan(read, universe, gap=0.0, clock=time.monotonic, sleep=time.sleep):
                     sleep(max(0.0, last + gap - clock()))
                 last = clock()
                 response = read.call_tool('get_stock_price', {'stock_code': code})
+                if response.get('error_type') == NHReadBudgetDeferred.__name__:
+                    raise NHReadBudgetDeferred('NH quote scan deferred by local budget')
                 if retry is None or not rate_limited(response):
                     break
                 sleep(retry)
@@ -126,7 +130,9 @@ def nh_candidates(read, universe, candidates, by_code):
         by_code[code] = {**by_code[code], 'source': 'kiwoom'}
     for row in scan(read, {c: universe[c] for c in candidates if c in universe}, gap=SCAN_GAP):
         by_code[row['code']] = row
-        candidates[row['code']] = {**row, 'reasons': candidates[row['code']]['reasons']}
+        old = candidates[row['code']]
+        candidates[row['code']] = {**row, 'reasons': old['reasons'],
+                                   **({'early_candidate': old['early_candidate']} if 'early_candidate' in old else {})}
     for code, entry in candidates.items():
         if by_code.get(code, {}).get('source') == 'kiwoom':
             candidates[code] = {**entry, 'source': 'kiwoom'}  # NH did not answer: Kiwoom's figures, marked
@@ -192,6 +198,27 @@ def rank(rows):
                 entry = candidates.setdefault(code, {**by_code[code], 'reasons': []})
                 entry['reasons'].append(labels[key])
     return rankings, candidates, by_code
+
+
+def include_early_candidate(candidates, rows, early, *, enable_early=False, eligible=lambda code, row: True):
+    """Use at most one existing eligible slot for an early candidate."""
+    result = dict(candidates)
+    if not enable_early:
+        return result
+    for code, details in early.items():
+        row = rows.get(code)
+        if not isinstance(row, dict) or not eligible(code, row):
+            continue
+        if code in result:
+            result[code] = {**result[code], 'early_candidate': details}
+            return result
+        slots = [c for c in list(result)[1:] if eligible(c, result[c])]
+        if not slots:
+            return result
+        del result[slots[-1]]
+        result[code] = {**row, 'reasons': ['조기 강도 관찰'], 'early_candidate': details}
+        return result
+    return result
 
 
 # 주도 테마 동반주 (user 2026-11-19, docs/theme-slot-plan-2026-11-19.md): 11-19 the rise slots went to one theme's
@@ -457,19 +484,40 @@ def main():
             quoted, source = targets(universe, lambda line: print(line, flush=True))
             rows, quote_source = quote_rows(read, quoted, lambda line: print(line, flush=True))
             rankings, candidates, by_code = rank(rows)
+            from early_candidate_scan import discover
+            from market_context import load_cached
+            from strategy_settings import read_settings
+
+            scan_at = datetime.now(KST)
+            previous = load_cached(ROOT / 'movers.json') or {}
+            scan_rows = {row['code']: {**{key: row.get(key) for key in ('price', 'change_pct', 'volume', 'value_mil', 'index')},
+                                       'source': quote_source} for row in rows}
+            scan_payload = {'time': scan_at.isoformat(), 'quote_source': quote_source, 'early_scan_rows': scan_rows}
+            early = discover(previous, scan_payload, load_cached(ROOT / 'market-context.json'))
             if quote_source == 'kiwoom':
                 nh_candidates(read, universe, candidates, by_code)
             picks = theme_round(read, universe, candidates, datetime.now(KST), lambda line: print(line, flush=True))
             for pick in picks:
                 candidates[pick['code']] = pick
                 by_code[pick['code']] = {k: v for k, v in pick.items() if k not in ('reasons', 'theme_group')}
+            if read_settings(ROOT)[0].get('early_pullback_on', 0):
+                from nh_paper_isolated import SPLIT_TRANCHE_KRW
+                from src.tools.nh_buy_pause import buy_paused
+
+                def eligible(code, row):
+                    price = row.get('price')
+                    return type(price) in (int, float) and 0 < price <= SPLIT_TRANCHE_KRW and not buy_paused(code)
+
+                candidates = include_early_candidate(candidates, by_code, early, enable_early=True, eligible=eligible)
             payload = {'time': datetime.now(KST).isoformat(), 'scanned': len(rows), 'source': source, 'quote_source': quote_source,
                        'universe': len(universe),
                        'seconds': round(time.time() - started, 1), 'rankings': rankings,
                        'candidates': candidates, 'theme_picks': [{'code': p['code'], 'group': p['theme_group']} for p in picks],
-                       'rows': {c: by_code[c] for c in [*(c for r in rankings.values() for c in r), *(p['code'] for p in picks)]}}
+                       'rows': {c: by_code[c] for c in [*(c for r in rankings.values() for c in r),
+                                                        *(p['code'] for p in picks), *early]},
+                       'early_scan_time': scan_at.isoformat(), 'early_scan_rows': scan_rows, 'early_candidates': early}
             write(ROOT / 'movers.json', payload)
-            research_store.record('movers', payload)
+            research_store.record('movers', {key: value for key, value in payload.items() if key != 'early_scan_rows'})
             print(json.dumps({'time': now.isoformat(timespec='seconds'), 'scanned': len(rows),
                               'candidates': list(candidates)}, ensure_ascii=False), flush=True)
             import watchlist

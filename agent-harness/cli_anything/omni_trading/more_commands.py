@@ -292,11 +292,15 @@ def account_checklist(key):
 def live_balance(key):
     """실계좌 잔고와 보유(외부 조회, 주문 없음)"""
     from nh_live_broker import BALANCE_TOTALS, orderable_cash, read_linked_balance
-    record = live_record(nh(), key)
+    from live_fills import record_balance
+
+    root = nh()
+    record = live_record(root, key)
     try:
         data, at = read_linked_balance(readonly(), key, record)
     except Exception as exc:  # noqa: BLE001 - a broker message may hold an account
         raise Refused(f'실계좌 잔고를 조회하지 못했습니다({type(exc).__name__}).', code=6) from None
+    record_balance(root, key, data, at, every=0)
     keep = ('iem_cd', 'iem_nm', 'rsdl_qty', 'phs_pr', 'now_pr', 'eal_amt', 'eal_pls_amt')
     return {'time': at.isoformat(timespec='seconds'), 'orderable_cash': orderable_cash(data['Output_0']), 'totals': {k: data['Output_0'].get(k) for k in BALANCE_TOTALS},
             'holdings': [{k: r.get(k) for k in keep if r.get(k) is not None} for r in data['Output_1'] if isinstance(r, dict) and r.get('rsdl_qty')]}

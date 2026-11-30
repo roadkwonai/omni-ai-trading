@@ -1,4 +1,4 @@
-"""Shared Markdown reader for archived reports and trading journals."""
+"""Shared Markdown reader for dashboard reports and trading journals."""
 from __future__ import annotations
 
 import json
@@ -145,12 +145,14 @@ def _render_body(body, summary, *, premarket, show_title):
         st.markdown(report_markup(text))
 
 
-def render_report_body(body, summary='', *, premarket=False, journal=False, trade_section=None, chart_fallback=None):
+def render_report_body(body, summary='', *, premarket=False, journal=False, show_title=False, trade_section=None,
+                       chart_fallback=None):
     from journal_trade_results import without_markers, without_table
 
     st.html(_READING)
     body = without_markers(without_table(body) if trade_section else body)
     body = format_report_markdown(body)
+    show_title = show_title or journal
     with st.container(key='journal_prose' if journal else 'library_prose'):
         if chart_fallback and not _chart_sources(body):
             sources = _chart_sources(chart_fallback() or '')
@@ -161,9 +163,9 @@ def render_report_body(body, summary='', *, premarket=False, journal=False, trad
                 _embedded_chart(source)
         match = _TRADE_SECTION.search(body) if trade_section else None
         if not match:
-            _render_body(body, summary, premarket=premarket, show_title=journal)
+            _render_body(body, summary, premarket=premarket, show_title=show_title)
             return
-        _render_body(body[:match.start()], summary, premarket=False, show_title=journal)
+        _render_body(body[:match.start()], summary, premarket=False, show_title=show_title)
         content = re.sub(r'\n+[ \t]*---[ \t]*\s*\Z', '', match[2]).strip()
         detail = re.search(r'^### ', content, re.M)
         overview = content[:detail.start()].strip() if detail else content

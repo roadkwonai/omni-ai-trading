@@ -10,6 +10,17 @@ from zoneinfo import ZoneInfo
 
 import trading_journal as tj
 
+
+def test_journal_system_preserves_selection_replay_counts(tmp_path, monkeypatch):
+    import daily_improvement
+
+    summary = {'status': 'replayed', 'checked': 4, 'would_wait': 3,
+               'would_pass': 0, 'unverified': 1}
+    monkeypatch.setattr(tj, 'ROOT', tmp_path)
+    monkeypatch.setattr(tj, 'REVIEWS', tmp_path)
+    monkeypatch.setattr(daily_improvement, 'build', lambda day: {'selection_replay': summary})
+    assert tj.system('2026-11-30')['selection_replay'] == summary
+
 KST = ZoneInfo('Asia/Seoul')
 
 

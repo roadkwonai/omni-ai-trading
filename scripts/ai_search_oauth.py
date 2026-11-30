@@ -27,7 +27,7 @@ def login_codex(binary: str, env: dict[str, str]) -> None:
     """Run Codex OAuth without changing the user's regular Codex profile."""
     if os.name != 'posix':
         raise ValueError('이 운영체제에서는 공식 Codex CLI에서 직접 로그인하세요.')
-    import fcntl
+    from src import file_lock
 
     profile = codex_home()
     try:
@@ -38,9 +38,9 @@ def login_codex(binary: str, env: dict[str, str]) -> None:
         lock_path = profile / '.login.lock'
         flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
         lock_fd = os.open(lock_path, flags, 0o600)
-        with os.fdopen(lock_fd, 'r+') as lock:
+        with os.fdopen(lock_fd, 'r+', encoding='utf-8') as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_lock.lock(lock, blocking=False)
             except BlockingIOError:
                 raise ValueError('이미 Codex 로그인을 진행하고 있습니다.') from None
 

@@ -64,7 +64,7 @@ def _account(profile):
     env = _env(profile)
     try:
         if profile['provider'] == 'Claude':
-            out = subprocess.run([binary, 'auth', 'status', '--json'], capture_output=True, text=True, env=env, timeout=8)
+            out = subprocess.run([binary, 'auth', 'status', '--json'], capture_output=True, text=True, env=env, timeout=8, encoding='utf-8')
             info = json.loads(out.stdout)
             account = info.get('email') or info.get('userId')
             if out.returncode or not info.get('loggedIn') or not account:
@@ -192,7 +192,7 @@ def _test_model(profile, prompt):
         args = dispatch._commands(provider, binary, model, work, [], work)
         try:
             out = subprocess.run(args, input=prompt, capture_output=True, text=True, cwd=work,
-                                 env=_env(profile), timeout=60)
+                                 env=_env(profile), timeout=60, encoding='utf-8')
             response, used = dispatch._response(provider, out.stdout) if out.returncode == 0 else (None, None)
         except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
             response, used = None, None

@@ -292,3 +292,47 @@ class V2Tests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_regular_jev_history_limits_keep_nxt_and_source_times():
+    import jev_context
+
+    nxt = {'observed_at': '2026-11-30T08:55:00+09:00', 'rows': [{'code': '005930', 'last_time': '08:49'}]}
+    market = {'global_intraday': {'NQ': {'as_of': '08:50'}}}
+    news = [{'title': '시장 뉴스', 'published': '2026-11-30T08:30:00+09:00', 'link': 'https://example.com'}] * 20
+    state = {'premarket_context': {'nxt_premarket': nxt, 'news': news, 'impact_context': 'x' * 25000},
+             'market_regime_themes_global': market,
+             'trading_journal': {'sessions': [{'day': '2026-11-27', 'lessons': ['유동성 확인']}] * 3,
+                                 'periods': ['x' * 17000]}}
+    result = jev_context.compact_history(state)
+    assert result['premarket_context']['nxt_premarket'] == nxt
+    assert result['market_regime_themes_global'] == market
+    assert len(result['premarket_context']['news']) == 5
+    assert 'impact_context' not in result['premarket_context']
+    assert result['trading_journal']['sessions'] == [{'day': '2026-11-27', 'lessons': ['유동성 확인']}]
+    assert 'periods' not in result['trading_journal']
+    assert len(state['premarket_context']['news']) == 20
+
+
+def test_jev_chart_reuses_identical_panels_but_redraws_changed_prices():
+    from nh_etf_auto_v2 import render_jev_chart
+    from nh_jev_compare import plt
+
+    panels = (('K200', (100, 103, 102)),)
+    with unittest.mock.patch.object(plt, 'subplots', wraps=plt.subplots) as draw:
+        first = render_jev_chart(panels)
+        assert render_jev_chart(panels) == first
+        assert render_jev_chart((('K200', (100, 103, 108)),)) != first
+        assert draw.call_count == 2
+
+
+def test_jev_overnight_context_keeps_positions_and_candidates():
+    from jev_context import compact_history
+
+    stocks = {code: {'titles': [{'title': code}]} for code in ('005930', '000660', '123456', '456789')}
+    state = {'position': {'symbol': '005930'}, 'watchlist_details': {'000660': {}},
+             'premarket_context': {'overnight_material': {'observed_at': '08:45', 'stocks': stocks}}}
+    brief = compact_history(state, candidate_codes=('123456', 'WAIT'))['premarket_context']['overnight_material']
+    assert brief['observed_at'] == '08:45'
+    assert set(brief['stocks']) == {'005930', '000660', '123456'}
+    assert len(stocks) == 4

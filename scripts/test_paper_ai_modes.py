@@ -190,7 +190,7 @@ class PaperModesTests(unittest.TestCase):
                 self.assertEqual(runner.cycle(db,Reader(),object(),ACCOUNT,root,False,NOW,etf7=True),'would_buy')
             with sqlite3.connect(root/'trading-ledger.sqlite3') as ledger:
                 events=[(kind,json.loads(data)) for kind,data in ledger.execute('SELECT event,data FROM events_v2 ORDER BY offset')]
-            self.assertEqual([kind for kind,_ in events], ['market_context','jev_shadow','v2_entry_gate'])
+            self.assertEqual([kind for kind,_ in events], ['market_context','jev_shadow','entry_market_check','entry_market_check','v2_entry_gate'])
             self.assertEqual(events[0][1]['context'],'entry')
             self.assertEqual(events[0][1]['universe'],'etf7')
             self.assertEqual(events[0][1]['cycle_id'],events[1][1]['cycle_id'])

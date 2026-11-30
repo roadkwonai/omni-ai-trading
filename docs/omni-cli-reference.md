@@ -1703,6 +1703,7 @@ nhplug 아래 DB를 읽기 전용 SELECT 한 문장으로 조회
 | `strategy.strength_change_min` | 관심종목 강도 진입: 전일 대비 최소 상승 % | 0.0~10.0 | `2.0` | 다음 회차 |
 | `strategy.strength_change_max` | 관심종목 강도 진입: 전일 대비 최대 상승 % | 5.0~29.0 | `25.0` | 다음 회차 |
 | `strategy.strength_review_trial_on` | 주문 없는 모의 검증에서만 관심종목 강도 진입 보호 적용 (1=켬) | 0~1 | `0` | 다음 회차 |
+| `strategy.early_pullback_on` | 조기 관찰 후보의 첫 눌림·회복 진입 (1=켬) | `0.0` \| `1.0` | `0` | 다음 회차 |
 | `strategy.ipo_days` | 신규주: 상장 후 거래일 수 (0=끔) | 0~5 | `2` | 다음 회차 |
 | `strategy.ipo_size_pct` | 신규주: 분할 1회 매수 금액 대비 % | 10~100 | `50` | 다음 회차 |
 | `strategy.ipo_near_high_pct` | 신규주: 당일 고가 대비 허용 % 이내 | 0.5~15.0 | `3.0` | 다음 회차 |

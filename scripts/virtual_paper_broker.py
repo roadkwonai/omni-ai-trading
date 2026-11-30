@@ -49,6 +49,10 @@ def rate_limited(response):
     return 'rate_limit' in text or 'IGW42902' in text or '유량' in text
 
 
+class QuoteBudgetDeferred(ValueError):
+    """The shared local budget held a quote before dispatch."""
+
+
 class VirtualBroker:
     def __init__(self, path, read, cash=10_000_000, clock=None, limits=None, fee=0.0):
         self.fee = fee
@@ -76,8 +80,18 @@ class VirtualBroker:
             time.sleep(wait)
             response = self.read.call_tool('get_stock_price', {'stock_code': symbol})
         if not isinstance(response, dict) or response.get('status') != 'ok':
-            raise ValueError('quote unavailable')
-        quote = self.fresh_quote(response.get('data') or {}, symbol, self.clock())  # when it arrived: a slow answer is not a future quote
+            error_type = response.get('error_type') if isinstance(response, dict) else None
+            if error_type == 'NHReadBudgetDeferred':
+                raise QuoteBudgetDeferred(f'quote unavailable {symbol} (local read budget)')
+            reason = 'NH rate limit' if rate_limited(response) else 'read response failed'
+            raise ValueError(f'quote unavailable {symbol} ({reason})')
+        data = response.get('data')
+        if not isinstance(data, dict):
+            raise ValueError(f'quote unavailable {symbol} (invalid quote payload)')
+        try:
+            quote = self.fresh_quote(data, symbol, self.clock())
+        except ValueError as exc:
+            raise ValueError(f'{exc} [{symbol}]') from exc
         bid, ask = quote.get('bidp'), quote.get('askp')
         if type(bid) is not int or type(ask) is not int or not 0 < bid <= ask:
             raise ValueError('invalid bid/ask')

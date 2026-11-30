@@ -44,6 +44,113 @@ def change_text(key, value):
     return f'{LABELS[key]} {value}'
 
 
+
+REENTRY_STATUS = {'allowed': '허용', 'blocked': '차단', 'unknown': '확인 불가', 'out_of_scope': '대상 아님'}
+REENTRY_REASONS = {
+    'price_floor_off': '직전 매도가 제한 끔',
+    'below_exit': '직전 매도가 이하',
+    'missing_market': '시황 자료 부족',
+    'stop_unconfirmed': '손절 체결 미확인',
+    'flat_unconfirmed': '잔량 0 확인 불가',
+    'existing_gate_blocked': '기존 진입 조건 차단',
+    'price_unconfirmed': '현재가 또는 직전 매도가 미확인',
+    'below_exit_floor': '직전 매도가 이하',
+    'existing_gate_unconfirmed': '기존 진입 조건 확인 불가',
+    'above_exit_floor': '직전 매도가 초과',
+    'floor_disabled': '직전 매도가 제한 미적용',
+    'exit_time_unconfirmed': '청산 시각 미확인',
+    'cooldown': '손절 후 5분 대기',
+    'reentry_history_unconfirmed': '당일 재진입 이력 미확인',
+    'daily_reentry_limit': '당일 재진입 횟수 초과',
+    'market_unconfirmed': '시황 자료 부족',
+    'market_recovered': '시장 회복 확인',
+    'rebound_evidence_unconfirmed': '반등 근거 미확인',
+    'stale_jev': 'Jev 판단 시각 만료',
+    'weak_rebound': '반등 조건 미충족',
+    'rebound_exception': '약세장 반등 예외 조건 충족',
+}
+
+
+def load_reentry_study(directory, day, now=None):
+    """Read the dated research snapshot once per filesystem revision."""
+    from datetime import date, datetime, timedelta
+    from pathlib import Path
+    from zoneinfo import ZoneInfo
+    from market_context import load_cached
+
+    try:
+        if date.fromisoformat(day).isoformat() != day:
+            return {'status': 'invalid'}
+        path = Path(directory) / f'adaptive-reentry-{day}.json'
+        stamp = datetime.fromtimestamp(path.stat().st_mtime, ZoneInfo('Asia/Seoul'))
+        now = now or datetime.now(ZoneInfo('Asia/Seoul'))
+        report = load_cached(path)
+        if (not isinstance(report, dict) or report.get('day') != day
+                or not isinstance(report.get('results'), list)):
+            return {'status': 'invalid'}
+        if stamp > now or (now.date().isoformat() == day and now - stamp > timedelta(minutes=65)):
+            return {'status': 'stale', 'updated_at': stamp, 'report': report}
+        return {'status': 'ok' if report['results'] else 'empty', 'updated_at': stamp, 'report': report}
+    except FileNotFoundError:
+        return {'status': 'missing'}
+    except (OSError, TypeError, ValueError):
+        return {'status': 'invalid'}
+
+
+def reentry_study_rows(results):
+    summary = {label: 0 for label in REENTRY_STATUS.values()}
+    rows = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        policies = item.get('policies')
+        policies = policies if isinstance(policies, dict) else {}
+        row = {'시각': str(item.get('time') or '미확인'), '종목': str(item.get('symbol') or '미확인'),
+               '직전 매도가': item.get('exit_price'), '판정가': item.get('price')}
+        for key, label in (('off', '제한 끔'), ('on', '제한 켬'), ('adaptive', '상황별')):
+            value = policies.get(key)
+            value = value if isinstance(value, dict) else {}
+            status = REENTRY_STATUS.get(value.get('status'), '확인 불가')
+            row[label] = status
+            if key == 'adaptive':
+                summary[status] += 1
+                reason = value.get('reason')
+                row['상황별 사유'] = REENTRY_REASONS.get(reason, reason if isinstance(reason, str) else '판정 자료 부족')
+                fraction = value.get('size_fraction')
+                row['상황별 매수 크기'] = f'{fraction * 100:g}%' if type(fraction) in (int, float) and 0 <= fraction <= 1 else '미확인'
+        rows.append(row)
+    return summary, rows
+
+
+def render_reentry_study(day):
+    import streamlit as st
+    from pathlib import Path
+
+    st.subheader('손절 후 재진입 비교')
+    st.caption('연구 기록으로 세 정책의 판단을 비교합니다. 설정 변경이나 주문에 반영되지 않습니다.')
+    st.caption('제한 끔 · 직전 매도가 조건 미적용 / 제한 켬 · 직전 매도가 초과 확인 / 상황별 · 약세와 반등 근거를 함께 확인')
+    st.caption('상황별 규칙은 손절 후 5분과 동일일 1회 조건을 확인합니다. '
+               '약세장 직전 매도가 아래 예외에는 반등 분봉 2개, 거래량 1.2배, 섹터·재료와 '
+               '60초 이내 Jev BUY 신뢰도 0.6 이상이 필요합니다.')
+    study = load_reentry_study(Path(__file__).resolve().parents[1] / '.scratch', day)
+    status = study['status']
+    if status == 'missing':
+        st.info('선택한 날짜의 재진입 비교 기록이 아직 없습니다.')
+        return
+    if status == 'invalid':
+        st.warning('재진입 비교 기록을 읽을 수 없거나 날짜가 일치하지 않습니다.')
+        return
+    if status == 'stale':
+        st.warning(f"비교 기록 갱신이 지연됐습니다. 마지막 기록 {study['updated_at']:%m/%d %H:%M KST}")
+    else:
+        st.caption(f"기록 갱신 {study['updated_at']:%m/%d %H:%M KST}")
+    summary, rows = reentry_study_rows(study['report']['results'])
+    if not rows:
+        st.caption('확인된 손절 후 재진입 후보가 없습니다.')
+        return
+    st.caption('상황별 판정 ' + ' · '.join(f'{label} {count}건' for label, count in summary.items()))
+    st.dataframe(rows, hide_index=True, alt='손절 후 재진입 정책별 비교')
+
 def render(settings, events, day, save, limits=None, budget=None, prefix=''):
     """The 제한 규칙 view; `save({key: value})` writes the switches and values (raises ValueError on a bad value)."""
     import streamlit as st
@@ -117,3 +224,4 @@ def render(settings, events, day, save, limits=None, budget=None, prefix=''):
             except (OSError, ValueError) as exc:
                 st.error(f'저장하지 못했습니다: {exc}')
     st.caption('모의계좌 실행기의 규칙입니다. 실계좌 미러는 엔진 체결 원장을 따라가며 자기 한도(운용금·하루 손실·회당 한도·새 종목·손절)를 따로 지킵니다.')
+    render_reentry_study(day)

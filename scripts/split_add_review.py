@@ -11,7 +11,7 @@ from statistics import mean
 
 def review(root, start, end):
     quotes, reasons = defaultdict(list), Counter()
-    with (root / 'events.jsonl').open() as stream:
+    with (root / 'events.jsonl').open(encoding='utf-8') as stream:
         for line in stream:
             try:
                 row = json.loads(line)

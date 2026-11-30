@@ -14,6 +14,18 @@ def ro_connect(path, timeout=5.0):
     return closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=timeout))
 
 
+def database_revision(path):
+    """Identity of the main file and WAL for read-only caches."""
+    def identity(file):
+        try:
+            stat = file.stat()
+            return (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        except FileNotFoundError:
+            return None
+
+    return identity(Path(path)), identity(Path(f'{path}-wal'))
+
+
 def day_rows(path, day):
     """(rows whose own "time" falls on `day` (YYYY-MM-DD), lines of that day that did not parse); (None, 0) when the file
     cannot be read. A line that only mentions the day (a daily bar, a news date) is not that day's row."""

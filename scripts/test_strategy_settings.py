@@ -9,6 +9,17 @@ import nh_paper_isolated as p
 
 
 class StrategySettingsTests(unittest.TestCase):
+    def test_early_pullback_stays_off_for_existing_settings_and_requires_a_switch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            old = {key: value for key, value in s.DEFAULTS.items() if key != 'early_pullback_on'}
+            (Path(temp) / s.FILE).write_text(json.dumps(old))
+            settings, status = s.read_settings(temp)
+            self.assertEqual((settings['early_pullback_on'], status), (0, 'custom'))
+            with self.assertRaises(ValueError):
+                s.write_settings(temp, {**settings, 'early_pullback_on': 0.5})
+            s.write_settings(temp, {**settings, 'early_pullback_on': 1})
+            self.assertEqual(s.read_settings(temp)[0]['early_pullback_on'], 1)
+
     def test_scale_switches_default_for_old_file_and_save_individually(self):
         keys = ('scale_signal_add_on', 'scale_step_add_on', 'scale_profit_rebuy_on')
         with tempfile.TemporaryDirectory() as temp:

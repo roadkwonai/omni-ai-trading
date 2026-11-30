@@ -1,6 +1,6 @@
 """Direct publisher headlines and stock-code disclosures for Jev."""
 import html
-import fcntl
+from src import file_lock
 import http.client
 import json
 import re
@@ -37,7 +37,7 @@ READ_ERRORS = (OSError, ValueError, ET.ParseError, http.client.HTTPException)
 def cache_lock(path, *, blocking=True):
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, 'a', encoding='utf-8') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        file_lock.lock(lock, blocking=blocking)
         yield
 
 

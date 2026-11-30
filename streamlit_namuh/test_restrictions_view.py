@@ -45,3 +45,63 @@ class RestrictionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_reentry_study_reports_empty_stale_and_malformed(tmp_path):
+    import json
+    import os
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    now = datetime(2026, 11, 30, 10, 20, tzinfo=ZoneInfo('Asia/Seoul'))
+    path = tmp_path / 'adaptive-reentry-2026-11-30.json'
+    assert rv.load_reentry_study(tmp_path, '2026-11-30', now)['status'] == 'missing'
+    path.write_text('{bad')
+    assert rv.load_reentry_study(tmp_path, '2026-11-30', now)['status'] == 'invalid'
+    path.write_text(json.dumps({'day': '2026-11-29', 'results': []}))
+    assert rv.load_reentry_study(tmp_path, '2026-11-30', now)['status'] == 'invalid'
+    path.write_text(json.dumps({'day': '2026-11-30', 'results': []}))
+    os.utime(path, (now.timestamp(), now.timestamp()))
+    assert rv.load_reentry_study(tmp_path, '2026-11-30', now)['status'] == 'empty'
+    old = now - timedelta(minutes=66)
+    os.utime(path, (old.timestamp(), old.timestamp()))
+    assert rv.load_reentry_study(tmp_path, '2026-11-30', now)['status'] == 'stale'
+
+
+def test_reentry_study_summarizes_unknown_separately_and_protects_candidate_fields():
+    results = [{'symbol': '005930', 'time': '2026-11-30T09:30:00+09:00', 'policies': {
+        'off': {'status': 'allowed', 'reason': 'price_floor_off', 'size_fraction': 1},
+        'on': {'status': 'blocked', 'reason': 'below_exit', 'size_fraction': None},
+        'adaptive': {'status': 'unknown', 'reason': 'missing_market', 'size_fraction': None},
+    }}]
+    summary, rows = rv.reentry_study_rows(results)
+    assert summary == {'허용': 0, '차단': 0, '확인 불가': 1, '대상 아님': 0}
+    assert rows[0]['종목'] == '005930'
+    assert rows[0]['제한 끔'] == '허용'
+    assert rows[0]['제한 켬'] == '차단'
+    assert rows[0]['상황별'] == '확인 불가'
+    assert rows[0]['상황별 사유'] == '시황 자료 부족'
+    assert rows[0]['상황별 매수 크기'] == '미확인'
+
+
+def _study_view():
+    import restrictions_view
+    restrictions_view.render_reentry_study('2026-11-30')
+
+
+def test_reentry_study_view_shows_count_reason_and_no_controls():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from streamlit.testing.v1 import AppTest
+
+    report = {'status': 'ok', 'updated_at': datetime(2026, 11, 30, 10, 20, tzinfo=ZoneInfo('Asia/Seoul')),
+              'report': {'day': '2026-11-30', 'results': [
+                  {'time': '2026-11-30T10:15:00+09:00', 'symbol': '005930', 'policies': {
+                      'off': {'status': 'allowed'}, 'on': {'status': 'blocked'},
+                      'adaptive': {'status': 'unknown', 'reason': 'missing_market'}}}]}}
+    with patch.object(rv, 'load_reentry_study', return_value=report):
+        view = AppTest.from_function(_study_view).run()
+    assert not view.exception
+    assert any('확인 불가 1건' in item.value for item in view.caption)
+    assert view.dataframe[0].value.iloc[0]['상황별 사유'] == '시황 자료 부족'
+    assert not view.button

@@ -611,15 +611,20 @@ def start_time(cfg):
     return TIMES[0] if cfg.get('time_mode') == 'auto' else cfg['time']
 
 
-def ready(cfg, ind, want, prices, now):
-    """(매수 시각 자동) Buy now: a chosen equity ETF trades at or under yesterday's KRX close (ind krx_close), or it is the
-    window's last check; a set time is ready once it has come (the caller gates it), and an unknown close is no reason to wait."""
+def timing_keys(cfg, ind, want, now):
+    """Assets whose prior close determines whether the automatic buy time has arrived."""
     if cfg.get('time_mode') != 'auto' or now.strftime('%H:%M') >= TIMES[1]:
-        return True
+        return []
     close = (ind or {}).get('krx_close') or {}
-    keys = [k for k in universe(cfg, want) if k != RESERVOIR and close.get(k)]
+    return [k for k in universe(cfg, want) if k != RESERVOIR and close.get(k)]
+
+
+def ready(cfg, ind, want, prices, now):
+    """The automatic buy time arrives at the prior close or the final check."""
+    keys = timing_keys(cfg, ind, want, now)
     if not keys:
         return True
+    close = (ind or {}).get('krx_close') or {}
     return any((prices or {}).get(k) and prices[k] <= close[k] for k in keys)
 
 

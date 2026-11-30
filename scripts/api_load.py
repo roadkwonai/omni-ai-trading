@@ -29,7 +29,7 @@ from sqlite_ro import ro_connect
 
 KST = api_calls.KST
 WINDOW_MIN = 30
-BASE_DAYS = 5      # earlier log days the usual speed and volume come from
+BASE_DAYS = 5      # earlier weekday log dates for the intraday comparison
 REFUSED = 3        # refusals in the window; one or two clear on the caller's own retry
 LOCAL_STARTS = 2
 FAILS, FAIL_SHARE = 5, 0.2
@@ -85,7 +85,8 @@ def _collect(db, now):
     day, since = f'{now:%Y-%m-%d}', now - timedelta(minutes=WINDOW_MIN)
     today = _rows(db, 'SELECT * FROM calls WHERE day = ? AND slot <= ?', (day, f'{now:%H:%M}'))
     slots = sorted({r['slot'] for r in today if r['slot'] >= f'{since:%H:%M}'})
-    days = [r['day'] for r in _rows(db, 'SELECT DISTINCT day FROM calls WHERE day < ? AND slot BETWEEN ? AND ? ORDER BY day DESC LIMIT ?',
+    days = [r['day'] for r in _rows(db, "SELECT DISTINCT day FROM calls WHERE day < ? AND slot BETWEEN ? AND ? "
+                                    "AND strftime('%w', day) BETWEEN '1' AND '5' ORDER BY day DESC LIMIT ?",
                                     (day, '09:00', '15:20', BASE_DAYS))]
     base = _rows(db, f"SELECT * FROM calls WHERE day IN ({','.join('?' * len(days))})", days) if days else []
     stamp = now.isoformat(timespec='seconds')
@@ -148,14 +149,23 @@ def findings(f):
         usual = usual_ms(f, provider)
         if n >= SLOW_CALLS and ms >= SLOW_MS and usual and ms >= SLOW_TIMES * usual:
             add('slow', provider, f'최근 {WINDOW_MIN}분 평균 응답 {ms:,.0f}ms (평소 {usual:,.0f}ms)')
-    volume = Counter()
-    for r in recent:
-        volume[(r['provider'], r['caller'])] += r['n']
-    for (provider, caller), n in volume.items() if f['clock'] >= SURGE_FROM else ():
-        usual = median([sum(r['n'] for r in f['base'] if r['day'] == day and r['slot'] in f['slots'] and (r['provider'], r['caller']) == (provider, caller))
-                        for day in f['days']]) if f['days'] else None
-        if usual is not None and n >= SURGE_TIMES * usual and n - usual >= SURGE_CALLS:
-            add('surge', provider, f'{cat.CALLERS.get(caller, caller)} 호출 {n}건 (같은 시간대 평소 {usual:,.0f}건)', f':{caller}')
+    if f['clock'] >= SURGE_FROM and f['days']:
+        requests = {}
+        for row in recent:
+            if row['n']:
+                key = (row['provider'], row['caller'])
+                requests.setdefault(key, Counter())[row['endpoint']] += row['n']
+        baseline = Counter()
+        for row in f['base']:
+            if row['slot'] in f['slots']:
+                baseline[row['day'], row['provider'], row['caller']] += row['n']
+        for (provider, caller), endpoints in requests.items():
+            n = sum(endpoints.values())
+            usual = median(baseline[day, provider, caller] for day in f['days'])
+            if n >= SURGE_TIMES * usual and n - usual >= SURGE_CALLS:
+                busiest = ', '.join(f"{name.removeprefix('mcp:')} {count}건" for name, count in endpoints.most_common(2))
+                add('surge', provider, f'{cat.CALLERS.get(caller, caller)} 호출 {n}건 '
+                    f'(10분 슬롯 합계 · 같은 슬롯 평소 {usual:,.0f}건) · 주요 조회 {busiest}', f':{caller}')
     for provider, seconds in peaks([r for r in f['seconds'] if r['time'] >= f['since']]).items():
         limit = LIMITS.get(provider, (None,))[0]
         hits = [s for s, n in seconds.items() if limit and n >= limit]
@@ -281,7 +291,7 @@ def report(root, now):
     return '\n'.join([
         f'# API 부하·분산 감사 {now:%Y-%m-%d}', '',
         f'- 기준 {now:%H:%M} KST · 호출 {total:,}건 · 호출 제한 거절 {lost["refused"]}건 · 로컬 시작 실패 {lost["local_start"]}건 · 그 밖의 실패 {lost["failing"]}건',
-        f'- 평소 = 앞선 {len(f["days"])}일의 중앙값. 호출 기록만 읽었고 API를 부르거나 설정을 바꾸지 않았습니다.', '',
+        f'- 평소 = 직전 평일 로그 {len(f["days"])}일의 중앙값. 호출 기록만 읽었고 API를 부르거나 설정을 바꾸지 않았습니다.', '',
         '## API별 현황', '', _md(table(f)),
         '## 막힌 요청', '', _md(blocked(f)),
         '## NH 호출을 많이 쓰는 조회', '', _md(spread(f)),

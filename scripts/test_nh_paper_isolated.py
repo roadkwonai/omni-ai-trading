@@ -1424,7 +1424,7 @@ class MultiSymbolTests(unittest.TestCase):
     """Shared ETF runner: protective exits first, entries while holding, up to 100 shares per order."""
 
     def run_cycle(self, root, db, holdings, *, cash=1_000_000, ask=1300, bids=None, holding_sell=False,
-                  jev_choice='KQ150', sellable=None, broker=None, submit_effect=None, at=NOW, deadline=2**52, execute=True, gate=None):
+                  jev_choice='KQ150', sellable=None, broker=None, submit_effect=None, at=NOW, deadline=2**52, execute=True, gate=None, holding_context=None):
         from unittest.mock import Mock
         # a market that confirms longs and inverses alike, unless the test patched its own view around this call
         view_patch = (patch.object(p, 'market_view', return_value={'코스피': {'regime': '횡보장', 'today_tone': '혼조', 'today_change_pct': 0.0},
@@ -1436,6 +1436,10 @@ class MultiSymbolTests(unittest.TestCase):
         bids = bids or {}
         class Reader:
             def call_tool(self, tool, params):
+                if params.get('operationId') == 'krstockQuotePeriod':
+                    latest = [{**r, 'bsop_time': (at - timedelta(minutes=i)).strftime('%H%M00'),
+                               'bsop_date': at.strftime('%Y%m%d')} for i, r in enumerate(bars)]
+                    return {'status': 'ok', 'data': {'rsp_cd': '00000', 'Output_0': {'iem_cd': params['input']['iem_cd']}, 'Output_1': latest}}
                 return {'status':'ok','data':{'code':params.get('stock_code')}}
         def quote(data, symbol, now):
             # an entry's bid sits one tick under its ask; held symbols keep the 1300 bid unless a test sets one
@@ -1453,13 +1457,17 @@ class MultiSymbolTests(unittest.TestCase):
         bars = [{'bsop_time': f'11{58-i:02d}00', 'stck_prpr': str(1400-i), 'vol': str(200 if i < 5 else 100)} for i in range(10)]
         jev = {'model':'jev-1.14.0','chart_sha256':'a'*64,'response_time':NOW.isoformat(),
                'candidate':{'type':'choice','choice':jev_choice,'confidence':0.9}}
+        def hold_result(r, rt, sym, avg, bid, **kwargs):
+            if holding_context:
+                kwargs['signal_context'].update(holding_context)
+            return holding_sell or (kwargs['stop_hit'] if kwargs.get('stop_hit') is not None else p.exit_signal(avg, bid))
+
         with view_patch, patch.object(p, 'inverse_gate', return_value=gate), patch.object(p, 'inverse_tape', return_value=gate), patch.object(p,'datetime',Clock), patch.object(p,'paper_pages',side_effect=pages), \
              patch.object(p,'valid_bars',return_value=bars), patch('etf_news.headlines7',return_value=[{'title':'m','published':NOW.isoformat()}]), \
              patch.object(p,'jev7',return_value=jev), patch.object(p,'fresh_quote',side_effect=quote), \
              patch.object(p,'etf7_protective_deadline',return_value=deadline), \
              patch.object(p,'etf7_signal_deadline',return_value=2**52), \
-             patch.object(p,'holding_action',side_effect=lambda r, rt, sym, avg, bid, **k: holding_sell or (
-                 k['stop_hit'] if k.get('stop_hit') is not None else p.exit_signal(avg, bid))) as holding, \
+             patch.object(p,'holding_action',side_effect=hold_result) as holding, \
              patch.object(p,'ensure_trading_open'), patch.object(p,'journal_event') as events, \
              patch.object(p,'submit',return_value=('a'*32, 1), side_effect=submit_effect) as submit:
             status = p.cycle(db, Reader(), broker or Broker(), ALT, root, execute, at, etf7=True)
@@ -1487,6 +1495,32 @@ class MultiSymbolTests(unittest.TestCase):
             self.db.execute('INSERT INTO fills VALUES (?,?,?,?,?,?)', (name, ETF7[name], 'BUY', q, 1300, NOW.isoformat()))
         self.db.commit()
         return {ETF7[n]: q for n, q in qty.items()}
+
+    def test_early_profit_trim_submits_guarded_sell_and_stop_overrides(self):
+        from live_early_trim import holding_weakness
+        holdings = self.own(K200=10)
+        plan = {**p.new_plan('069500', 'trend'), 'peak': 1313}
+        (self.root / 'exit-plans.json').write_text(json.dumps({'069500': plan}))
+        context = {'jev_time': NOW.isoformat(), 'holding_input_digest': 'a' * 64,
+                   'bars': {'K200': [{'bsop_time': '115700', 'stck_lwpr': 1300, 'stck_hgpr': 1307},
+                                     {'bsop_time': '115600', 'stck_lwpr': 1301, 'stck_hgpr': 1308}]}}
+        weakness = holding_weakness(context['bars']['K200'], NOW, [])
+        with patch('live_early_trim.holding_weakness', return_value=weakness):
+            status, submit, _, events = self.run_cycle(self.root, self.db, holdings, bids={'069500': 1305},
+                                                       holding_context=context)
+        self.assertEqual(status, 'sell')
+        self.assertEqual(submit.call_args.args[4:8], ('069500', 'SELL', 3, 1305))
+        self.assertEqual(submit.call_args.kwargs['sell_trigger'], 'early_profit_trim:3')
+        self.assertTrue(callable(submit.call_args.kwargs['signal_check']))
+        self.assertIsNotNone(submit.call_args.kwargs['deadline_ms'])
+        self.assertTrue(any(c.args[1] == 'early_trim_decision' and c.kwargs['input_digest'] == 'a' * 64
+                            for c in events.call_args_list))
+        with patch('live_early_trim.holding_weakness', return_value=weakness):
+            status, submit, _, _ = self.run_cycle(self.root, self.db, holdings, bids={'069500': 1287},
+                                                   holding_context=context)
+        self.assertEqual(status, 'sell')
+        self.assertEqual(submit.call_args.args[6], 10)
+        self.assertEqual(submit.call_args.kwargs['sell_trigger'], 'risk')
 
     def test_streak_history_unavailable_is_recorded_as_its_actual_reason(self):
         with patch.object(p, 'losing_streak', return_value='losing_streak_history_unavailable'):
@@ -1707,6 +1741,90 @@ class MultiSymbolTests(unittest.TestCase):
             status, submit, _, events = self.run_cycle(self.root, self.db, self.own(KQ150LEV=1))
         self.assertEqual((status, submit.call_args.args[4:7]), ('buy', ('229200', 'BUY', 50)))
         self.assertEqual(events.call_args.kwargs['sizing'], {'holding': 1.0, 'market': 0.5})
+
+    def test_direct_jev_post_stop_entry_uses_quarter_size_and_preserves_guard(self):
+        from adaptive_reentry import Decision
+
+        stop = {'status': 'stop', 'time': NOW - timedelta(minutes=6), 'exit_price': 1250,
+                'reason': 'trailing_stop', 'reentries': 0}
+        with patch.object(p, 'reentry_floors', return_value={'229200': 1250}), patch.object(p, 'entry_block', return_value=None), \
+             patch('live_adaptive_reentry.entry_guard', return_value=(Decision('allowed', 'market_recovered', .25), stop)) as guard:
+            status, submit, _, events = self.run_cycle(self.root, self.db, {})
+        self.assertEqual(status, 'buy')
+        self.assertEqual(submit.call_args.args[4:7], ('229200', 'BUY', 25))
+        self.assertTrue(callable(submit.call_args.kwargs['signal_check']))
+        self.assertEqual(guard.call_args.args[3], 'jev')
+        recorded = [call.kwargs for call in events.call_args_list if call.args[1] == 'post_stop_reentry_check']
+        self.assertEqual(recorded[-1]['stop_reason'], 'trailing_stop')
+
+    def test_direct_jev_post_stop_quarter_smaller_than_one_share_waits(self):
+        from adaptive_reentry import Decision
+
+        stop = {'status': 'stop', 'time': NOW - timedelta(minutes=6), 'exit_price': 1250,
+                'reason': 'trailing_stop', 'reentries': 0}
+        with patch.object(p, 'reentry_floors', return_value={'229200': 1250}), patch.object(p, 'entry_block', return_value=None), \
+             patch('live_adaptive_reentry.entry_guard', return_value=(Decision('allowed', 'market_recovered', .25), stop)):
+            status, submit, _, _ = self.run_cycle(self.root, self.db, {}, cash=3900)
+        self.assertEqual(status, 'wait')
+        submit.assert_not_called()
+
+    def test_trailing_reentry_dry_run_uses_real_evidence_and_never_submits(self):
+        stop_at = NOW - timedelta(minutes=6)
+        day = NOW.strftime('%Y%m%d')
+        cycle = 'b' * 32
+        self.db.executemany('INSERT INTO intents VALUES (?,?,?,?,?,?,?,?,?)', [
+            ('initial', day, '229200', 'BUY', 8, 1200, 'terminal', 1, 0),
+            ('trailing', day, '229200', 'SELL', 8, 1250, 'terminal', 2, 0),
+        ])
+        self.db.executemany('INSERT INTO fills VALUES (?,?,?,?,?,?)', [
+            ('initial', '229200', 'BUY', 8, 1200, (stop_at - timedelta(minutes=3)).isoformat()),
+            ('trailing', '229200', 'SELL', 8, 1250, stop_at.isoformat()),
+        ])
+        self.db.execute('INSERT INTO sell_order_triggers VALUES (?,?)', ('trailing', 'risk'))
+        self.db.execute('INSERT INTO decision_order_links VALUES (?,?)', ('trailing', cycle))
+        self.db.commit()
+        with sqlite3.connect(self.root / 'trading-ledger.sqlite3') as ledger:
+            ledger.execute('CREATE TABLE events_v2(time TEXT,event TEXT,data TEXT)')
+            ledger.execute('INSERT INTO events_v2 VALUES(?,?,?)', ((stop_at - timedelta(seconds=1)).isoformat(),
+                           'v2_risk_exit', json.dumps({'symbol': '229200', 'cycle_id': cycle, 'reason': 'trailing_stop'})))
+        path = self.root / 'market-context.json'
+        rec = [[(NOW - timedelta(minutes=i)).strftime('%H:%M'), 730 + (3-i)] for i in (3, 2, 1)]
+        snapshot = {'time': NOW.isoformat(), 'index_intraday': {'markets': {
+            'KOSDAQ': {'as_of': rec[-1][0], 'last_30': rec},
+        }}}
+        path.write_text(json.dumps(snapshot))
+        with patch.object(p, 'entry_block', return_value=None):
+            status, submit, _, events = self.run_cycle(self.root, self.db, {}, execute=False)
+            self.assertEqual(status, 'would_buy')
+            submit.assert_not_called()
+            result = next(c.kwargs for c in events.call_args_list if c.args[1] == 'post_stop_reentry_check')
+            self.assertEqual((result['reason'], result['size_fraction']), ('market_recovered', .25))
+
+            status, submit, _, events = self.run_cycle(self.root, self.db, {}, ask=1250, execute=False)
+            self.assertEqual(status, 'wait')
+            submit.assert_not_called()
+            result = next(c.kwargs for c in events.call_args_list if c.args[1] == 'post_stop_reentry_check')
+            self.assertEqual(result['reason'], 'rebound_evidence_unconfirmed')
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM intents').fetchone(), (2,))
+
+    def test_direct_jev_post_stop_does_not_send_when_evidence_expires(self):
+        from adaptive_reentry import Decision
+
+        stop = {'status': 'stop', 'time': NOW - timedelta(minutes=6), 'exit_price': 1250,
+                'reason': 'trailing_stop', 'reentries': 0}
+
+        def check_before_sending(*args, **kwargs):
+            self.assertFalse(kwargs['signal_check']())
+            raise p.PaperOrderNotSent('signal expired')
+
+        with patch.object(p, 'reentry_floors', return_value={'229200': 1250}), patch.object(p, 'entry_block', return_value=None), \
+             patch('live_adaptive_reentry.entry_guard', return_value=(Decision('allowed', 'market_recovered', .25), stop)), \
+             patch('live_adaptive_reentry.judge_reentry', return_value=Decision('unknown', 'market_unconfirmed')):
+            status, submit, _, events = self.run_cycle(self.root, self.db, {}, submit_effect=check_before_sending)
+        self.assertEqual(status, 'wait')
+        self.assertEqual(submit.call_count, 1)
+        recorded = [call.kwargs for call in events.call_args_list if call.args[1] == 'post_stop_reentry_pre_submit']
+        self.assertEqual(recorded[-1]['reason'], 'market_unconfirmed')
 
     def test_entry_quantity_respects_cash_single_order_and_total_position_limits(self):
         for cash, ask, held, expected in ((3 * 1300 + 5, 1300, 0, 3), (10_000_000, 400_000, 0, 2), (1_000_000, 1300, 995, 5)):
@@ -2016,6 +2134,102 @@ class MultiSymbolTests(unittest.TestCase):
         context = next(c for c in events.call_args_list if c.args[1] == 'market_context')
         self.assertEqual(context.kwargs['candidates']['005930']['reasons'], ['거래대금 상위'])
 
+    def test_early_candidate_waits_for_pullback_only_when_enabled(self):
+        import sys
+        from types import SimpleNamespace
+
+        early = {'first_seen': (NOW - timedelta(minutes=10)).isoformat(), 'first_price': 68000,
+                 'observed_at': NOW.isoformat()}
+        movers = {'005930': {'name': '삼성전자', 'reasons': ['거래대금 상위'], 'change_pct': 3.5,
+                            'value_mil': 3000000, 'index': 'KOSPI200', 'early_candidate': early}}
+        calls = []
+
+        def evaluate(*args, **kwargs):
+            calls.append((args, kwargs))
+            return {'status': 'wait', 'reason': 'pullback_unconfirmed'}
+
+        settings = p.apply_settings
+        with patch.object(p, 'mover_candidates', return_value=movers), \
+             patch.dict(sys.modules, {'early_pullback': SimpleNamespace(evaluate=evaluate)}):
+            status, submit, _, _ = self.run_cycle(self.root, self.db, {}, jev_choice='005930', ask=70000)
+            self.assertEqual(status, 'buy')
+            self.assertTrue(submit.called)
+            self.assertEqual(calls, [])
+            with patch.object(p, 'apply_settings', side_effect=lambda root: {**settings(root), 'early_pullback_on': 1}), \
+                 patch.object(p, 'latest_strength_rows', return_value=[{'bsop_time': '115900'}]):
+                status, submit, _, events = self.run_cycle(self.root, self.db, {}, jev_choice='005930', ask=70000)
+            self.assertEqual(status, 'wait')
+            submit.assert_not_called()
+            self.assertEqual(calls[-1][1]['ask'], 70000)
+            self.assertTrue(any(c.kwargs.get('reason') == 'early_pullback_pullback_unconfirmed' for c in events.call_args_list))
+
+    def test_early_candidate_is_rechecked_in_guard_immediately_before_send(self):
+        import sys
+        from types import SimpleNamespace
+
+        early = {'first_seen': (NOW - timedelta(minutes=10)).isoformat(), 'first_price': 68000,
+                 'observed_at': NOW.isoformat()}
+        movers = {'005930': {'name': '삼성전자', 'reasons': ['거래대금 상위'], 'change_pct': 3.5,
+                            'value_mil': 3000000, 'index': 'KOSPI200', 'early_candidate': early}}
+        decisions = iter([{'status': 'ready', 'reason': 'first_recovery'},
+                          {'status': 'expired', 'reason': 'scanner_stale'}])
+        settings = p.apply_settings
+
+        def check_before_sending(*args, **kwargs):
+            self.assertFalse(kwargs['signal_check']())
+            raise p.PaperOrderNotSent('signal expired')
+
+        with patch.object(p, 'mover_candidates', return_value=movers), \
+             patch.dict(sys.modules, {'early_pullback': SimpleNamespace(evaluate=lambda *a, **k: next(decisions))}), \
+             patch.object(p, 'apply_settings', side_effect=lambda root: {**settings(root), 'early_pullback_on': 1}), \
+             patch.object(p, 'latest_strength_rows', return_value=[{'bsop_time': '115900'}]) as cached:
+            status, submit, _, _ = self.run_cycle(self.root, self.db, {}, jev_choice='005930', ask=70000,
+                                                  submit_effect=check_before_sending)
+        self.assertEqual(status, 'wait')
+        self.assertEqual(submit.call_count, 1)
+        self.assertEqual(cached.call_count, 2)
+
+    def test_early_candidate_missing_from_new_scanner_snapshot_is_not_submitted(self):
+        import sys
+        from types import SimpleNamespace
+
+        early = {'first_seen': (NOW - timedelta(minutes=10)).isoformat(), 'first_price': 68000,
+                 'observed_at': NOW.isoformat()}
+        movers = {'005930': {'name': '삼성전자', 'reasons': ['거래대금 상위'], 'change_pct': 3.5,
+                            'value_mil': 3000000, 'index': 'KOSPI200', 'early_candidate': early}}
+        (self.root / 'movers.json').write_text(json.dumps({'time': NOW.isoformat(), 'rows': {}, 'early_candidates': {}}))
+        settings = p.apply_settings
+        with patch.object(p, 'mover_candidates', return_value=movers), \
+             patch.dict(sys.modules, {'early_pullback': SimpleNamespace(evaluate=lambda *a, **k: {'status': 'ready'})}), \
+             patch.object(p, 'apply_settings', side_effect=lambda root: {**settings(root), 'early_pullback_on': 1}), \
+             patch.object(p, 'latest_strength_rows', return_value=[]):
+            status, submit, _, events = self.run_cycle(self.root, self.db, {}, jev_choice='005930', ask=70000)
+        self.assertEqual(status, 'wait')
+        submit.assert_not_called()
+        self.assertTrue(any(c.kwargs.get('reason') == 'early_pullback_candidate_missing' for c in events.call_args_list))
+
+    def test_same_day_reentry_uses_its_existing_guard_instead_of_early_pullback(self):
+        import sys
+        from types import SimpleNamespace
+        from adaptive_reentry import Decision
+
+        early = {'first_seen': (NOW - timedelta(minutes=10)).isoformat(), 'first_price': 68000,
+                 'observed_at': NOW.isoformat()}
+        movers = {'005930': {'name': '삼성전자', 'reasons': ['거래대금 상위'], 'change_pct': 3.5,
+                            'value_mil': 3000000, 'index': 'KOSPI200', 'early_candidate': early}}
+        early_calls = []
+        settings = p.apply_settings
+        with patch.object(p, 'mover_candidates', return_value=movers), \
+             patch.object(p, 'reentry_floors', return_value={'005930': 68000}), \
+             patch.object(p, 'entry_block', return_value=None), \
+             patch('live_adaptive_reentry.entry_guard', return_value=(Decision('allowed', 'market_recovered', .25), None)), \
+             patch.dict(sys.modules, {'early_pullback': SimpleNamespace(evaluate=lambda *a, **k: early_calls.append(a))}), \
+             patch.object(p, 'apply_settings', side_effect=lambda root: {**settings(root), 'early_pullback_on': 1}):
+            status, submit, _, _ = self.run_cycle(self.root, self.db, {}, jev_choice='005930', ask=70000)
+        self.assertEqual(status, 'buy')
+        self.assertTrue(submit.called)
+        self.assertEqual(early_calls, [])
+
     def strength_setup(self, probability):
         import json
         (self.root / 'watchlist.json').write_text(json.dumps({'time': NOW.isoformat(), 'selected': ['035900'],
@@ -2033,6 +2247,18 @@ class MultiSymbolTests(unittest.TestCase):
         picked = next(c for c in events.call_args_list if c.args[1] == 'watchlist_strength')
         self.assertEqual(picked.kwargs['symbol'], '035900')
         self.assertEqual(next(c for c in events.call_args_list if c.args[1] == 'submitted').kwargs['source'], 'watchlist_strength')
+
+    def test_latest_volume_only_logs_and_latest_trend_break_blocks_order(self):
+        for reason, expected in (('volume_not_rising', 'buy'), ('trend_not_rising', 'wait')):
+            with self.subTest(reason=reason):
+                movers, view = self.strength_setup(0.69)
+                with patch.object(p, 'mover_candidates', return_value=movers), view, \
+                     patch.object(p, 'strength_recheck', return_value=reason):
+                    status, submit, _, events = self.run_cycle(self.root, self.db, {}, jev_choice='WAIT')
+                self.assertEqual(status, expected)
+                self.assertEqual(submit.called, expected == 'buy')
+                self.assertIn('strength_volume_observation' if expected == 'buy' else 'v2_execution_gate',
+                              [event.args[1] for event in events.call_args_list])
 
     def test_a_blocked_jev_pick_records_what_the_strength_path_would_pick_without_ordering(self):
         # user 2026-11-17: observation only — Jev picked KQ150, the weak market refused it, nothing is bought
@@ -2802,6 +3028,10 @@ class MultiSymbolTests(unittest.TestCase):
         from strategy_settings import DEFAULTS
         for order, side, price, minutes in (('r1', 'BUY', 1250, 120), ('r2', 'SELL', 1300, 60)):  # round trip closed today
             self.db.execute('INSERT INTO fills VALUES (?,?,?,?,?,?)', (order, '000660', side, 10, price, (NOW - timedelta(minutes=minutes)).isoformat()))
+        for order, side, price in (('r1', 'BUY', 1250), ('r2', 'SELL', 1300)):
+            self.db.execute('INSERT INTO intents VALUES (?,?,?,?,?,?,?,?,?)',
+                            (order, NOW.strftime('%Y%m%d'), '000660', side, 10, price, 'terminal', None, NOW.timestamp()))
+        self.db.execute("INSERT INTO sell_order_triggers VALUES ('r2', 'take_profit')")
         self.db.commit()
         (self.root/'watchlist.json').write_text(json.dumps({'time': NOW.isoformat(), 'probabilities': {'000660': 0.4}}))
         movers = {'000660': {'name': 'SK하이닉스', 'reasons': ['급상승'], 'price': 1400, 'change_pct': 5.0, 'index': 'KOSPI200'}}
@@ -4214,3 +4444,59 @@ def test_the_fade_exit_reads_only_the_last_ended_minutes():
     assert p.fade_exit([bar(2, -5, 300), bar(3, 2, 100), bar(4, 2, 100)], now) is None  # a late chart
     assert p.fade_exit([bar(0, -5, 300), bar(1, 2, 100), bar(2, 2, 100, market='NXT')], now) is None
     assert p.fade_exit([{'bsop_time': None}], now) is None and p.fade_exit([], now) is None and p.fade_exit(None, now) is None
+
+
+def test_blocked_quote_saves_best_ask_and_exchange_time(tmp_path):
+    read = Mock()
+    read.call_tool.side_effect = [
+        {'status': 'ok', 'data': {'Output_0': {'askp1': 12300, 'askp_rsqn1': 42, 'hoga_bsop_hour': '11:59:58'}}},
+        TimeoutError(),
+    ]
+    p.record_blocked_quotes(read, tmp_path, {'005930': 'volume_not_rising', '437730': 'trend_not_rising',
+                            '034020': 'jev_below_min'}, 'cycle', NOW)
+    first, second = [json.loads(line) for line in (tmp_path / 'events.jsonl').read_text().splitlines()]
+    assert (first['ask_price'], first['ask_qty'], first['quote_time_kst']) == (12300, 42, '2026-11-06T11:59:58+09:00')
+    assert first['quote_offset_seconds'] == -2 and first['cycle_id'] == 'cycle'
+    assert second['quote_status'] == 'unavailable'
+    assert read.call_tool.call_count == 2
+
+
+def test_strength_volume_observation_and_trend_break_are_distinct(tmp_path, monkeypatch):
+    monkeypatch.setattr(p, 'ENTRY_VOLUME_RATIO', 1.2)
+    monkeypatch.setattr(p, 'RISING_CHECK', True)
+    def rows(now, rising=True, volume=True):
+        return [{'bsop_time': (now - timedelta(minutes=i)).strftime('%H%M00'),
+                 'stck_prpr': 100 - i if rising else 100 + i,
+                 'vol': 200 if volume and i < 5 else 100} for i in range(10)]
+    assert p.strength_recheck(rows(NOW, volume=False), NOW) == 'volume_not_rising'
+    assert p.strength_recheck(rows(NOW), NOW) is None
+    later = NOW + timedelta(minutes=1)
+    assert p.strength_recheck(rows(later), later) is None
+    assert p.strength_recheck(rows(later, rising=False), later) == 'trend_not_rising'
+
+
+def test_strength_recheck_never_promotes_cached_in_progress_bar(tmp_path):
+    def bar(stamp):
+        return {'bsop_date': NOW.strftime('%Y%m%d'), 'bsop_time': stamp, 'stck_prpr': 100, 'vol': 100}
+    cached = {'016360': {'status': 'ok', 'bars_requested_at': (NOW - timedelta(seconds=10)).isoformat(),
+                        'data': {'rsp_cd': '00000', 'Output_0': {'iem_cd': '016360'},
+                                 'Output_1': [bar('120000'), bar('115900')]}}}
+    rows = p.latest_strength_rows(cached, '016360', NOW + timedelta(seconds=5))
+    assert [row['bsop_time'] for row in rows] == ['115900']
+
+
+def test_strength_recheck_rejects_nonfinite_volume(tmp_path, monkeypatch):
+    monkeypatch.setattr(p, 'ENTRY_VOLUME_RATIO', 1.2)
+    rows = [{'bsop_time': (NOW - timedelta(minutes=i)).strftime('%H%M00'),
+             'stck_prpr': 100 - i, 'vol': 'nan' if i == 0 else 100} for i in range(10)]
+    assert p.strength_recheck(rows, NOW) == 'strength_recheck_bars_unavailable'
+
+
+def test_observation_write_failure_is_diagnostic_only(tmp_path, monkeypatch, capsys):
+    def disk_error(*args, **kwargs):
+        raise OSError('private path')
+
+    monkeypatch.setattr(p, 'journal_event', disk_error)
+    p.strength_followup_event(tmp_path, 'strength_volume_outcome', cycle_id='cycle')
+    written = json.loads(capsys.readouterr().err)
+    assert written == {'event': 'strength_followup_write_failed', 'error_type': 'OSError', 'cycle_id': 'cycle'}

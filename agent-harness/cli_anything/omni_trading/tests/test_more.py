@@ -140,6 +140,13 @@ def test_live_balance_shows_only_chosen_fields(home, monkeypatch):
     got = data('live', 'balance', 'live-1')
     assert got['holdings'] == [{'iem_cd': '005930', 'rsdl_qty': 1}] and '12345678901' not in json.dumps(got)
 
+    from live_fills import balance_file, balance_snapshots
+    from cli_anything.omni_trading.utils.omni_backend import nhplug
+    path = balance_file(nhplug(), 'live-1')
+    latest, _ = balance_snapshots(path, '2026-11-24')
+    assert latest['total_assets'] == 1
+    assert '12345678901' not in path.read_text()
+
 
 def test_only_the_readonly_connection_is_used():
     from pathlib import Path

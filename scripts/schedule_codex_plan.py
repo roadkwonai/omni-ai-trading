@@ -91,7 +91,7 @@ def main():
             parser.error('현재 Claude 등록을 읽지 못했습니다.')
     else:
         folder = REPO / TASKS
-        entries = {row['taskId']: row for row in json.loads((folder / 'manifest.json').read_text())}
+        entries = {row['taskId']: row for row in json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))}
         for source, saved in codex_migrations().items():
             if source in entries:
                 entries[source]['enabled'] = saved['status'] == 'ACTIVE'

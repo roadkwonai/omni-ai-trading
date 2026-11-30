@@ -226,43 +226,72 @@ def tranche_shares(record, paper_record=None, root=None, source=None):
     rules = live_rules(record)
     if rules['sizing'] != 'amount':
         return pinned(lambda price, qty=1: 1, record, root, source, rules['max_adds'])
-    return pinned(amount_shares(record, paper_record)[1], record, root, source, rules['max_adds'])
+    from accounts import load
+    records = load(Path(root) / 'accounts.json') if root is not None else None
+    return pinned(amount_shares(record, paper_record, records=records)[1], record, root, source, rules['max_adds'])
 
 
-def amount_shares(record, paper_record=None):
+def matched_full_mirror(record, paper_record, records):
+    """Only the Jev account the shared paper book follows may omit its sizing cap."""
+    from accounts import live_rules
+
+    rules = live_rules(record)
+    match = paper_record.get('match_live')
+    if (paper_record.get('kind') != 'paper' or paper_record.get('engine') != 'jev' or paper_record.get('invalid')
+            or record.get('kind') != 'live' or record.get('engine') != 'jev' or record.get('invalid')
+            or rules['sizing'] != 'amount' or rules.get('follow_pct') != 100 or not isinstance(match, dict)):
+        return False
+    target = records.get(match.get('account')) or {}
+    return bool(record.get('hash') and target.get('hash') == record['hash']
+                and target.get('kind') == 'live' and target.get('engine') == 'jev' and not target.get('invalid'))
+
+
+def amount_shares(record, paper_record=None, *, records=None):
     """(ratio, shares(price, qty)) of the amount basis for this live account, whatever basis it has chosen."""
     from accounts import DEFAULT_BUDGET, live_rules, load, paper_limits
     from nh_paper_isolated import SPLIT_TRANCHES
     rules = live_rules(record)
     budget = record.get('budget') or {}
     capital = int(budget.get('capital_krw') or DEFAULT_BUDGET['live']['capital_krw'])  # the account's own capital
+    records = load() if records is None and (paper_record is None or paper_record.get('match_live')) else records or {}
     if paper_record is None:
-        paper_record = load().get('paper-shared') or {}
+        paper_record = records.get('paper-shared') or {}
     first_buy = int((paper_record.get('budget') or {}).get('first_buy_krw') or 1_000_000)
     follow = rules.get('follow_pct')  # 직접 정한 모의 대비 비율 (user 2026-11-20); None = 자동
     ratio = (Decimal(str(follow)) / 100 if type(follow) in (int, float) and 0 < follow <= 100
              else Decimal(capital) / Decimal(first_buy * SPLIT_TRANCHES * paper_limits(paper_record)['daily_new_symbols']))
-    amount, cap = rules['tranche_krw'], min(budget.get('order_price_max_krw', 0), rules['tranche_krw'])
+    uncapped = matched_full_mirror(record, paper_record, records)
+    amount = None if uncapped else Decimal(rules['tranche_krw'])
+    price_cap = budget.get('order_price_max_krw', 0)
 
     def shares(price, qty=1):
-        if not 0 < price <= cap:
+        if not 0 < price <= price_cap or (amount is not None and price > amount):
             return 0
-        return min(Decimal(qty) * Decimal(price) * ratio, Decimal(amount)) / Decimal(price)
+        scaled = Decimal(qty) * Decimal(price) * ratio
+        return (scaled if amount is None else min(scaled, amount)) / Decimal(price)
     return ratio, shares
 
 
-def follow_quote(record, price, qty, paper_record=None):
+def follow_quote(record, price, qty, paper_record=None, *, records=None):
     """{'amount': (shares, why), 'share': (shares, why)} the live account buys when the paper buys `qty` at `price`,
     with this account's own caps (1주 가격 상한, 한 번에 따라 살 최대 금액, 회당 매수 한도, 금액 비율) — the dashboard
     calculator and example table (user 2026-11-20: "내 한도에 맞춰 계산되게")."""
-    from accounts import live_limits
+    from accounts import DEFAULT_BUDGET, live_limits, live_rules, load
+    records = load() if records is None and (paper_record is None or paper_record.get('match_live')) else records or {}
+    if paper_record is None:
+        paper_record = records.get('paper-shared') or {}
     budget = record.get('budget') or {}
     price_cap = int(budget.get('order_price_max_krw', 0))
     order_max = int(live_limits(record=record)['order_max_krw'])
-    ratio, shares = amount_shares(record, paper_record)
+    capital = int(budget.get('capital_krw', DEFAULT_BUDGET['live']['capital_krw']))
+    max_amount, limit_label = (capital, '운용금') if capital < order_max else (order_max, '회당 매수 한도')
+    ratio, shares = amount_shares(record, paper_record, records=records)
     out = {}
     if not 0 < price <= price_cap:
         why = f'1주 {price:,}원이 1주 가격 상한 {price_cap:,}원보다 비쌈'
+        return {'amount': (0, why), 'share': (0, why)}
+    if price > max_amount:
+        why = f'1주가 {limit_label} {max_amount:,}원을 넘음'
         return {'amount': (0, why), 'share': (0, why)}
     units = shares(price, qty)
     if not units:
@@ -270,36 +299,33 @@ def follow_quote(record, price, qty, paper_record=None):
     else:
         n = max(1, int(Decimal(units).to_integral_value(ROUND_HALF_UP)))
         why = f'모의 {qty * price:,}원 × {float(ratio):.1%} = {int(Decimal(qty * price) * ratio):,}원'
-        if Decimal(qty * price) * ratio > Decimal(live_rules_of(record)['tranche_krw']):
-            why += f' → 한 번 최대 {live_rules_of(record)["tranche_krw"]:,}원까지'
-        if n * price > order_max:
-            n, why = order_max // price, why + f' → 회당 매수 한도 {order_max:,}원까지'
-        out['amount'] = (n, why if n else f'1주도 회당 매수 한도 {order_max:,}원을 넘음')
-    out['share'] = (1, '모의가 몇 주를 사든 1주') if price <= order_max else (0, f'1주가 회당 매수 한도 {order_max:,}원을 넘음')
+        tranche = live_rules(record)['tranche_krw']
+        if not matched_full_mirror(record, paper_record, records) and Decimal(qty * price) * ratio > tranche:
+            why += f' → 한 번 최대 {tranche:,}원까지'
+        if n * price > max_amount:
+            n, why = max_amount // price, why + f' → {limit_label} {max_amount:,}원까지'
+        out['amount'] = (n, why)
+    out['share'] = (1, '모의가 몇 주를 사든 1주')
     return out
 
 
-def live_rules_of(record):
-    from accounts import live_rules
-    return live_rules(record)
-
-
-def sizing_example(record, paper_record=None, prices=None):
+def sizing_example(record, paper_record=None, prices=None, *, records=None):
     """For the dashboard: one paper tranche (first_buy_krw) bought at each price, and the live shares each basis buys
     for it with this account's caps (follow_quote). Prices around the account's own 1-share cap unless given."""
     from accounts import load
+    records = load() if records is None else records
     if paper_record is None:
-        paper_record = load().get('paper-shared') or {}
+        paper_record = records.get('paper-shared') or {}
     first_buy = int((paper_record.get('budget') or {}).get('first_buy_krw') or 1_000_000)
     price_cap = int((record.get('budget') or {}).get('order_price_max_krw', 0))
     if prices is None:
         prices = sorted({10_000, 50_000, max(10_000, price_cap // 2 // 10_000 * 10_000), max(10_000, price_cap),
                          max(20_000, price_cap * 3 // 2 // 10_000 * 10_000)})
-    ratio, _ = amount_shares(record, paper_record)
+    ratio, _ = amount_shares(record, paper_record, records=records)
     rows = []
     for price in prices:
         qty = max(1, first_buy // price)
-        quote = follow_quote(record, price, qty, paper_record)
+        quote = follow_quote(record, price, qty, paper_record, records=records)
         rows.append({'price': price, 'paper_qty': qty, 'paper_krw': qty * price, 'live_krw': int(Decimal(qty * price) * ratio),
                      'amount': quote['amount'][0], 'amount_why': quote['amount'][1],
                      'share': quote['share'][0], 'share_why': quote['share'][1]})

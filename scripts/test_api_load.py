@@ -1,4 +1,3 @@
-import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -208,3 +207,18 @@ def test_open_files_that_cannot_be_read_are_not_a_finding():
         raise FileNotFoundError(args[0])
     assert A.open_files(run) == ({}, 0) and A.file_findings({}, 0) == []
     assert A.file_findings({'x': 9000}, 0) == []  # an unlimited service
+
+
+def test_surge_uses_weekday_baselines_and_names_the_busy_requests(root):
+    for day in ('2026-11-19', '2026-11-20', '2026-11-23'):
+        calls(root, 'nh', 20, day=day, caller='dashboard', slot='10:10')
+    for day in ('2026-11-21', '2026-11-22'):
+        calls(root, 'nh', 999, day=day, caller='dashboard', slot='10:10')
+    calls(root, 'nh', 200, caller='dashboard', slot='10:10')
+    with sqlite3.connect(root / 'api-calls.sqlite3') as db:
+        db.execute("UPDATE calls SET endpoint='mcp:krstockInquiryBalance' WHERE day='2026-11-24'")
+    data = A.collect(root, NOW)
+    assert data['days'] == ['2026-11-23', '2026-11-20', '2026-11-19']
+    [alert] = A.findings(data)
+    assert '10분 슬롯 합계 · 같은 슬롯 평소 20건' in alert['detail']
+    assert 'krstockInquiryBalance 200건' in alert['detail']

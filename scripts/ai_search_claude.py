@@ -35,7 +35,7 @@ def _account(binary: str, env: dict[str, str]) -> str:
 
     try:
         result = subprocess.run([binary, 'auth', 'status', '--json'], env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10, check=False)
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10, check=False, encoding='utf-8')
         data = json.loads(result.stdout)
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, TypeError):
         raise ValueError('Claude 로그인 상태를 확인할 수 없습니다.') from None
@@ -57,7 +57,7 @@ def connect(binary: str, env: dict[str, str]) -> None:
     """Start Anthropic's unchanged login command with a private, search-only profile."""
     if os.name != 'posix':
         raise ValueError('이 운영체제에서는 Claude Code에서 직접 로그인하세요.')
-    import fcntl
+    from src import file_lock
 
     folder = profile()
     try:
@@ -67,9 +67,9 @@ def connect(binary: str, env: dict[str, str]) -> None:
         folder.chmod(0o700)
         flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
         fd = os.open(folder / '.login.lock', flags, 0o600)
-        with os.fdopen(fd, 'r+') as lock:
+        with os.fdopen(fd, 'r+', encoding='utf-8') as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_lock.lock(lock, blocking=False)
             except BlockingIOError:
                 raise ValueError('이미 Claude 로그인을 진행하고 있습니다.') from None
             child_env = {name: env[name] for name in ENVIRONMENT if name in env}
@@ -192,7 +192,7 @@ def search(binary: str, env: dict[str, str], model: str, messages: list[dict[str
                   '검색 결과나 출처를 찾지 못하면 명시하세요. 대화 내용:\n' + json.dumps(messages, ensure_ascii=False))
         try:
             result = subprocess.run(args, input=prompt, capture_output=True, text=True, cwd=work,
-                                    env=_environment(env), timeout=REQUEST_TIMEOUT, check=False)
+                                    env=_environment(env), timeout=REQUEST_TIMEOUT, check=False, encoding='utf-8')
         except (OSError, subprocess.TimeoutExpired):
             raise ValueError('Claude 웹 검색에 연결하지 못했습니다.') from None
     if result.returncode:

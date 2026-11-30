@@ -116,6 +116,45 @@ def _section(label, value):
         st.caption('저장된 자료 없음')
 
 
+def render_intraday_summary(summary, *, compacted, local):
+    st.markdown('**당일 분봉 요약**')
+    if not summary:
+        st.caption('이 회차에 저장된 분봉 요약 기록이 없습니다.')
+        return
+    fields = {'to': '마지막 분봉', 'last': '종가(원)', 'high': '고가(원)', 'low': '저가(원)',
+              'vwap': 'VWAP(원)', 'vs_vwap_pct': 'VWAP 대비(%)', 'range_position_pct': '당일 범위 위치(%)'}
+    omitted = {'high', 'low'}
+    if 'from' not in summary and 'bars' not in summary:
+        omitted.update(('last', 'range_position_pct'))
+    if summary.get('vs_vwap_pct') is not None:
+        omitted.add('vwap')
+    row = {}
+    for field, label in fields.items():
+        value = summary.get(field)
+        if value is None:
+            if compacted and not local and field in omitted and field not in summary:
+                value = '요청 축약으로 생략'
+            elif field in ('vwap', 'vs_vwap_pct') and summary.get('vwap_partial') and summary.get('vwap') is None:
+                value = '계산 자료 부족'
+            else:
+                value = '기록 없음'
+        row[label] = value
+    st.dataframe([row], hide_index=True, alt='판단 회차 분봉 가격과 VWAP 요약')
+    source = ['축약 전 로컬 기록' if local else 'Jev 전송 입력']
+    start, end, count = summary.get('from'), summary.get('to'), summary.get('bars')
+    if start and end and count:
+        source.append(f'{start[:2]}:{start[2:]}~{end[:2]}:{end[2:]} 분봉 {count}개')
+    if summary.get('session_source') == 'nh_quote':
+        source.append('고가·저가에 NH 당일 시세 반영')
+    elif summary.get('high') is not None:
+        source.append('고가·저가는 관측 분봉 기준')
+    if summary.get('vwap') is not None and (
+        summary.get('vwap_partial') or summary.get('session_source') != 'nh_quote'
+    ):
+        source.append('VWAP은 관측 분봉 기준')
+    st.caption(' · '.join(source))
+
+
 def render(root, symbol, group, name, events, fills, now, key, reasons, names):
     st.markdown(f'##### {name} · Jev 판단 상세')
     with st.expander('판단 당시 뉴스·수급·거래 데이터', expanded=True):
@@ -177,8 +216,10 @@ def render(root, symbol, group, name, events, fills, now, key, reasons, names):
             key=f'{key}_detail_tab', on_change='rerun')
         cycle = calls.get(digest)
         bars = market.get(cycle) or []
-        summary = state.get('intraday_summary') or {}
-        intraday = summary.get(group) or summary.get(symbol) or {}
+        local_summaries = answer.get('local_intraday_summary') or {}
+        local = local_summaries.get(group) or local_summaries.get(symbol)
+        sent = state.get('intraday_summary') or {}
+        intraday = local or sent.get(group) or sent.get(symbol) or {}
         if order_tab.open:
             with order_tab:
                 st.markdown('**판단 당시 가격·거래량**')
@@ -187,6 +228,8 @@ def render(root, symbol, group, name, events, fills, now, key, reasons, names):
                 if chart is not None:
                     st.altair_chart(chart, width='stretch', alt='선택 회차의 종목 분봉과 거래량, VWAP 및 주문 지정가')
                     st.caption('실행기가 같은 회차에 기록한 완료 분봉입니다. 주문 지정가는 가격 기준선으로 표시합니다.')
+                    if local and intraday.get('vwap') is not None:
+                        st.caption('VWAP 기준선은 축약 전 로컬 기록의 값입니다.')
                 else:
                     st.caption('이 판단 회차에 연결된 분봉이 없습니다.')
                 st.markdown('**주문 흐름**')
@@ -240,12 +283,9 @@ def render(root, symbol, group, name, events, fills, now, key, reasons, names):
                 criterion = (inputs.get('criteria') or {}).get(group) or (inputs.get('criteria') or {}).get(symbol)
                 if isinstance(criterion, str):
                     st.text(criterion)
-                if intraday:
-                    st.markdown('**당일 분봉 요약**')
-                    fields = {'to': '마지막 분봉', 'last': '종가(원)', 'high': '고가(원)', 'low': '저가(원)',
-                              'vwap': 'VWAP(원)', 'vs_vwap_pct': 'VWAP 대비(%)', 'range_position_pct': '당일 범위 위치(%)'}
-                    st.dataframe([{label: intraday.get(field) for field, label in fields.items()}],
-                                 hide_index=True, alt='Jev에 전달된 당일 분봉 가격과 VWAP 요약')
+                preflight = (answer.get('request_metrics') or {}).get('context_preflight') or {}
+                render_intraday_summary(intraday, compacted=preflight.get('compacted') is True,
+                                        local=bool(local))
                 _section('종목 시세·거래대금·기업 정보', {k: v for k, v in stock.items()
                          if k not in ('headlines', 'news', 'investor_daily_net_qty')})
                 flows = stock.get('investor_daily_net_qty') or (state.get('investor_daily_net_qty') or {}).get(group) or {}
@@ -262,6 +302,7 @@ def render(root, symbol, group, name, events, fills, now, key, reasons, names):
                 else:
                     st.caption('이 회차에 저장된 종목 수급 없음')
                 if bars:
+                    st.caption(f'같은 회차 실행기 분봉 {len(bars)}개')
                     volumes = [float(row['vol']) for row in bars[:10] if str(row.get('vol', '')).isdigit()]
                     if len(volumes) == 10 and sum(volumes[5:]) > 0:
                         st.caption(f'저장된 최근 5개 분봉 거래량은 직전 5개의 {sum(volumes[:5]) / sum(volumes[5:]):.2f}배입니다.')
@@ -282,4 +323,5 @@ def render(root, symbol, group, name, events, fills, now, key, reasons, names):
         if raw_tab.open:
             with raw_tab:
                 st.caption('저장된 구조화 입력과 응답입니다. 차트 이미지의 식별값은 입력에 포함됩니다.')
-                st.json({'입력': inputs, '응답': answer}, expanded=False)
+                st.json({'입력': inputs, '응답': {key: value for key, value in answer.items()
+                                            if key != 'local_intraday_summary'}}, expanded=False)

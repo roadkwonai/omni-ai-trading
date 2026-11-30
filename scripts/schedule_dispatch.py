@@ -367,7 +367,7 @@ def _run(runtime, route, slot):
                     safe_env = _env(profile)
                 safe_env['VIBE_TRADING_HOME'] = str(root)
                 with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=stdout, stderr=subprocess.DEVNULL, text=True,
-                                      cwd=REPO if provider == 'Claude' else work, env=safe_env, start_new_session=True) as proc:
+                                      cwd=REPO if provider == 'Claude' else work, env=safe_env, start_new_session=True, encoding='utf-8') as proc:
                     try:
                         proc.communicate(_prompt(key, slot, skill), timeout=TIMEOUT)
                     except subprocess.TimeoutExpired:

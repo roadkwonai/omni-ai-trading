@@ -566,10 +566,53 @@ def market_detail(record):
         st.info('이날 지표를 모으지 않았습니다.')
 
 
+def learning_audit_view(record):
+    import selection_learning_audit
+
+    st.markdown('**학습 요약 전달 현황**')
+    day = record.get('day')
+    audit = selection_learning_audit.audit_day(day) if day else {'status': 'unavailable'}
+    if not isinstance(audit, dict) or audit.get('status') != 'ready':
+        st.caption('이날 Jev 입력 기록을 확인할 수 없습니다.')
+    elif not audit.get('requests'):
+        st.caption('이날 저장된 Jev 입력 기록이 없습니다.')
+    else:
+        names = {'watchlist': '관심종목 선정', 'candidate': '신규 진입', 'holding': '보유 판단', 'reentry': '재진입 심사'}
+        fields = (('total', '전체'), ('included', '포함'), ('dropped', '크기 축소로 제외'),
+                  ('unavailable', '자료 없음'), ('legacy', '기록 미확인'))
+        rows = [{'질문': names.get(item.get('question'), item.get('question') or '확인 불가'),
+                 **{label: item.get(key) if type(item.get(key)) is int else None for key, label in fields}}
+                for item in audit['requests'] if isinstance(item, dict)]
+        if rows:
+            dialogs.table_frame(pd.DataFrame(rows), alt='Jev 질문별 학습 요약 전달 현황')
+            st.caption('저장된 정상 응답을 집계합니다. 새 요약은 관심종목 선정과 신규 진입에 적용됩니다.')
+        else:
+            st.caption('이날 Jev 입력 기록을 확인할 수 없습니다.')
+    replay = (record.get('system') or {}).get('selection_replay')
+    if not isinstance(replay, dict):
+        st.caption('후보 선정 재현 기록이 없습니다.')
+        return
+    stages = {'proposed': '제안', 'shadow': '주문 없는 관찰', 'isolated': '격리 모의', 'approved': '승인'}
+    if replay.get('status') == 'replayed':
+        st.caption('관심종목 강도 진입 과거 재현 · 주문 없음')
+        labels = (('checked', '검토'), ('would_wait', '보류'), ('unverified', '확인 불가'), ('would_pass', '통과'))
+        for column, (key, label) in zip(st.columns(len(labels)), labels):
+            value = replay.get(key)
+            column.metric(label, f'{value:,}건' if type(value) is int and value >= 0 else '확인 불가')
+        outside = replay.get('not_applicable')
+        if type(outside) is int and outside > 0:
+            st.caption(f'반복 약세가 기록되지 않아 비교 조건을 적용하지 않은 제출 {outside:,}건')
+    elif stage := stages.get(replay.get('status')):
+        st.caption(f'후보 선정 검증 단계 · {stage}')
+    else:
+        st.caption('후보 선정 재현 결과를 확인할 수 없습니다.')
+
+
 def system_detail(record, *, show_fixes=True):
     from entry_reasons import ENTRY
 
     system = record.get('system') or {}
+    learning_audit_view(record)
     if not system:
         st.caption('이날 저장된 시스템 기록이 없습니다.')
         return

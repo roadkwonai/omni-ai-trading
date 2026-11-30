@@ -216,7 +216,8 @@ class NHOrderGuard:
         if remote in READ_TOOLS:
             return None
         op = arguments.get('operationId', '') if remote == 'call_api' else ''
-        if op.startswith(('krstockInquiry', 'krstockQuote')):
+        if op.startswith(('krstockInquiry', 'krstockQuote')) or (
+                self.mode == 'readonly' and op == 'commonInquiryDepositWithdrawal'):
             return None
         if self.mode != 'paper' or op not in ORDERS:
             raise NHOrderBlocked('NH live orders and unsupported write tools are blocked')

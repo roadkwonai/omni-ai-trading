@@ -976,22 +976,34 @@ class MCPServerAdapter:
         def build() -> AsyncMCPClient:  # an NH read gives up a stalled start early; an order keeps its time
             return self._build_client(nh_sessions.READ_INIT_S) if shared else self._client_factory()
 
-        budget_diagnostic = {}
+        from src.tools.nh_budget import NHReadBudgetDeferred, take
 
-        def note_send(path: str) -> None:
+        nh = 'nhplug' in (self.server_name or '')
+        read_budget = nh and pre_send_check is None and nh_sessions.is_read(remote_name, arguments)
+        operation = arguments.get('operationId', '')
+        budget_diagnostic = {'operation': operation} if read_budget and str(operation).startswith('krstockInquiry') else {}
+
+        sent_at = None
+
+        async def before_send(path: str) -> None:
+            nonlocal sent_at
+            if read_budget:
+                await asyncio.to_thread(take, remote_name, arguments, diagnostic=budget_diagnostic)
+            if sent_at is None:
+                sent_at = time.monotonic()
             if budget_diagnostic:
                 budget_diagnostic.setdefault('send_attempts', []).append({'path': path, 'at': time.time()})
 
         async def _invoke() -> CallToolResult:
             if shared:
                 result = await nh_sessions.call(self.server_config, build, remote_name, arguments, self.server_config.tool_timeout,
-                                                before_send=lambda: note_send('shared'))
+                                                before_send=lambda: before_send('shared'))
                 if result is not None:
                     return result
             async with build() as client:
                 if pre_send_check is not None:
                     _check_nh_pre_send(pre_send_check)
-                note_send('fresh')
+                await before_send('fresh')
                 return await client.call_tool(
                     remote_name,
                     arguments=arguments,
@@ -999,9 +1011,8 @@ class MCPServerAdapter:
                     raise_on_error=False,
                 )
 
-        if 'nhplug' in (self.server_name or ''):  # one NH app key, many processes: wait for a slot (orders never wait)
-            from src.tools.nh_budget import take
-            await asyncio.to_thread(take, remote_name, arguments, diagnostic=budget_diagnostic)
+        if nh and not read_budget:
+            await asyncio.to_thread(take, remote_name, arguments, diagnostic=budget_diagnostic, defer_background=False)
         # Remote MCP tools are arbitrary and may mutate external state. If a
         # timeout / connection drop happens after the server has already
         # committed the action, retrying here would duplicate the side effect.
@@ -1013,7 +1024,9 @@ class MCPServerAdapter:
             error = exc
             raise
         finally:
-            _note_call(self.server_name, remote_name, arguments, started, result, error)
+            if not isinstance(error, NHReadBudgetDeferred) or sent_at is not None:
+                _note_call(self.server_name, remote_name, arguments, sent_at if read_budget and sent_at is not None else started,
+                           result, error)
             if budget_diagnostic and (api_calls := sys.modules.get('api_calls')) is not None:
                 api_calls.nh_budget_diagnostic(budget_diagnostic, result, error)
 
