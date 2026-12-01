@@ -350,15 +350,30 @@ def jev_explain(at, since, day, symbol, cycle, limit):
 
 # --- accounts and live ---------------------------------------------------------------------------------------------------
 
-account = group('account', '계좌 설정 보기와 묶음 변경 계획')
+account = group('account', '계좌 목록·NH 연결 후보 조회와 계좌 변경 계획')
 
 
 @account.command('list')
+@click.option('--include-disconnected', is_flag=True, help='연결 해제한 계좌도 표시')
 @command
-def account_list():
-    """모든 계좌(계좌번호 제외)"""
+def account_list(include_disconnected):
+    """계좌 목록과 연결·주문 상태"""
+    root = nh()
+    records = reads.records(root)
+    if include_disconnected:
+        import accounts
+        records = accounts.load(root / 'accounts.json', include_archived=True)
     return {'accounts': [{'account': k, 'label': r.get('label'), 'kind': r['kind'], 'engine': r['engine'], 'auto': r['auto'],
-                          'live_orders': r.get('live_orders') is True} for k, r in reads.records(nh()).items()]}
+                          'live_orders': r.get('live_orders') is True, 'disconnected': bool(r.get('archived_at'))}
+                         for k, r in records.items()]}
+
+
+@account.command('discover')
+@command
+def account_discover():
+    """연결 가능한 NH 실계좌 후보(가린 번호, 조회 1회)"""
+    from .core.account_management import discover
+    return discover(nh())
 
 
 @account.command('show')

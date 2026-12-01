@@ -1,6 +1,7 @@
 """Read-only account balances and holdings for the trade-history dashboard."""
 from __future__ import annotations
 
+from pathlib import Path
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -20,7 +21,16 @@ def _kst_naive(value):
     return stamp.astimezone(KST).replace(tzinfo=None) if stamp.tzinfo else stamp
 
 
+def _labels(runtime):
+    from trade_history_data import account_labels
+    from collections import Counter
+    labels = {**account_labels(runtime, include_archived=True), 'paper-shared': LABELS['paper-shared']}
+    counts = Counter(labels.values())
+    return {key: f'{label} ({key})' if counts[label] > 1 else label for key, label in labels.items()}
+
+
 def balance_history(runtime, keys, start, end, *, intraday=False):
+    labels = _labels(runtime)
     rows = []
     for key in keys:
         observations = [(_kst_naive(row['time']).date().isoformat(), row) for row in balances(runtime, key)]
@@ -28,7 +38,7 @@ def balance_history(runtime, keys, start, end, *, intraday=False):
             observations = list(dict(observations).items())
         for day, row in observations:
             if start.isoformat() <= day <= end.isoformat():
-                rows.append({'계좌': LABELS.get(key, key), '시각': row['time'], '날짜': day,
+                rows.append({'계좌': labels.get(key, key), '시각': row['time'], '날짜': day,
                              '총자산': row['total_assets'], '보유 평가액': row.get('evaluation')})
     return rows
 
@@ -38,7 +48,22 @@ def combined_live(rows):
     return _combined(rows, ('실계좌 1', '실계좌 2'), '실계좌 합산')
 
 
-def _combined(rows, names, label):
+def _connection_periods(runtime, keys, labels):
+    from accounts import stored
+
+    records = stored(Path(runtime) / 'accounts.json')
+    intervals = {}
+    for key in keys:
+        record = records.get(key, {})
+        periods = list(record.get('connection_periods') or ())
+        if not record.get('archived_at') or not periods:
+            periods.append((record.get('connected_at'), record.get('archived_at')))
+        intervals[labels[key]] = tuple((_kst_naive(start) if start else None, _kst_naive(end) if end else None)
+                                       for start, end in periods)
+    return intervals
+
+
+def _combined(rows, names, label, *, periods=None):
     by_day = {}
     for row in rows:
         if row['계좌'] in names:
@@ -48,10 +73,25 @@ def _combined(rows, names, label):
         latest = {}
         ordered = sorted(observations, key=lambda row: _kst_naive(row['시각']))
         for row in ordered:
-            latest[row['계좌']] = row
-            if len(latest) != len(names):
+            at = _kst_naive(row['시각'])
+            latest[row['계좌']] = (at, row)
+            selected = []
+            for name in names:
+                spans = periods[name] if periods is not None else ((None, None),)
+                for start, end in spans:
+                    if (start is None or start <= at) and (end is None or at < end):
+                        previous = latest.get(name)
+                        if previous is None or (start is not None and previous[0] < start):
+                            selected = []
+                            break
+                        selected.append(previous[1])
+                        break
+                else:
+                    continue
+                if not selected:
+                    break
+            if not selected:
                 continue
-            selected = [latest[name] for name in names]
             times = [_kst_naive(item['시각']) for item in selected]
             if (max(times) - min(times)).total_seconds() > 300:
                 continue
@@ -72,7 +112,9 @@ def _money(value):
 
 def assets(runtime, keys, start, end, combine_live=False):
     single_day = start == end
-    combine_all = set(keys) == set(LABELS)
+    from trade_history_data import account_labels
+    labels = _labels(runtime)
+    combine_all = len(keys) > 1 and set(keys) == set(account_labels(runtime))
     combine = combine_live or combine_all
     try:
         observations = balance_history(runtime, keys, start, end, intraday=single_day or combine)
@@ -82,11 +124,12 @@ def assets(runtime, keys, start, end, combine_live=False):
     rows = observations if single_day or not combine else list(
         {(row['계좌'], row['날짜']): row for row in observations}.values()
     )
+    periods = _connection_periods(runtime, keys, labels) if combine else None
     if combine_live:
-        pairs = combined_live(observations)
+        pairs = _combined(observations, tuple(labels[k] for k in keys), '실계좌 합산', periods=periods)
         rows.extend(pairs if single_day else {row['날짜']: row for row in pairs}.values())
     if combine_all:
-        pairs = _combined(observations, tuple(LABELS.values()), '전체 합계 (모의·실계좌)')
+        pairs = _combined(observations, tuple(labels[k] for k in keys), '전체 합계 (모의·실계좌)', periods=periods)
         rows.extend(pairs if single_day else {row['날짜']: row for row in pairs}.values())
     st.subheader('자산·성과')
     interval = '시간대별 관측값' if single_day else '일별 마지막 관측값'
@@ -94,10 +137,10 @@ def assets(runtime, keys, start, end, combine_live=False):
     if not rows:
         st.info('선택 기간에 저장된 잔고 기록이 없습니다.')
         if combine_all:
-            st.caption('전체 합계 (모의·실계좌)는 세 계좌의 같은 날 5분 이내 잔고가 있어야 산출합니다.')
+            st.caption('전체 합계 (모의·실계좌)는 대상 계좌의 같은 날 5분 이내 잔고가 있어야 산출합니다.')
         return
     table = []
-    names = [LABELS.get(key, key) for key in keys]
+    names = [labels.get(key, key) for key in keys]
     if combine_live:
         names.append('실계좌 합산')
     if combine_all:
@@ -186,9 +229,9 @@ def assets(runtime, keys, start, end, combine_live=False):
     st.altair_chart(trend, width='stretch', alt='계좌별 잔고 변동률 또는 관측 고점 대비 낙폭')
     st.caption('입출금이 포함된 잔고의 관측값 기준이며, 관측되지 않은 시간대의 고점은 반영되지 않습니다.')
     if combine_live:
-        st.caption('실계좌 합산은 같은 날 두 계좌 관측 시각 차이가 5분 이내인 기록으로 계산합니다.')
+        st.caption('실계좌 합산은 각 관측 시점에 연결된 계좌의 잔고로 계산합니다. 관측 시각 차이는 5분 이내여야 합니다.')
     if combine_all:
-        st.caption('전체 합계는 모의매매와 실계좌 1·2를 합산하며, 같은 날 세 계좌 관측 시각 차이가 5분 이내인 기록만 사용합니다.')
+        st.caption('전체 합계는 모의계좌와 당시 연결된 실계좌의 잔고를 합산합니다. 계좌 구성에 따른 변동이 포함됩니다.')
 
 
 def _number(value):
@@ -206,7 +249,7 @@ def _numeric_tone(value):
     return f"color:{sc.UP_COLOR if number > 0 else sc.DOWN_COLOR}"
 
 
-def holding_rows(snapshots):
+def holding_rows(snapshots, labels=LABELS):
     """Normalize the broker snapshot while retaining missing prices and costs as missing."""
     result = []
     for key, snapshot in snapshots.items():
@@ -218,7 +261,7 @@ def holding_rows(snapshots):
             avg, current = _number(row.get('평균매입가')), _number(row.get('현재가'))
             value, pnl = _number(row.get('평가금액')), _number(row.get('평가손익'))
             rate = _number(row.get('수익률(%)'))
-            result.append({'계좌': LABELS.get(key, key), '종목': row.get('종목') or row.get('종목코드') or '이름 없음',
+            result.append({'계좌': labels.get(key, key), '종목': row.get('종목') or row.get('종목코드') or '이름 없음',
                            '종목코드': row.get('종목코드'), '수량': qty, '평균매입가': avg, '현재가': current,
                            '평가금액': value, '평가손익': pnl, '수익률(%)': rate,
                            '총자산 비중(%)': value / total * 100 if value is not None and total is not None and total > 0 else None,
@@ -226,16 +269,16 @@ def holding_rows(snapshots):
     return result
 
 
-def holdings(keys, loader):
+def holdings(keys, loader, labels=LABELS):
     st.subheader('보유주식')
     st.caption('증권사 잔고의 현재 관측값입니다. 기간 필터와 별개로 조회 시각을 따릅니다.')
     snapshots, errors = loader(keys)
     for error in errors.values():
         st.warning(str(error))
-    missing = [LABELS.get(key, key) for key in keys if key not in snapshots]
+    missing = [labels.get(key, key) for key in keys if key not in snapshots]
     if missing:
         st.info('조회되지 않은 계좌: ' + ', '.join(missing))
-    rows = holding_rows(snapshots)
+    rows = holding_rows(snapshots, labels)
     if snapshots:
         with st.grid('auto', min_column_width=300, gap='small') as cards:
             for key, snapshot in snapshots.items():
@@ -249,7 +292,7 @@ def holdings(keys, loader):
                     if isinstance(stamp, datetime):
                         stamp = stamp.astimezone(KST) if stamp.tzinfo else stamp.replace(tzinfo=KST)
                         stamp = stamp.strftime('%m/%d %H:%M')
-                    sc.card(st, label=f"{LABELS.get(key, key)} · 평가손익",
+                    sc.card(st, label=f"{labels.get(key, key)} · 평가손익",
                             value=f'{gain:+,.0f}원' if gain is not None else '확인 불가',
                             tone=sc.signed(gain) if gain is not None else 'off', icon='monitoring',
                             sub=f"보유 수익률 {sc.signed_percent(rate)} · 기준 {stamp or '알 수 없음'} KST",
@@ -265,7 +308,10 @@ def holdings(keys, loader):
                         st.caption('자산 구성 확인 불가')
         st.caption('현금 등은 총자산에서 보유 평가액을 뺀 금액이며 주문가능금액과 다를 수 있습니다.')
     if not rows:
-        st.info('조회된 보유 종목이 없습니다.' if snapshots else '보유 종목을 조회하지 못했습니다.')
+        if snapshots:
+            st.info('잔고 조회에 성공한 계좌에 보유 종목이 없습니다.')
+        else:
+            st.info('보유 종목을 조회하지 못했습니다. 보유주식 새로고침으로 다시 조회할 수 있습니다.')
         return
     frame = pd.DataFrame(rows)
     st.markdown('##### 계좌별 보유 종목')
@@ -305,4 +351,4 @@ def render(runtime, account_keys, start, end, holdings_loader=None, *, combine_l
     if holdings_loader is None:
         assets(runtime, account_keys, start, end, combine_live=combine_live)
     else:
-        holdings(account_keys, holdings_loader)
+        holdings(account_keys, holdings_loader, _labels(runtime))

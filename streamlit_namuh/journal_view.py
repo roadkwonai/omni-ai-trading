@@ -22,6 +22,7 @@ import status_cards as sc
 import theme as THEME
 import trading_journal as tj
 from guides import BUY, GUARD, INFO, SELL, WAIT, _dot, _node
+from market_view import timestamp
 from trading_journal import _pct as pct, _won as won
 
 KST = ZoneInfo('Asia/Seoul')
@@ -33,6 +34,11 @@ GOTO = 'journal_goto'  # a day to open on the next run (set by a card, a table r
 
 def _win_rate(p):
     return f"{p['win_rate']}%" if p.get('win_rate') is not None else '—'
+
+
+def collected_time(record):
+    at = timestamp(record.get('built'))
+    return f'{at:%Y-%m-%d %H:%M} KST' if at else '미확인'
 
 
 def detail(card, title, fn, *args):
@@ -519,10 +525,16 @@ def report_view(key, auto, kind='day', record=None):
             render_report_body(auto, journal=True, trade_section=trades)
 
 
+def realized_text(performance):
+    if performance.get('unpriced_sells'):
+        return f"확인분 {won(performance['realized_krw'])}" if performance['sells'] else '미확인'
+    return won(performance['realized_krw'])
+
+
 def book_detail(book):
     """One book's day: the numbers, the P&L curve, every fill and every round trip."""
     p = book['performance']
-    sc.row([{'label': '실현손익', 'value': won(p['realized_krw']), 'tone': sc.signed(p['realized_krw'] or 0), 'sub': f"매수 대비 {pct(p['return_on_buys_pct'])}"},
+    sc.row([{'label': '실현손익', 'value': realized_text(p), 'tone': sc.signed(p['realized_krw'] or 0), 'sub': f"매수 대비 {pct(p['return_on_buys_pct'])}"},
             {'label': '승률', 'value': _win_rate(p), 'tone': 'off', 'sub': f"매도 {p['sells']}건"},
             {'label': '평균 이익 / 손실', 'value': f"{pct(p['avg_win_pct'])} / {pct(p['avg_loss_pct'])}", 'tone': 'off',
              'sub': f"손익비 {p['profit_factor'] or '—'}"},
@@ -734,7 +746,7 @@ def day_view(record):
     heads, issues = tj.rank_issues(record)
     account_summary(record)
     if books:
-        kpi_row([detail({'label': b['label'], 'value': won(b['performance']['realized_krw']), 'icon': BOOK_ICONS.get(k, 'account_balance'),
+        kpi_row([detail({'label': b['label'], 'value': realized_text(b['performance']), 'icon': BOOK_ICONS.get(k, 'account_balance'),
                          'tone': sc.signed(b['performance']['realized_krw'] or 0),
                          'sub': f"매수 대비 {pct(b['performance']['return_on_buys_pct'])} · 매도 {b['performance']['sells']}건 · "
                                 f"승률 {_win_rate(b['performance'])}"}, f"{b['label']} 매매", book_detail, b)
@@ -746,7 +758,7 @@ def day_view(record):
     if chart is not None:
         st.altair_chart(chart, width='stretch')
     else:
-        st.caption('이날 매도 체결이 없어 실현손익 흐름이 없습니다.')
+        st.caption('이날 확인된 실현손익 기록이 없어 실현손익 흐름을 표시할 수 없습니다.')
     top_issues(record, issues)
     tabs = st.tabs(['매매관점 리포트', '매매·차트', '시장·수급', '이슈·뉴스', '시스템·회고', '장기투자'], key='journal_day_tab', on_change='rerun')
     if tabs[0].open:
@@ -757,7 +769,7 @@ def day_view(record):
             charts_section(record)
             traded = [b for b in books.values() if b['fills']]
             for book in traded:
-                with st.expander(report_markup(f"{book['label']} · 체결 {len(book['fills'])}건 · 실현 {won(book['performance']['realized_krw'])}")):
+                with st.expander(report_markup(f"{book['label']} · 체결 {len(book['fills'])}건 · 실현 {realized_text(book['performance'])}")):
                     book_detail(book)
             if not traded:
                 st.caption('이날은 체결이 없습니다.')
@@ -827,7 +839,7 @@ def period_view(records, title, period=None):
     if tabs[1].open:
         with tabs[1]:
             record = tj.load_period(key) or tj.build_period(kind, key)
-            st.caption(f"{record['label']} · 일지 {record['days']}일 · 모은 시각 {str(record.get('built', ''))[:16].replace('T', ' ')} · "
+            st.caption(f"{record['label']} · 일지 {record['days']}일 · 모은 시각 {collected_time(record)} · "
                        f"기간 회고 {'작성됨' if record.get('perspective') else '작성 전'} · 일지가 쌓일 때마다 장 마감 뒤 다시 모읍니다")
             report_view(key, tj.period_report_md(record), kind, record=record)
     if tabs[2].open:
@@ -849,7 +861,7 @@ def period_glance(records, title):
         st.caption('이 기간 일지에 계좌 기록이 없습니다.')
         return
     st.markdown(f'**{title}** :gray[· {records[0]["day"]} ~ {records[-1]["day"]} · 일지 {len(records)}일 · 체결가 기준, 수수료·세금 미반영]')
-    kpi_row([detail({'label': b['label'], 'value': won(b['performance']['realized_krw']), 'icon': BOOK_ICONS.get(k, 'account_balance'),
+    kpi_row([detail({'label': b['label'], 'value': realized_text(b['performance']), 'icon': BOOK_ICONS.get(k, 'account_balance'),
                      'tone': sc.signed(b['performance']['realized_krw'] or 0),
                      'sub': f"매매일 {b['trading_days']} · 이익일 {b['up_days']} · 승률 {_win_rate(b['performance'])}"},
                     f"{b['label']} 기간 성적", period_book_detail, b) for k, b in pooled.items()], 'jr_pbook')
@@ -894,7 +906,7 @@ def period_glance(records, title):
         dialogs.table_frame(pd.DataFrame([{'종목': k, '실현': won(v)} for k, v in top]).style.map(dialogs._tone, subset=['실현']) if top else [])
     st.markdown('**일별 일지** :gray[· 행을 고르면 그날 일지가 열립니다]')
     newest = list(reversed(records))
-    rows = pd.DataFrame([{'날짜': r['day'], **{b['label']: won(b['performance']['realized_krw']) for b in (r.get('books') or {}).values()},
+    rows = pd.DataFrame([{'날짜': r['day'], **{b['label']: realized_text(b['performance']) for b in (r.get('books') or {}).values()},
                           '코스피': pct(((r.get('market') or {}).get('코스피') or {}).get('change_pct')),
                           '나스닥(전날 밤)': pct(((r.get('market') or {}).get('나스닥') or {}).get('change_pct')),
                           '요약': ((r.get('perspective') or {}).get('summary') or '')[:120]} for r in newest])
@@ -924,6 +936,43 @@ KEEP = ('journal_day', 'journal_month', 'journal_quarter', 'journal_half', 'jour
 UNIT_KINDS = {'월': 'month', '분기': 'quarter', '반기': 'half', '연': 'year'}
 
 
+def refreshed_live_books(records, runtime):
+    """Overlay recorded real fills for dashboard views, preserving the saved journal and its commentary."""
+    from sqlite3 import Error as DatabaseError
+    import trade_history_data as history
+    from execution_comparison import compare
+
+    records = list(records)
+    if not records:
+        return records
+    days = {record['day'] for record in records}
+    labels = history.account_labels(runtime, include_archived=True)
+    live_keys = tuple(key for key in labels if key != 'paper-shared')
+    grouped = {}
+    try:
+        for row in history.iter_selected(history.load(runtime), live_keys, min(days), max(days)):
+            day = row['time'][:10]
+            if day in days:
+                grouped.setdefault((day, row['account']), []).append(row)
+    except (OSError, ValueError, DatabaseError):
+        return records
+    out = []
+    for record in records:
+        books = dict(record.get('books') or {})
+        for key in live_keys:
+            label = labels[key]
+            if not label.startswith('실계좌'):
+                label = f'실계좌 {label}'
+            found = grouped.get((record['day'], key))
+            if found:
+                rows = [{**row, 'path': (books.get(key) or {}).get('label', label)} for row in reversed(found)]
+                books[key] = {'label': label, 'fills': rows, 'performance': tj.performance(rows), 'round_trips': []}
+            elif key in books:
+                books[key] = {**books[key], 'label': label}
+        out.append({**record, 'books': books, 'execution_comparisons': compare(books)})
+    return out
+
+
 def render():
     stored = tj.day_list()
     today = datetime.now(KST).date()
@@ -940,8 +989,9 @@ def render():
     unit = head.segmented_control('보기', ['일', *UNIT_KINDS, '기간'], key='journal_unit') or '일'
     if unit == '일':
         current = st.session_state['journal_day'].isoformat()
+        has_previous = any(d < current for d in stored)
         back.button('', icon=':material/chevron_left:', key='journal_prev', help='이전 일지', width='stretch',
-                    on_click=_step, args=(stored, -1), disabled=not any(d < current for d in stored))
+                    on_click=_step, args=(stored, -1), disabled=not has_previous)
         day = pick.date_input('날짜', key='journal_day', format='YYYY-MM-DD').isoformat()
         forward.button('', icon=':material/chevron_right:', key='journal_next', help='다음 일지', width='stretch',
                        on_click=_step, args=(stored, 1), disabled=not any(d > current for d in stored))
@@ -954,11 +1004,21 @@ def render():
                 tj.rebuild(day)
         record = tj.load(day)
         if record is None:
-            st.info(f'{day} 일지가 아직 없습니다. "이날 일지 다시 만들기"를 누르거나 장 마감 뒤 자동 작성을 기다리세요.', icon=':material/event_busy:')
+            if chosen > today:
+                hint = '미래 날짜입니다. 날짜에서 오늘 또는 지난 거래일을 선택하세요.'
+            elif chosen.weekday() >= 5:
+                hint = '주말입니다. 날짜에서 거래일을 선택하세요.'
+                if has_previous:
+                    hint += ' 이전 일지 버튼으로도 이동할 수 있습니다.'
+            elif chosen < today:
+                hint = '자료를 다시 모으려면 이날 일지 다시 만들기를 누르세요.'
+            else:
+                hint = '이날 일지 다시 만들기를 누르거나 장 마감 뒤 자동 수집을 기다리세요.'
+            st.info(f'{day} 저장된 일지가 없습니다. {hint}', icon=':material/event_busy:')
             return
-        st.caption(f"{day} ({tj.WEEKDAYS[date.fromisoformat(day).weekday()]}) · 모은 시각 {str(record.get('built', ''))[:16].replace('T', ' ')} · 회고 "
+        st.caption(f"{day} ({tj.WEEKDAYS[chosen.weekday()]}) · 모은 시각 {collected_time(record)} · 회고 "
                    f"{'작성됨' if record.get('perspective') else '작성 전'} · 체결가 기준, 수수료·세금 미반영 · 카드 아래 '자세히'로 상세를 엽니다")
-        day_view(record)
+        day_view(refreshed_live_books([record], tj.RUNTIME)[0])
         return
     if unit in UNIT_KINDS:
         kind = UNIT_KINDS[unit]
@@ -968,11 +1028,11 @@ def render():
             st.session_state[state] = keys[-1]
         key = pick.selectbox(unit, keys, key=state, format_func=lambda k: T.label(kind, k))
         since, until = T.bounds(kind, key)
-        period_view(tj.days(since, until), f'{T.label(kind, key)} 매매일지', (kind, key))
+        period_view(refreshed_live_books(tj.days(since, until), tj.RUNTIME), f'{T.label(kind, key)} 매매일지', (kind, key))
     else:
         st.session_state.setdefault('journal_range', (today - timedelta(days=30), today))
         picked = pick.date_input('기간', key='journal_range', format='YYYY-MM-DD')
         if not isinstance(picked, (tuple, list)) or len(picked) != 2:
             st.caption('끝 날짜까지 고르세요.')
             return
-        period_view(tj.days(picked[0].isoformat(), picked[1].isoformat()), '기간 매매일지')
+        period_view(refreshed_live_books(tj.days(picked[0].isoformat(), picked[1].isoformat()), tj.RUNTIME), '기간 매매일지')

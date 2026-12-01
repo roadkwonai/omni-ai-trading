@@ -312,6 +312,9 @@ def services_dialog(states):
     import streamlit as st
 
     def body():
+        if not states:
+            st.info('확인 가능한 서비스 상태가 없습니다. 운영 상태에서 통합 현황 새로고침으로 다시 확인하세요.')
+            return
         try:
             from automation_status import LABELS
         except ImportError:
@@ -330,11 +333,12 @@ def services_dialog(states):
                 except Exception:
                     when = ''
             rows.append({'서비스': name, '상태': state, '시작 시각': when, 'launchd': service})
-        tone = lambda v: 'color:#22c55e' if v == '실행 중' else 'color:#f59e0b' if v == '미등록' else 'color:#f43f5e' if v not in ('종료', '') else ''
+        def tone(v):
+            return 'color:#22c55e' if v == '실행 중' else 'color:#f59e0b' if v == '미등록' else 'color:#f43f5e' if v not in ('종료', '') else ''
         import pandas as pd
         table_frame(pd.DataFrame(rows).style.map(tone, subset=['상태']))
-        st.caption('시간에 맞춰 한 번 도는 작업은 끝나면 "종료"가 정상입니다. 미등록은 재부팅 뒤 자동으로 올라오지 않습니다.')
-    open_dialog('자동 작업 상태', body, icon=':material/dns:')
+        st.caption('한 번씩 실행되는 서비스는 실행을 마치면 종료로 표시됩니다. 종료 결과와 실행 시각은 운영 → 자동 작업의 실행 이력에서 확인합니다.')
+    open_dialog('서비스 상태', body, icon=':material/dns:')
 
 
 def rules_dialog(settings, labels, helps=None):

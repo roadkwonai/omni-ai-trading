@@ -19,3 +19,25 @@ def locked(path):
             yield
         finally:
             file_lock.unlock(stream)
+
+
+@contextmanager
+def live_locked(root, key, *, expected=None):
+    """Queue only for the selected, still-connected broker account."""
+    import accounts
+
+    registry = Path(root) / 'accounts.json'
+
+    def identity():
+        record = accounts.load(registry).get(key)
+        if not record or record.get('kind') != 'live' or record.get('invalid') or not record.get('hash'):
+            return None
+        return record['hash'], record.get('connected_at')
+
+    binding = identity()
+    if binding is None or (expected is not None and binding != expected):
+        raise ValueError('계좌 연결이 변경되었습니다. 대상 계좌를 다시 확인하세요.')
+    with accounts.order_lock(registry, binding[0], blocking=False):
+        if identity() != binding:
+            raise ValueError('계좌 연결이 변경되었습니다. 대상 계좌를 다시 확인하세요.')
+        yield

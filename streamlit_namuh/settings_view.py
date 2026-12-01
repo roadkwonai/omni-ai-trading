@@ -127,6 +127,24 @@ SIZING_GUIDE = [
 ]
 
 
+def live_execution_label(record, service_state, armed, halted):
+    if record.get('auto') is not True:
+        return '자동매매 꺼짐'
+    if halted:
+        return 'HALT로 주문 차단'
+    if record.get('live_orders') is not True:
+        return '실주문 스위치 꺼짐'
+    if service_state in ('종료', '미등록'):
+        return '실행기 미실행'
+    if service_state != '실행 중':
+        return '실행기 상태 미확인'
+    if armed is None:
+        return '실주문 등록 확인 불가'
+    if not armed:
+        return '관찰 모드로 등록'
+    return '실주문 기본 조건 충족'
+
+
 def account_rows(record, follow_mode=None):
     """Label/value rows of one account's money settings in Korean money reading."""
     from accounts import live_limits, live_rules, paper_limits
@@ -142,7 +160,7 @@ def account_rows(record, follow_mode=None):
                 ('하루 손실 한도', won(budget.get('daily_loss_krw'))), ('하루 새 종목', f"{limits['daily_new_symbols']}개"),
                 ('계좌 손절 설정', f"−{rules['stop_loss_pct']:g}%"), ('가격 추격', f"{rules['chase_pct']:g}%"
                                                          + (' · 근거 추격' if rules['evidence_chase'] else '')),
-                ('미러 실행', follow_mode or '관찰(dry-run)')]
+                ('최근 미러 기록 모드', follow_mode or '기록 없음')]
     limits = paper_limits(record)
     return [('분할 1회 매수', won(budget.get('first_buy_krw'))), ('종목당 최대', won(budget.get('per_symbol_krw'))),
             ('회당 매수 한도', won(limits['order_max_krw'])), ('하루 매수 한도', won(limits['daily_buy_krw'])),
@@ -154,7 +172,8 @@ def limits_dot(record, settings=None, follow_mode=None):
     """Graphviz: the checks one buy passes on this account, with the current numbers, in order."""
     from accounts import live_limits, live_rules, paper_limits
     budget = record.get('budget') or {}
-    node = lambda name, text, color: f'{name} [label="{text}", color="{color}", fontcolor="#e2e8f0"];'
+    def node(name, text, color):
+        return f'{name} [label="{text}", color="{color}", fontcolor="#e2e8f0"];'
     head = ('digraph{rankdir=TB; bgcolor="transparent"; nodesep=0.25; ranksep=0.22; node[shape=box, style="rounded,filled", fillcolor="#0E1223", fontname="Helvetica", fontsize=10, penwidth=1.4, width=2.2, height=0.5];'
             ' edge[color="#64748b", arrowsize=0.7];')
     if record.get('kind') == 'live' and record.get('engine') == 'longterm':  # 2026-11-18: the engine's day plan, not the mirror
@@ -209,7 +228,8 @@ def account_card(key, record, mode=None):
     chips = [(engine, '#22c55e' if record.get('engine') == 'longterm' else '#a855f7'),
              ('자동매매 ON' if record.get('auto') else '자동매매 OFF', '#22c55e' if record.get('auto') else '#64748b')]
     if live:
-        chips.append((mode or '관찰(dry-run)', '#ef4444' if mode == '실주문' else '#f59e0b'))
+        on = record.get('live_orders') is True
+        chips.append(('실주문 스위치 켜짐' if on else '실주문 스위치 꺼짐', '#f59e0b' if on else '#64748b'))
     return card_html(record.get('label', key), account_rows(record, mode), '#f59e0b' if live else '#22c55e',
                      'account_balance' if live else 'science', '실계좌' if live else '모의', True, chips=chips,
                      note='저장된 설정이 잘못돼 기본값(자동 OFF)으로 보입니다.' if record.get('invalid') else None)
@@ -246,5 +266,5 @@ def overview(records, settings, follow_modes):
             dlg.account_dialog(key, record, follow_modes.get(key), settings)
     left, right = st.columns([3, 2])
     left.markdown(strategy_card(settings), unsafe_allow_html=True)
-    right.info('값을 바꾸려면 위 탭에서 계좌를 고르세요. 모의계좌 탭에는 금액·주문 보호 한도와 매매 기준이, 실계좌 탭에는 '
-               '그 계좌의 금액·한도·미러 규칙과 오늘 가상 실행이 있습니다.', icon=':material/touch_app:')
+    right.info('계좌를 고른 뒤 모의는 금액·주문 보호 한도, Jev 미러는 금액·한도·미러 규칙, 장기투자는 금액·포트폴리오·보호 한도를 엽니다.',
+               icon=':material/touch_app:')

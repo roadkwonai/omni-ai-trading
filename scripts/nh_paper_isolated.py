@@ -30,7 +30,7 @@ from src.config.loader import load_agent_config
 from src.config.paths import get_runtime_root
 from src.tools.mcp import MCPServerAdapter
 from src.tools.nhplug_order_guard import NHOrderGuard
-from nh_etf_paper_runner import headlines, valid_bars, volatility
+from nh_etf_paper_runner import chart_as_of, completed_bar_cutoff, headlines, minute_chart_rows, valid_bars, volatility
 from kr_swing_v5_forward import fresh_quote
 from nh_etf_auto_v2 import decision, jev, holding_decision, exit_signal
 from etf_universe import SYMBOLS as ETF7_SYMBOLS
@@ -360,7 +360,8 @@ def journal_event(root, event, **fields):
     with path.open('a', encoding='utf-8') as stream:
         stream.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + '\n')
     if event in ('entry_market_check', 'ipo_open_observation', 'strength_priority_review', 'blocked_entry_quote', 'profit_ladder_evidence',
-                 'strength_volume_observation', 'strength_volume_outcome', 'early_pullback_check'):
+                 'strength_volume_observation', 'strength_volume_outcome', 'early_pullback_check',
+                 'pullback_split_observation', 'pullback_entry_observation'):
         return  # the next gate/order event or the ledger watcher imports the diagnostic
     from trading_ledger import ingest
     marker = root / 'ledger-ingest-error.json'
@@ -932,7 +933,7 @@ def latest_mover_rows(root, now, max_age=timedelta(minutes=12)):
     {} when missing or stale. User 2026-11-18: the watchlist (every 30 minutes) left a candidate's change and
     turnover up to 45 minutes old in Jev's choices."""
     try:
-        data = json.loads((Path(root) / 'movers.json').read_text(encoding='utf-8'))
+        data = load_market(Path(root) / 'movers.json')
         at = datetime.fromisoformat(data['time'])
         if not timedelta(0) <= now - at <= max_age or not isinstance(data.get('rows'), dict):
             return {}
@@ -1306,28 +1307,60 @@ def entry_context(quote, price):
     return out
 
 
-def record_blocked_quotes(read, root, reasons, cycle_id, gate_time):
+def _read_budget_deferred(response):
+    from src.tools.nh_budget import NHReadBudgetDeferred
+
+    return response.get('status') != 'ok' and response.get('error_type') == NHReadBudgetDeferred.__name__
+
+
+def _read_pause_status(reply):
+    from nh_live_broker import rate_limit_code
+
+    if _read_budget_deferred(reply):
+        return 'budget_deferred'
+    if reply.get('status') != 'ok' and rate_limit_code(reply) == 'IGW42902':
+        return 'provider_limited'
+    return None
+
+
+def record_blocked_quotes(read, root, reasons, cycle_id, gate_time, observer=None, *, bar_cache=None):
     """Record the KRX book once for up to three technical rejections in a waiting cycle."""
     eligible = [(code, reason) for code, reason in reasons.items()
                 if reason in ('trend_not_rising', 'volume_not_rising')]
+    paused = bar_cache.get(_NH_READ_PAUSE) if bar_cache is not None else None
+    pause_status = _read_pause_status(paused) if paused is not None else None
     for code, reason in eligible[:3]:
         fields = {'quote_status': 'unavailable'}
-        try:
-            reply = read.call_tool('call_api', {'operationId': 'krstockQuoteCurrentPrice',
-                                                'input': {'iem_cd': code, 'market_cd': 'KRX'}})
-            quote = (reply.get('data') or {}).get('Output_0') or {}
-            ask, qty, stamp = quote.get('askp1'), quote.get('askp_rsqn1'), quote.get('hoga_bsop_hour')
-            if (reply.get('status') == 'ok' and type(ask) is int and ask > 0
-                    and type(qty) is int and qty >= 0 and isinstance(stamp, str)):
-                at = datetime.combine(gate_time.date(), datetime.strptime(stamp, '%H:%M:%S').time(), tzinfo=KST)
-                seconds = (at - gate_time).total_seconds()
-                fields = {'ask_price': ask, 'ask_qty': qty, 'quote_time_kst': at.isoformat(),
-                          'quote_offset_seconds': round(seconds, 3),
-                          'quote_status': 'observed' if abs(seconds) <= 10 else 'outside_window'}
-        except Exception:
-            pass
+        quote = None
+        if pause_status is None:
+            try:
+                reply = read.call_tool('call_api', {'operationId': 'krstockQuoteCurrentPrice',
+                                                    'input': {'iem_cd': code, 'market_cd': 'KRX'}})
+                pause_status = _read_pause_status(reply)
+                if pause_status is not None and bar_cache is not None:
+                    bar_cache[_NH_READ_PAUSE] = reply
+                if reply.get('status') == 'ok':
+                    quote = (reply.get('data') or {}).get('Output_0') or {}
+                    ask, qty, stamp = quote.get('askp1'), quote.get('askp_rsqn1'), quote.get('hoga_bsop_hour')
+                    if (quote.get('iem_cd', code) == code and type(ask) is int and ask > 0
+                            and type(qty) is int and qty >= 0 and isinstance(stamp, str)):
+                        at = datetime.combine(gate_time.date(), datetime.strptime(stamp, '%H:%M:%S').time(), tzinfo=KST)
+                        seconds = (at - gate_time).total_seconds()
+                        fields = {'ask_price': ask, 'ask_qty': qty, 'quote_time_kst': at.isoformat(),
+                                  'quote_offset_seconds': round(seconds, 3),
+                                  'quote_status': 'observed' if abs(seconds) <= 10 else 'outside_window'}
+            except Exception:
+                pass
+        if pause_status is not None:
+            fields['quote_status'] = pause_status
         journal_event(root, 'blocked_entry_quote', symbol=code, reason=reason, cycle_id=cycle_id,
                       gate_time=gate_time.isoformat(), market='KRX', **fields)
+        if observer is not None and quote and fields.get('quote_status') == 'observed':
+            try:
+                observer(code, {'askp': quote.get('askp1'), **quote})
+            except Exception as exc:
+                print(json.dumps({'event': 'pullback_entry_observation_failed',
+                                  'error_type': type(exc).__name__, 'cycle_id': cycle_id}), file=sys.stderr, flush=True)
 
 
 def entry_timing_context(quote, ask, bars, decided_at):
@@ -1346,6 +1379,9 @@ def entry_timing_context(quote, ask, bars, decided_at):
     out = {'gate_time': decided_at.isoformat(timespec='milliseconds'), 'order_ask': ask}
     if quote.get('hoga_bsop_hour'):
         out['quote_time_kst'] = quote['hoga_bsop_hour']
+        quantity = quote.get('askp_rsqn1')
+        if quote.get('askp1') == ask and type(quantity) is int and quantity >= 0:
+            out['ask_qty'] = quantity
     if rows and (reference := price(rows[0], 'stck_prpr')):
         out.update(decision_bar_time=rows[0].get('bsop_time'), decision_price=reference,
                    ask_vs_decision_pct=round((ask / reference - 1) * 100, 3))
@@ -1358,19 +1394,56 @@ def entry_timing_context(quote, ask, bars, decided_at):
 
 KIWOOM_BARS = 'pytest' not in sys.modules  # tests never read the live Kiwoom API unless one opts in
 NH_BARS_REST_S = 60.0
+_NH_READ_PAUSE = object()
+_KIWOOM_CHARTS = object()
 _NH_BARS_REST = [0.0]  # monotonic time until which charts are read from Kiwoom first
 
 
 def kiwoom_bars(code, prior):
-    """The chart from Kiwoom in the shape of NH's answer, or None (no key, a failed call, no rows)."""
+    """Read a Kiwoom chart and distinguish identity rejection from missing data."""
+    if not KIWOOM_BARS:
+        return None
+    import kiwoom_data
+
     try:
-        import kiwoom_data
-        if not KIWOOM_BARS or not kiwoom_data.configured():
+        if not kiwoom_data.configured():
             return None
         rows = kiwoom_data.krx_minute_rows(code, prior=prior)
-    except Exception:  # noqa: BLE001 - a fallback that fails leaves the NH failure as it was
+    except kiwoom_data.KiwoomMinuteIdentityError:
+        return {'status': 'error', 'error_type': 'KiwoomMinuteIdentityError'}
+    except Exception:  # noqa: BLE001 - the runner keeps the NH failure and the fallback category
+        rows = []
+    if not rows:
+        return {'status': 'error', 'error_type': 'KiwoomMinuteUnavailable'}
+    return {'status': 'ok', 'source': 'kiwoom', 'data': {'rsp_cd': '00000', 'Output_0': {'iem_cd': code}, 'Output_1': rows}}
+
+
+def kiwoom_bars_in_cycle(code, prior, cache):
+    if cache is None:
+        return kiwoom_bars(code, prior)
+    charts = cache.setdefault(_KIWOOM_CHARTS, {})
+    if code in charts:
+        return charts[code][prior]
+
+    requested_at = datetime.now(KST)
+    full = kiwoom_bars(code, True)
+    if full is None:
         return None
-    return {'status': 'ok', 'source': 'kiwoom', 'data': {'rsp_cd': '00000', 'Output_0': {'iem_cd': code}, 'Output_1': rows}} if rows else None
+    today = full
+    if full['status'] == 'ok':
+        full = {**full, 'bars_requested_at': requested_at.isoformat(),
+                'bars_received_at': datetime.now(KST).isoformat()}
+        rows = full['data']['Output_1']
+        day = requested_at.strftime('%Y%m%d')
+        today_rows = [row for row in rows if row['bsop_date'] == day]
+        if not today_rows:
+            today = {'status': 'error', 'error_type': 'KiwoomMinuteUnavailable'}
+        elif len(today_rows) == len(rows):
+            today = full
+        else:
+            today = {**full, 'data': {**full['data'], 'Output_1': today_rows}}
+    charts[code] = {False: today, True: full}
+    return charts[code][prior]
 
 
 def bars_source(cache):
@@ -1380,36 +1453,79 @@ def bars_source(cache):
 
 
 def minute_bars(read, code, cache=None, prior=False):
-    """1-minute bar read, retried once after a failed call (read-only; the API fails now and then under load). `cache`:
-    one cycle's successful reads by code, so holding reviews and the entry read each chart once (r3 X3). `prior`: NH's
-    today_cls_code 0 also returns the previous session's last bars (the opening review, user 2026-11-19). A chart NH does
-    not give comes from Kiwoom (user 2026-11-24), and for the next minute the other charts do too: each stalled NH start
-    costs seconds. Orders still need an NH quote (fresh_quote)."""
+    """Read a 1-minute chart, sharing the chart result and NH read pause within the cycle."""
+    from nh_live_broker import rate_limit_code
     key = (code, 'prior') if prior else code
     if cache is not None and key in cache:
         return cache[key]
-    if cache is not None and not prior and (code, 'prior') in cache:
-        return cache[(code, 'prior')]  # the opening read holds today's bars too (valid_bars keeps only today's)
-    resting = time.monotonic() < _NH_BARS_REST[0]
+    kiwoom_charts = (cache or {}).get(_KIWOOM_CHARTS, {}).get(code, {})
+    earlier = cache.get((code, 'prior')) if cache is not None and not prior else None
+    if earlier and earlier.get('status') == 'ok':
+        if earlier.get('source') != 'kiwoom':
+            return earlier  # the opening read holds today's bars too (valid_bars keeps only today's)
+        today = kiwoom_charts.get(False)
+        if today and today['status'] == 'ok':
+            cache[code] = today
+            return today
+    paused = cache.get(_NH_READ_PAUSE) if cache is not None else None
+    deferred = paused is not None and _read_budget_deferred(paused)
+    resting = paused is not None or time.monotonic() < _NH_BARS_REST[0]
+    kiwoom_failure = kiwoom_charts.get(prior)
+    if kiwoom_failure is not None and kiwoom_failure['status'] != 'error':
+        kiwoom_failure = None
     requested_at = datetime.now(KST)
-    response = kiwoom_bars(code, prior) if resting else None
-    if response is None:
+    response = kiwoom_bars_in_cycle(code, prior, cache) if resting and not deferred else None
+    if response is not None and response.get('status') != 'ok':
+        kiwoom_failure = response
+        response = None
+    limit_code = None
+    if response is None and paused is not None:
+        response = paused
+    elif response is None:
         for attempt in range(2):
             requested_at = datetime.now(KST)
             response = read.call_tool('call_api', {'operationId': 'krstockQuotePeriod', 'input': {'market_cd': 'KRX',
                 'iem_cd': code, 'gubun': '5', 'xtick': '1', 'today_cls_code': '0' if prior else '1', 'view_main_yn': 'Y',
                 'array_cnt': '30'}})
             if response.get('status') == 'ok':
+                data = response.get('data')
+                try:
+                    minute_chart_rows(data, code)
+                except ValueError:
+                    response = {'status': 'error', 'error_type': 'InvalidMinuteChart'}
+                    if isinstance(data, dict) and (limit := rate_limit_code({'error': data.get('rsp_cd')})):
+                        response['error'] = limit
+                else:
+                    break
+            deferred = _read_budget_deferred(response)
+            limit_code = rate_limit_code(response)
+            if cache is not None and (deferred or limit_code == 'IGW42902'):
+                cache[_NH_READ_PAUSE] = response
+            if deferred or limit_code is not None:
                 break
             if attempt == 0:
                 time.sleep(0.5)
-        else:
+        if response.get('status') != 'ok' and not resting and not deferred and kiwoom_failure is None:
             requested_at = datetime.now(KST)
-            if not resting and (other := kiwoom_bars(code, prior)):
-                _NH_BARS_REST[0] = time.monotonic() + NH_BARS_REST_S
-                response = other
+            if (other := kiwoom_bars_in_cycle(code, prior, cache)):
+                if other['status'] == 'ok':
+                    _NH_BARS_REST[0] = time.monotonic() + NH_BARS_REST_S
+                    response = other
+                else:
+                    kiwoom_failure = other
+    if response.get('status') != 'ok' and kiwoom_failure is not None:
+        response = {**response, 'fallback_error_type': kiwoom_failure['error_type']}
     if response.get('status') == 'ok' and cache is not None:
-        response = {**response, 'bars_requested_at': requested_at.isoformat()}
+        if response.get('source') != 'kiwoom':
+            response = {**response, 'bars_requested_at': requested_at.isoformat(),
+                        'bars_received_at': datetime.now(KST).isoformat()}
+        cache[key] = response
+        if prior and code in cache and cache[code].get('status') != 'ok':
+            today = cache[_KIWOOM_CHARTS][code][False] if response.get('source') == 'kiwoom' else response
+            if today['status'] == 'ok':
+                cache[code] = today
+    elif cache is not None and (paused is not None or limit_code is not None or kiwoom_failure is not None
+                               or response.get('error_type') == 'InvalidMinuteChart'):
         cache[key] = response
     return response
 
@@ -1462,26 +1578,155 @@ def strength_followup_event(root, event, **fields):
 def latest_strength_rows(cache, symbol, now):
     local = now.astimezone(KST)
     reply = cache.get(symbol) or cache.get((symbol, 'prior')) or {}
+    if reply.get('status') != 'ok':
+        return []
     try:
         requested = datetime.fromisoformat(reply.get('bars_requested_at'))
+        chart = minute_chart_rows(reply.get('data'), symbol)
     except (TypeError, ValueError):
         return []
-    payload = reply.get('data') or {}
-    if (reply.get('status') != 'ok' or requested.utcoffset() is None
-            or payload.get('rsp_cd') != '00000' or (payload.get('Output_0') or {}).get('iem_cd') != symbol):
+    if requested.utcoffset() is None:
         return []
     cutoff = min(local, requested.astimezone(KST))
     if cutoff.date() != local.date():
         return []
     day, end = local.strftime('%Y%m%d'), cutoff.strftime('%H%M00')
     rows = {}
-    for row in payload.get('Output_1') or []:
+    for row in chart:
         if not isinstance(row, dict) or row.get('bsop_date') != day or row.get('market', 'KRX') != 'KRX':
             continue
         stamp = row.get('bsop_time')
         if isinstance(stamp, str) and re.fullmatch(r'[0-9]{4}00', stamp) and stamp <= end:
             rows.setdefault(stamp, row)
     return [rows[stamp] for stamp in sorted(rows, reverse=True)]
+
+
+def observe_entry_candidates(fresh, owned, observer):
+    """Only unheld stocks can represent a new-entry observation."""
+    for code in fresh:
+        if code not in owned:
+            observer(code)
+
+
+def entry_candidate_observation(symbol, cycle_id, cache, now, *, market_open,
+                                quote=None, market_tone_v1=None, verified_bar_stamp=None):
+    """Record only data already obtained by the current cycle."""
+    response = cache.get(symbol) or cache.get((symbol, 'prior')) or {}
+    record = {'symbol': symbol, 'cycle_id': cycle_id, 'market_open': market_open,
+              'bars_requested_at': response.get('bars_requested_at'),
+              'bars_received_at': response.get('bars_received_at'),
+              'bars_source': response.get('source', 'nh'), 'bars': [], 'raw_bars': [],
+              'ask': None, 'ask_qty': None, 'open_price': None, 'quote_time': None,
+              'market_tone_v1': market_tone_v1,
+              'status': 'unverified', 'reason': 'bars_unavailable'}
+    if isinstance(quote, dict) and quote.get('iem_cd', symbol) == symbol:
+        try:
+            quoted = datetime.combine(now.astimezone(KST).date(),
+                                      datetime.strptime(quote['hoga_bsop_hour'], '%H:%M:%S').time(), tzinfo=KST)
+            ask = quote.get('askp')
+            if timedelta(0) <= now - quoted <= timedelta(seconds=30) and type(ask) is int and ask > 0:
+                record.update(ask=ask, quote_time=quoted.isoformat())
+                qty = quote.get('askp_rsqn1')
+                if quote.get('askp1') == ask and type(qty) is int and qty >= 0:
+                    record['ask_qty'] = qty
+                opening = quote.get('stck_oprc')
+                if type(opening) in (int, float) and math.isfinite(opening) and opening > 0:
+                    record['open_price'] = opening
+        except (KeyError, TypeError, ValueError):
+            pass
+    try:
+        requested = datetime.fromisoformat(response['bars_requested_at'])
+        received = datetime.fromisoformat(response['bars_received_at'])
+        if (requested.utcoffset() is None or received.utcoffset() is None
+                or not requested <= received <= now or response.get('status') != 'ok'):
+            return record
+        rows = {}
+        conflict = False
+        today = now.astimezone(KST).strftime('%Y%m%d')
+        for row in minute_chart_rows(response.get('data'), symbol):
+            try:
+                day, stamp = row['bsop_date'], row['bsop_time']
+                if day != today or row.get('market', 'KRX') != 'KRX':
+                    continue
+                at = datetime.strptime(day + stamp, '%Y%m%d%H%M%S').replace(tzinfo=KST)
+                values = {key: int(row[field]) for key, field in
+                          (('open', 'stck_oprc'), ('high', 'stck_hgpr'), ('low', 'stck_lwpr'),
+                           ('close', 'stck_prpr'), ('volume', 'vol'))}
+                if (at > received or min(values[k] for k in ('open', 'high', 'low', 'close')) <= 0
+                        or values['volume'] < 0 or not values['low'] <= min(values['open'], values['close'])
+                        <= max(values['open'], values['close']) <= values['high']):
+                    continue
+                bar = {'time': at.isoformat(), 'received_at': received.isoformat(), **values}
+                if at in rows and rows[at] != bar:
+                    conflict = True
+                rows[at] = bar
+            except (KeyError, ValueError, TypeError):
+                continue
+        rows = [rows[at] for at in sorted(rows)]
+        record['raw_bars'] = rows[-5:]
+        if conflict:
+            record['reason'] = 'conflicting_bar'
+        elif verified_bar_stamp not in ('start', 'end'):
+            record['reason'] = 'bar_time_semantics_unverified'
+        else:
+            duration = timedelta(minutes=1) if verified_bar_stamp == 'start' else timedelta(0)
+            complete = [{**row, 'time': (datetime.fromisoformat(row['time']) + duration).isoformat()}
+                        for row in rows if datetime.fromisoformat(row['time']) + duration <= min(requested, now)]
+            record['bars'] = complete[-4:]
+            if complete and now - datetime.fromisoformat(complete[-1]['time']) <= timedelta(minutes=2):
+                record.update(status='observed', reason='data_ready')
+            else:
+                record['reason'] = 'completed_bar_unavailable'
+    except (KeyError, TypeError, ValueError):
+        return record
+    return record
+
+
+def pullback_split_observation(symbol, cycle_id, plan, quote, rows, context, now, exit_required):
+    """Build a diagnostic snapshot using only the holding cycle's existing inputs."""
+    if (plan.get('profile') not in ('defensive', 'trend')
+            or plan.get('entry_source') not in ('jev', 'watchlist_strength')):
+        return None
+    try:
+        opened = datetime.fromisoformat(plan['opened'])
+        if opened.utcoffset() is None or opened.astimezone(KST).date() != now.astimezone(KST).date():
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
+    completed = {}
+    for row in rows:
+        try:
+            stamp = row['bsop_time']
+            day = row.get('bsop_date', now.strftime('%Y%m%d'))
+            if day != now.strftime('%Y%m%d') or row.get('market') == 'NXT':
+                continue
+            at = datetime.strptime(day + stamp, '%Y%m%d%H%M%S').replace(tzinfo=KST)
+            if at >= now.replace(second=0, microsecond=0):
+                continue
+            values = [int(row[key]) for key in ('stck_oprc', 'stck_hgpr', 'stck_lwpr', 'stck_prpr')]
+            if min(values) <= 0 or not values[2] <= min(values[0], values[3]) <= max(values[0], values[3]) <= values[1]:
+                continue
+            completed[at] = dict(zip(('open', 'high', 'low', 'close'), values))
+            volume = row.get('vol')
+            if type(volume) is int or (isinstance(volume, str) and volume.isascii() and volume.isdecimal()):
+                units = int(volume)
+                if 0 <= units < 10**12:
+                    completed[at]['volume'] = units
+        except (KeyError, TypeError, ValueError):
+            continue
+    choice = context.get('jev_choice')
+    holding_ok = (choice == 'HOLD' if choice in ('HOLD', 'SELL')
+                  and fresh_model_time(context.get('jev_time'), now) else None)
+    ask, bid = quote.get('askp'), quote.get('bidp')
+    qty = quote.get('askp_rsqn1') if quote.get('askp1') == ask else None
+    bid_qty = quote.get('bidp_rsqn1') if quote.get('bidp1') == bid else None
+    return {'symbol': symbol, 'cycle_id': cycle_id, 'position_opened': plan['opened'],
+            'source': plan['entry_source'], 'ask': ask, 'bid': bid,
+            'ask_qty': qty if type(qty) is int and qty >= 0 else None,
+            'bid_qty': bid_qty if type(bid_qty) is int and bid_qty > 0 else None,
+            'quote_time': quote.get('hoga_bsop_hour'),
+            'bars': [{'time': at.isoformat(), **values} for at, values in sorted(completed.items())[-4:]],
+            'holding_ok': holding_ok, 'exit_required': bool(exit_required)}
 
 
 def strength_recheck(rows, now):
@@ -1506,21 +1751,31 @@ def strength_recheck(rows, now):
 
 
 def bar_shadow(root, cache, now):
-    """Observation only (user 2026-11-25): NH stamps a minute bar with its end, yet valid_bars leaves out the current and the
-    previous stamp, two bars that had ended. Per chart read this cycle: the newest bar the gates used and the newest that had
-    ended, each [stamp, close, rising over 5 bars, volume check passed]. Own file, so neither the ledger nor a gate reads it;
-    whether the cutoff changes is decided on 5 trading days of it."""
+    """Compare the chart allowed by the gate with the newest received bars for research."""
     try:
         local, codes = now.astimezone(KST), {}
-        day, used_before, ended_by = local.strftime('%Y%m%d'), (local - timedelta(minutes=1)).strftime('%H%M00'), local.strftime('%H%M00')
-        for key, reply in (cache or {}).items():
-            data = reply.get('data') if isinstance(reply, dict) else None
-            rows = [{k: r[k] for k in ('bsop_time', 'stck_prpr', 'vol')} for r in (data or {}).get('Output_1') or []
-                    if r.get('bsop_date') == day and r.get('bsop_time', '999999') <= ended_by]
+        day, ended_by = local.strftime('%Y%m%d'), local.strftime('%H%M00')
+        cache = cache or {}
+        for key, reply in cache.items():
+            if not isinstance(reply, dict) or reply.get('status') != 'ok':
+                continue
+            code = key if isinstance(key, str) else key[0]
+            preferred = cache.get(code)
+            if key != code and isinstance(preferred, dict) and preferred.get('status') == 'ok':
+                continue
+            try:
+                cutoff_day, used_before = completed_bar_cutoff(local, reply.get('bars_requested_at'))
+                chart = minute_chart_rows(reply.get('data'), code)
+            except ValueError:
+                continue
+            if cutoff_day != day:
+                continue
+            rows = [{k: r[k] for k in ('bsop_time', 'stck_prpr', 'vol')} for r in chart
+                    if isinstance(r, dict) and r.get('bsop_date') == day and r.get('bsop_time', '999999') <= ended_by]
             rows.sort(key=lambda r: r['bsop_time'], reverse=True)
             seen = {'used': [r for r in rows if r['bsop_time'] < used_before], 'newest': rows}
-            if len(seen['used']) >= 6:
-                codes[key if isinstance(key, str) else key[0]] = {
+            if len(seen['used']) >= 6 and fresh_series(seen['used'], local):
+                codes[code] = {
                     name: [r[0]['bsop_time'], int(r[0]['stck_prpr']), int(r[0]['stck_prpr']) > int(r[5]['stck_prpr']), volume_check(r) is None]
                     for name, r in seen.items()}
         if codes:
@@ -1760,17 +2015,18 @@ def fade_candidate(plan, avg, bid, view, index, short, now):
     return held >= timedelta(minutes=FADE_AFTER_MIN) and avg > 0 and Decimal(str(bid)) >= Decimal(str(avg)) * (1 + Decimal(str(FADE_EXIT_PCT)) / 100)
 
 
-def fade_exit(rows, now):
-    """'fade_exit' when the last FADE_BARS minutes that have ended sold more than they bought: the volume of rising minutes
-    less that of falling ones (user 2026-11-25, replay .scratch/fade_options.py: 약세장 37 picks −0.45% -> −0.34% a trade). NH
-    stamps a bar with the minute it ends; a chart that is late or has a gap decides nothing."""
+def fade_exit(rows, now, *, requested_at=None):
+    """Flag selling pressure across the last contiguous bars eligible at the chart's request time."""
     try:
         local = now.astimezone(KST)
-        day, ended = local.strftime('%Y%m%d'), local.strftime('%H%M00')
+        available = chart_as_of(local, requested_at)
+        if available.date() != local.date():
+            return None
+        day, ended = local.strftime('%Y%m%d'), available.strftime('%H%M00')
         last = sorted((r for r in rows if r.get('bsop_date') == day and r.get('market') != 'NXT' and r['bsop_time'] <= ended),
                       key=lambda r: r['bsop_time'], reverse=True)[:FADE_BARS]
         times = [datetime.strptime(r['bsop_time'], '%H%M%S') for r in last]
-        now_ = datetime.strptime(ended, '%H%M%S')
+        now_ = datetime.strptime(local.strftime('%H%M00'), '%H%M%S')
         if len(last) < FADE_BARS or now_ - times[0] > timedelta(minutes=1) or times[0] - times[-1] != timedelta(minutes=FADE_BARS - 1):
             return None
         moves = [(float(r['stck_prpr']) - float(r['stck_oprc']), float(r['vol'])) for r in last]
@@ -1830,7 +2086,8 @@ def ipo_candidate(read, root, owned, now, *, bar_cache=None):
                   'off_high' if price < high * (1 - IPO_NEAR_HIGH_PCT / 100) else None)
         if not failed:
             try:
-                rows = valid_bars(minute_bars(read, code, bar_cache).get('data', {}), code, now)
+                response = minute_bars(read, code, bar_cache)
+                rows = valid_bars(response.get('data', {}), code, now, requested_at=response.get('bars_requested_at'))
             except ValueError:
                 rows, failed = None, 'ipo_bars_unavailable'
         if not failed:
@@ -1882,7 +2139,7 @@ def is_v2(plan):
     return ((plan or {}).get('target_basis') or {}).get('variant') == "v2"
 
 
-def oversold_entry(read, root, owned, bars, news, investor, modes, cycle_id):
+def oversold_entry(read, root, owned, bars, news, investor, modes, cycle_id, *, bar_cache=None):
     """(code, minute rows, plan basis) of a watched stock/ETF that fell far beyond its usual range, stopped falling and
     is confirmed by Jev (BUY at oversold_jev_min);
     None otherwise. Every triggered code is journaled (oversold_scan) so the dashboard and reviews see it."""
@@ -1891,17 +2148,13 @@ def oversold_entry(read, root, owned, bars, news, investor, modes, cycle_id):
     from strategy_settings import DEFAULTS
     names = oversold.universe(root)
     required = max(6, int(OVERSOLD.get('oversold_calm_min', DEFAULTS['oversold_calm_min'])))
-    def rows_of(code):
-        response = minute_bars(read, code)
-        now = datetime.now(KST)
-        rows = valid_bars(response.get('data', {}), code, now, required=required) if response.get('status') == 'ok' else None
-        if not rows or not fresh_series(rows, now):
-            raise ValueError('oversold bars unavailable')
-        return rows
     rows_cache = {}
     def bars_of(code):
-        rows_cache[code] = rows_of(code)
-        return rows_cache[code]
+        rows = fresh_rows(read, code, bar_cache=bar_cache, required=required)
+        if rows is None:
+            raise ValueError('oversold bars unavailable')
+        rows_cache[code] = rows
+        return rows
     found = oversold.scan(read, datetime.now(KST), OVERSOLD, list(names), held=set(owned), bars_of=bars_of)
     today = datetime.now(KST).date()
     for row in found:
@@ -2097,10 +2350,12 @@ def v2_possible(read, root, owned):
     return gate['kospi']['pass'] or gate['kosdaq']['pass']
 
 
-def fresh_rows(read, code, now):
+def fresh_rows(read, code, now=None, *, bar_cache=None, required=6):
     try:
-        response = minute_bars(read, code)
-        rows = valid_bars(response.get('data', {}), code, now) if response.get('status') == 'ok' else None
+        response = minute_bars(read, code, bar_cache)
+        now = datetime.now(KST) if now is None else now
+        rows = (valid_bars(response.get('data', {}), code, now, required=required,
+                           requested_at=response.get('bars_requested_at')) if response.get('status') == 'ok' else None)
     except ValueError:
         return None
     return rows if rows and fresh_series(rows, now) else None
@@ -2145,7 +2400,7 @@ def restore_single_order_limits(path, today):
         pass
 
 
-def oversold_v2_entry(read, root, owned, cycle_id, bars=None, news=(), investor=None, modes=None, db=None):
+def oversold_v2_entry(read, root, owned, cycle_id, bars=None, news=(), investor=None, modes=None, db=None, *, bar_cache=None):
     """(code, minute rows, plan basis, source) for 선별 v2 inside its window, or None:
     - 'oversold_v2_add': the second half of a v2 position bought the previous session, when it now trades under the
       first price but above the stop (oversold_v2_add_on);
@@ -2184,7 +2439,7 @@ def oversold_v2_entry(read, root, owned, cycle_id, bars=None, news=(), investor=
                 continue
             if not float(basis.get('stop_price') or 0) < price < float(basis.get('entry_price') or 0):
                 continue
-            rows = fresh_rows(read, code, now)
+            rows = fresh_rows(read, code, now, bar_cache=bar_cache)
             if rows:
                 return code, rows, {**basis, 'add': True}, 'oversold_v2_add'
     bought = _V2_BOUGHT.setdefault(today, set())
@@ -2211,7 +2466,7 @@ def oversold_v2_entry(read, root, owned, cycle_id, bars=None, news=(), investor=
         possible_boost = cached[1] if cached else max(1.0, OVERSOLD.get('oversold_v2_boost_pct', 100) / 100)
         if v2_unaffordable(root, today, code, source, row.get('ask'), buy_budget(source, half * possible_boost), cycle_id):
             continue
-        rows = fresh_rows(read, code, now)
+        rows = fresh_rows(read, code, now, bar_cache=bar_cache)
         if not rows:
             continue
         verdict, boost, facts = v2_research(root, row, rows, bars or {}, news, investor, modes or {})
@@ -2283,7 +2538,7 @@ def v2_reentry_due(root, owned, now=None):
                for code, w in v2_reentry.prune(root, now, sessions_held).items())
 
 
-def v2_reentry_entry(read, root, owned, cycle_id, bars=None, news=(), investor=None, modes=None):
+def v2_reentry_entry(read, root, owned, cycle_id, bars=None, news=(), investor=None, modes=None, *, bar_cache=None):
     """(code, rows, basis, 'oversold_v2_reentry') once a stopped v2 code has held a low and the engine, asked again,
     does not veto it (user 2026-11-17 "−2%에 손절하고 저점에 다시 매수"); None otherwise."""
     import v2_reentry
@@ -2291,7 +2546,7 @@ def v2_reentry_entry(read, root, owned, cycle_id, bars=None, news=(), investor=N
     for code, w in sorted(v2_reentry.prune(root, now, sessions_held).items()):  # a watch whose sessions are over is dropped
         if code in owned or not v2_reentry.open_for(w, now, OVERSOLD, sessions_held):
             continue  # the stop is still selling, or it was bought back; or outside its buying hours
-        rows = fresh_rows(read, code, now)
+        rows = fresh_rows(read, code, now, bar_cache=bar_cache)
         if not rows or not v2_reentry.bottom(root, code, rows, now, OVERSOLD):
             continue
         w = v2_reentry.watch(root).get(code) or w
@@ -2376,7 +2631,7 @@ def save_exit_plan(root, symbol, cycle_id=None, profile='defensive', target=None
     `source` watchlist_strength is kept on the plan (entry_source): such a position switches to the trend plan at
     +STRENGTH_TREND_AT% whatever the index regime (track)."""
     plan = new_plan(symbol, profile, target=target, basis=basis)
-    if source == 'watchlist_strength':
+    if source == 'watchlist_strength' or (source == 'jev' and os.environ.get('VIBE_PULLBACK_SPLIT_OBSERVE') == '1'):
         plan['entry_source'] = source
     try:
         plans = exit_plans(root)
@@ -2864,7 +3119,7 @@ def scale_in_projected_safe(avg, quantity, ask, qty, bid, plan, view, index, pro
         return False
 
 
-def submit(db, broker, account, day, symbol, side, qty, price, *, cycle_id=None, etf7=False, signal_check=None, deadline_ms=None, allowed=None, sell_trigger=None):
+def submit(db, broker, account, day, symbol, side, qty, price, *, cycle_id=None, etf7=False, signal_check=None, deadline_ms=None, allowed=None, sell_trigger=None, revision_of=None):
     if side == 'BUY' and buy_paused(symbol):
         raise PaperOrderNotSent('symbol buy paused by operator')
     if not order_session(datetime.now(KST)):
@@ -2885,6 +3140,9 @@ def submit(db, broker, account, day, symbol, side, qty, price, *, cycle_id=None,
     with db:
         db.execute('INSERT INTO intents VALUES (?,?,?,?,?,?,?,?,?)',
                    (order_id, day, symbol, side, qty, price, 'uncertain', None, time.time()))
+        if revision_of is not None:
+            from order_revision import link
+            link(db, revision_of, order_id)
         if cycle_id is not None:
             db.execute('INSERT INTO decision_order_links VALUES (?,?)', (order_id, cycle_id))
         if side == 'SELL' and sell_trigger is not None:
@@ -2933,7 +3191,7 @@ def submit(db, broker, account, day, symbol, side, qty, price, *, cycle_id=None,
     return order_id, number
 
 
-def reconcile(db, broker, account, row, *, allow_cancel=True, stopping=False):
+def reconcile(db, broker, account, row, *, allow_cancel=True, stopping=False, accelerate_cancel=None):
     order_id, day, symbol, side, qty, _, status, number, created = row
     if status != 'acknowledged' or type(number) is not int or number <= 0:
         raise ValueError('submission identity unknown; reconcile manually')
@@ -2950,7 +3208,8 @@ def reconcile(db, broker, account, row, *, allow_cancel=True, stopping=False):
         raise ValueError('order quantities invalid')
     _, filled, remaining, cancelled = counts
     if remaining:
-        if not allow_cancel or (not stopping and time.time() - created < 30):
+        if not allow_cancel or (not stopping and time.time() - created < 30
+                                and (accelerate_cancel is None or not accelerate_cancel())):
             return False
         if db.execute('SELECT 1 FROM cancels WHERE order_id=?', (order_id,)).fetchone():
             return False
@@ -3114,8 +3373,12 @@ def fresh_model_time(value, now):
 
 def fresh_series(rows, now):
     local = now.astimezone(KST)
+    day = local.strftime('%Y%m%d')
     try:
-        stamp = datetime.strptime(local.strftime('%Y%m%d') + rows[0]['bsop_time'], '%Y%m%d%H%M%S').replace(tzinfo=KST)
+        if any(not isinstance(row, dict) or row.get('bsop_date', day) != day
+               or row.get('market', 'KRX') != 'KRX' for row in rows):
+            return False
+        stamp = datetime.strptime(day + rows[0]['bsop_time'], '%Y%m%d%H%M%S').replace(tzinfo=KST)
     except (KeyError, IndexError, TypeError, ValueError):
         return False
     return timedelta(minutes=1) <= local - stamp <= timedelta(minutes=4)
@@ -3163,34 +3426,30 @@ def opening_series(rows, now):
             and opening_window(now))
 
 
-def opening_bars(data, code, now):
+def opening_bars(data, code, now, *, requested_at=None):
     """Today's settled 1-minute bars (newest first, the current and previous minute left out as in valid_bars) and then
     the previous session's, each with its bsop_date; up to 30 rows."""
-    if data.get('rsp_cd') != '00000' or (data.get('Output_0') or {}).get('iem_cd') != code:
-        raise ValueError('bar response invalid')
     fields = ('bsop_date', 'bsop_time', 'stck_oprc', 'stck_hgpr', 'stck_lwpr', 'stck_prpr', 'vol')
-    rows = [r for r in data.get('Output_1') or [] if isinstance(r, dict) and all(r.get(k) not in (None, '') for k in fields)]
-    local = now.astimezone(KST)
-    today, cutoff = local.strftime('%Y%m%d'), (local - timedelta(minutes=1)).strftime('%H%M00')
-    ordered = sorted((r for r in rows if r['bsop_date'] == today and r['bsop_time'] < cutoff),
-                     key=lambda r: r['bsop_time'], reverse=True)
-    ordered += sorted((r for r in rows if r['bsop_date'] < today), key=lambda r: (r['bsop_date'], r['bsop_time']), reverse=True)
+    rows = [r for r in minute_chart_rows(data, code) if isinstance(r, dict) and all(r.get(k) not in (None, '') for k in fields)]
+    cutoff = completed_bar_cutoff(now, requested_at)
+    ordered = sorted((r for r in rows if (r['bsop_date'], r['bsop_time']) < cutoff),
+                     key=lambda r: (r['bsop_date'], r['bsop_time']), reverse=True)
     if not ordered:
         raise ValueError('bars missing')
     return [{k: r[k] for k in fields} for r in ordered[:30]]
 
 
-def entry_rows(data, code, now, opening, premarket=None):
+def entry_rows(data, code, now, opening, premarket=None, *, requested_at=None):
     """Entry chart rows: valid_bars (six settled bars of today), or inside the opening window the opening_bars (today's
     settled bars, then the previous session's). User 2026-11-20: "9:00~9:05가 피크라 바로 시작" — entries no longer wait
     until about 09:06 for six bars of today. `premarket(code)`: a stock's NXT pre-market rows, used instead of the previous
     session's when there are any (user 2026-11-20 '키움으로 바꾸기'; ETFs have no NXT trading)."""
     try:
-        return valid_bars(data, code, now)
+        return valid_bars(data, code, now, requested_at=requested_at)
     except ValueError as exc:
         if not opening or str(exc) != 'insufficient bars':
             raise
-        rows = opening_bars(data, code, now)
+        rows = opening_bars(data, code, now, requested_at=requested_at)
         pre = premarket(code) if premarket else []
         if not pre:
             return rows
@@ -3322,11 +3581,13 @@ def holding_action(read, root, symbol, avg, bid, *, cycle_id=None, etf7=False, s
             if response.get('status') != 'ok':
                 raise ValueError('paper signal bars unavailable')
             try:
-                bars[name] = valid_bars(response.get('data', {}), code, datetime.now(KST))
+                bars[name] = valid_bars(response.get('data', {}), code, datetime.now(KST),
+                                        requested_at=response.get('bars_requested_at'))
             except ValueError as exc:
                 if not opening or str(exc) != 'insufficient bars':
                     raise
-                bars[name] = opening_bars(response.get('data', {}), code, datetime.now(KST))
+                bars[name] = opening_bars(response.get('data', {}), code, datetime.now(KST),
+                                          requested_at=response.get('bars_requested_at'))
                 opening_used = True
         if etf7 and not fresh_etf7_bars(bars, datetime.now(KST)):
             raise ValueError('stale holding bars')
@@ -3412,6 +3673,7 @@ def holding_action(read, root, symbol, avg, bid, *, cycle_id=None, etf7=False, s
                 if signal_context.get('capture_profit_ladder'):
                     signal_context['ladder_input_digest'] = comparison.get('input_digest')
                 signal_context.update(response_time=response_time, jev_time=jev_time, bars=bars, modes=modes, opening=opening_used,
+                                      jev_choice=candidate['choice'],
                                       jev_sell_confidence=candidate['confidence'] if candidate['choice'] == 'SELL' else None,
                                       holding_input_digest=comparison.get('input_digest'))
             return ((not modes['decision'] or (choice == 'SELL' and confidence >= 0.8))
@@ -3621,6 +3883,82 @@ def ensure_trading_open(root, day):
         raise ValueError('paper session stopped before submission')
 
 
+def replace_paper_order(db, read, broker, account, root, day, owned, cash, order_count):
+    from order_revision import claim, close_without_order, select
+
+    change = select(db, 'paper', day)
+    if change is None or not claim(db, change.original):
+        return None
+    symbol, quantity, price = change.symbol, change.quantity, change.price
+    if quantity <= 0:
+        close_without_order(db, change.original)
+        return 'reconciled'
+
+    def blocked(reason):
+        close_without_order(db, change.original)
+        journal_event(root, 'order_revision_blocked', symbol=symbol, original_number=change.number, reason=reason)
+        return 'revision_blocked'
+
+    limit = ETF7_MAX_ORDER_QTY or quantity
+    if change.side == 'BUY':
+        if (order_count >= 998 or quantity > min(limit, quantity_room(owned)) or buy_paused(symbol)
+                or type(cash) not in (int, float) or not math.isfinite(cash)
+                or price * quantity > min(cash, SHARED_SINGLE_ORDER_KRW)):
+            return blocked('buy_limit')
+    else:
+        if order_count >= 1000 or quantity > min(limit, owned.get(symbol, 0)):
+            return blocked('sell_limit')
+        sellable = broker.call_tool('call_api', {'operationId': 'krstockInquirySellableQuantity', 'input': {
+            'act_no': account, 'iem_cd': symbol, 'cfd_lon_cd': '00'}})
+        data = sellable.get('data') or {}
+        row = data.get('Output_0') or {}
+        available = row.get('sll_pbl_qty')
+        if (sellable.get('status') != 'ok' or data.get('rsp_cd') not in ('00000', 'XA102')
+                or row.get('iem_cd') != symbol or type(available) is not int or available < quantity):
+            return blocked('sellable_unverified')
+    try:
+        ensure_trading_open(root, day)
+        quote_result = read.call_tool('get_stock_price', {'stock_code': symbol})
+        quote = fresh_quote(quote_result.get('data', {}), symbol, datetime.now(KST)) if quote_result.get('status') == 'ok' else None
+    except (OSError, TypeError, ValueError):
+        return blocked('quote_unavailable')
+    if not quote:
+        return blocked('quote_unavailable')
+    if change.side == 'BUY' and (type(quote.get('askp')) is not int or price > quote['askp']):
+        return blocked('above_buy_ask')
+    if change.side == 'SELL' and (type(quote.get('bidp')) is not int or price < quote['bidp']):
+        return blocked('below_sell_bid')
+    deadline = etf7_protective_deadline(quote, symbol, datetime.now(KST))
+    if deadline is None:
+        return blocked('quote_expired')
+
+    def current():
+        try:
+            ensure_trading_open(root, day)
+            now = datetime.now(KST)
+            cutoff = ENTRY_CUTOFF if change.side == 'BUY' else FLATTEN_AT
+            return now.strftime('%H:%M') < cutoff and etf7_protective_deadline(quote, symbol, now) == deadline
+        except (OSError, TypeError, ValueError):
+            return False
+
+    if not current():
+        return blocked('session_or_quote_expired')
+    cycle_id = uuid.uuid4().hex
+    if change.side == 'BUY' and symbol not in owned and symbol not in exit_plans(root):
+        from etf_universe import SHORT
+        save_exit_plan(root, symbol, cycle_id, *entry_plan(root, read, symbol, symbol in {ETF7_SYMBOLS[n] for n in SHORT}))
+    try:
+        _, number = submit(db, broker, account, day, symbol, change.side, quantity, price, cycle_id=cycle_id,
+                           etf7=True, signal_check=current, deadline_ms=deadline, sell_trigger='manual',
+                           allowed=set(owned) | {symbol}, revision_of=change.original)
+    except PaperOrderNotSent:
+        return blocked('guard_refused')
+    event, attribution = ('submitted', {'source': 'manual'}) if change.side == 'BUY' else ('sell_submitted', {'trigger': 'manual'})
+    journal_event(root, event, symbol=symbol, original_order_number=change.number, order_number=number,
+                  limit=price, qty=quantity, cycle_id=cycle_id, **attribution)
+    return change.side.lower()
+
+
 def settle_before_stop(db, broker, account, root, execute_orders):
     pending = db.execute("SELECT id,day,symbol,side,qty,price,status,order_number,created FROM intents WHERE status!='terminal' ORDER BY rowid").fetchall()
     if len(pending) > 1:
@@ -3654,7 +3992,26 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
     if len(pending) > 1:
         raise ValueError('multiple unresolved submissions')
     if pending:
-        complete = reconcile(db, broker, account, pending[0], allow_cancel=execute_orders)
+        order = pending[0]
+        from manual_order_cancel import read_request
+        from order_revision import register
+        cancel_now = False
+        accelerate = None
+        if execute_orders and order[1] == day and order[6] == 'acknowledged':
+            terms = read_request(root, order[0], day, order[2], order[7])
+            cutoff = ENTRY_CUTOFF if order[3] == 'BUY' else FLATTEN_AT
+            cancel_now = terms == 'cancel'
+            if etf7 and isinstance(terms, tuple) and now.astimezone(KST).strftime('%H:%M') < cutoff:
+                protected = order[3] == 'SELL' and db.execute(
+                    "SELECT 1 FROM sell_order_triggers WHERE order_id=? AND trigger='risk'", (order[0],)).fetchone()
+                if not protected:
+                    register(db, order[0], *terms)
+
+                    def accelerate():
+                        observed = datetime.now(KST)
+                        return observed.strftime('%Y%m%d') == day and observed.strftime('%H:%M') < cutoff
+        complete = reconcile(db, broker, account, order, allow_cancel=execute_orders,
+                             stopping=cancel_now, accelerate_cancel=accelerate)
         return 'reconciled' if complete else 'pending'
     history = paper_pages(broker, 'krstockInquiryDailyOrderExecution', {'act_no':account,'orr_dt':day,
                           'orr_mkt_cd':'00','ost_cns_dit':'0'}, 'Output_0')
@@ -3955,11 +4312,17 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
         v2_jev_sell = v2_hold and OVERSOLD.get('oversold_v2_jev_sell_on') and bid > avg  # ... or, switched on, Jev's SELL in profit
         # A user exit request or the pre-close exit uses the protective (quote-deadline) path.
         full_exit = manual or flatten or exit_now(symbol, avg, bid)
+        hard_exit = bool(full_exit)
         faded = None
+        fade_chart = None
         if etf7 and not full_exit and fade_candidate(plans.get(symbol), avg, bid, view, stop_symbol_index(root, symbol) or '코스피',
                                                      symbol in short_codes, datetime.now(KST)):
             try:  # a chart that cannot be read leaves the other exits as they are
-                faded = fade_exit(((minute_bars(read, symbol, bar_cache).get('data') or {}).get('Output_1')) or [], datetime.now(KST))
+                chart = minute_bars(read, symbol, bar_cache)
+                if chart.get('status') == 'ok':
+                    rows = minute_chart_rows(chart.get('data'), symbol)
+                    faded = fade_exit(rows, datetime.now(KST), requested_at=chart.get('bars_requested_at'))
+                    fade_chart = chart
             except Exception:  # noqa: BLE001
                 faded = None
         full_exit = full_exit or faded is not None
@@ -4036,6 +4399,40 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
             raise ValueError('invalid bid')
         full_exit = full_exit or exit_now(symbol, avg, current)
         risk_exit = risk_exit or full_exit
+        observation = None
+        if etf7 and os.environ.get('VIBE_PULLBACK_SPLIT_OBSERVE') == '1':
+            try:
+                name = next((n for n, c in ETF7_SYMBOLS.items() if c == symbol), symbol)
+                observed_at = datetime.now(KST)
+                observation = pullback_split_observation(
+                    symbol, cycle_id, observed_plan, latest, signal_context.get('bars', {}).get(name, []),
+                    signal_context, observed_at, should_sell or full_exit)
+                if observation is not None:
+                    observation['position_qty'] = quantity
+                    observation['hard_exit'] = bool(hard_exit or (exit_now(symbol, avg, current) if faded else full_exit))
+                    if faded is not None:
+                        observation['exit_reason'] = 'fade_exit'
+                        try:
+                            from fade_support import evaluate_fade_support
+                            requested_at = fade_chart.get('bars_requested_at') if isinstance(fade_chart, dict) else None
+                            if not isinstance(requested_at, str):
+                                raise ValueError('chart request time unavailable')
+                            fade_rows = valid_bars(fade_chart.get('data'), symbol, observed_at,
+                                                   required=6, requested_at=requested_at)
+                            observation['fade_support'] = evaluate_fade_support(
+                                observed_at, symbol, fade_rows, latest, view,
+                                load_market(Path(root) / 'movers.json'))
+                        except Exception:
+                            observation['fade_support'] = {'status': 'unknown', 'reason': 'evaluation_failed'}
+                    index = stop_symbol_index(root, symbol)
+                    current_view = view
+                    observation['market_ok'] = (not averaging_down_blocked(current_view, symbol, False, index)
+                                                if current_view and index in current_view else None)
+                    observation['add_window_open'] = add_window_open(observed_at)
+                    observation['stop_price'] = float(Decimal(str(avg)) * regime_stop_levels(
+                        observed_plan, current_view, index, symbol)['stop'])
+            except Exception:
+                observation = None  # observation must not delay protective exits
         take_profit = False
         if not should_sell:
             if not exit_now(symbol, avg, current):
@@ -4056,6 +4453,17 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
                 if plan['profit_sold'] is None:
                     journal_event(root, 'v2_execution_gate', permitted=False, reason='take_profit_history_unavailable', cycle_id=cycle_id)
                 step = split_step(plan, quantity, avg, current, half=plan_levels(plans.get(symbol))['half'])
+                if observation is not None:
+                    try:
+                        observation['exit_required'] = bool(observation['exit_required'] or step == 'take_profit')
+                        if step == 'take_profit':
+                            portion = min(quantity, take_profit_target(plan) - plan['profit_sold'])
+                            observation['exit_fraction_pct'] = 100 * portion / quantity
+                            observation.update(exit_qty=portion, exit_base_qty=quantity)
+                        journal_event(root, 'pullback_split_observation', **observation)
+                    except Exception:
+                        pass
+                    observation = None
                 scale, detail = None, {}
                 if step == 'take_profit' or v2_hold or not settings.get('scale_step_add_on', 1):
                     detail['reason'] = ('add_take_profit_priority' if step == 'take_profit' else
@@ -4097,6 +4505,14 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
                 take_profit = True
                 take_profit_qty = take_profit_target(plan) - plan['profit_sold']
             risk_exit = True
+        if observation is not None:
+            try:
+                if observation['exit_required'] and not risk_exit and 0 < partial_qty < quantity:
+                    observation['exit_fraction_pct'] = 100 * partial_qty / quantity
+                    observation.update(exit_qty=partial_qty, exit_base_qty=quantity)
+                journal_event(root, 'pullback_split_observation', **observation)
+            except Exception:
+                pass
         if order_count >= 1000:
             raise ValueError('daily order limit reached; holding requires manual attention')
         sellable = broker.call_tool('call_api', {'operationId':'krstockInquirySellableQuantity', 'input':{
@@ -4243,6 +4659,11 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
         return 'sell' if execute_orders else 'would_sell'
     if protective_pending:
         return 'protective_wait'  # no new entry while a 2% exit is still unsent
+    if etf7 and execute_orders and not observing_open:
+        revised = replace_paper_order(db, read, broker, account, root, day, owned,
+                                      (balance.get('Output_0') or {}).get('orr_pbl_amt1'), order_count)
+        if revised:
+            return revised
     if etf7 and not observing_open:
         bought = manual_buy(db, read, broker, account, root, day, owned, execute_orders)
         if bought:
@@ -4252,16 +4673,18 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
                         or v2_reentry_due(root, owned))  # a stopped v2 code waiting for its low (user 2026-11-17)
     if late and not v2_open:
         cycle_id = uuid.uuid4().hex
-        late, late_cache = {}, {}
+        late, late_sources = {}, {}
         for name, code in ETF7_SYMBOLS.items():  # prices only: settlements and post-exit paths need them until 15:00
             try:
-                response = minute_bars(read, code, late_cache)
+                response = minute_bars(read, code, bar_cache)
                 if response.get('status') == 'ok':
-                    late[name] = valid_bars(response.get('data', {}), code, datetime.now(KST))
+                    late[name] = valid_bars(response.get('data', {}), code, datetime.now(KST),
+                                            requested_at=response.get('bars_requested_at'))
+                    late_sources[code] = response
             except (ValueError, TypeError, KeyError):
                 continue
         if late:
-            journal_event(root, 'market_context', market_bars=late, market_source=bars_source(late_cache),
+            journal_event(root, 'market_context', market_bars=late, market_source=bars_source(late_sources),
                           universe='etf7', context='late_session', cycle_id=cycle_id)
         journal_event(root, 'v2_entry_gate', choice='WAIT', permitted=False, reason='entry_window_closed', cycle_id=cycle_id)
         return 'wait'
@@ -4271,8 +4694,9 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
 
         def opening_bars_for(code):
             try:
-                raw = minute_bars(read, code, bar_cache).get('data', {})
-                return valid_bars(raw, code, datetime.now(KST), required=1)
+                response = minute_bars(read, code, bar_cache)
+                return valid_bars(response.get('data', {}), code, datetime.now(KST), required=1,
+                                  requested_at=response.get('bars_requested_at'))
             except (OSError, ValueError, TypeError, KeyError):
                 return []
 
@@ -4299,7 +4723,8 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
             response = minute_bars(read, symbol, bar_cache, prior=opening)
             if response.get('status') != 'ok':
                 raise ValueError('paper signal bars unavailable')
-            bars[name] = entry_rows(response.get('data', {}), symbol, datetime.now(KST) if etf7 else now, opening)
+            bars[name] = entry_rows(response.get('data', {}), symbol, datetime.now(KST) if etf7 else now, opening,
+                                    requested_at=response.get('bars_requested_at'))
     except ValueError as exc:
         if not etf7:
             raise
@@ -4311,13 +4736,20 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
     if etf7:
         # Today's watchlist stocks (watchlist.py) join under their codes; one that cannot be charted freshly is dropped.
         ranked = latest_mover_rows(root, datetime.now(KST))
-        for code, details in mover_candidates(datetime.now(KST)).items():
+        selected = mover_candidates(datetime.now(KST))
+        if not execute_orders and os.environ.get('VIBE_PULLBACK_ENTRY_OBSERVE') == '1':
+            from momentum_observation import candidates_for_observation
+
+            selected = candidates_for_observation(selected, load_market(Path(root) / 'movers.json'),
+                                                   datetime.now(KST), enabled=True)
+        for code, details in selected.items():
             details = with_latest_figures(details, ranked.get(code), ranked.get('_as_of'))
             if code in symbols.values():
                 continue
             try:
                 response = minute_bars(read, code, bar_cache, prior=opening)
-                rows = (entry_rows(response.get('data', {}), code, datetime.now(KST), opening, nxt_premarket)
+                rows = (entry_rows(response.get('data', {}), code, datetime.now(KST), opening, nxt_premarket,
+                                   requested_at=response.get('bars_requested_at'))
                         if response.get('status') == 'ok' else None)
             except ValueError:
                 rows = None
@@ -4375,6 +4807,22 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
     choice, confidence, usage = None, None, {}
     entry_view = market_view(root) if etf7 else None
     entry_market = {MARKET_TONE_FIELD: tone_snapshot(entry_view, datetime.now(KST), movers)} if etf7 else {}
+    observe_entry = None
+    if etf7 and os.environ.get('VIBE_PULLBACK_ENTRY_OBSERVE') == '1':
+        def observe_entry(code, quote=None):
+            try:
+                import session_times
+                observed = datetime.now(KST)
+                start = session_times.shifted(session_times.MARKET_OPEN, observed.date())
+                market_open = datetime.combine(observed.date(), datetime.strptime(start, '%H:%M').time(), tzinfo=KST)
+                observation = entry_candidate_observation(
+                    code, cycle_id, bar_cache, observed, market_open=market_open.isoformat(),
+                    quote=quote, market_tone_v1=entry_market.get(MARKET_TONE_FIELD))
+                journal_event(root, 'pullback_entry_observation', **observation)
+            except Exception as exc:
+                print(json.dumps({'event': 'pullback_entry_observation_failed',
+                                  'error_type': type(exc).__name__, 'cycle_id': cycle_id}), file=sys.stderr, flush=True)
+        observe_entry_candidates(fresh, owned, observe_entry)
     if etf7 and buy_paused(KODEX_INVERSE):
         entry_market['observation_only_symbols'] = [KODEX_INVERSE]
         entry_market['inverse_market_reason'] = inverse_gate(entry_view, '코스피')
@@ -4441,14 +4889,14 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
             journal_event(root, 'v2_entry_gate', choice=candidate, source=source, permitted=False, reason=gate, cycle_id=cycle_id)
             candidate, reason = None, 'jev_wait'
     can_confirm = modes.get('jev')
-    pick = oversold_v2_entry(read, root, owned, cycle_id, bars, news, investor, modes, db) if v2_open else None
+    pick = oversold_v2_entry(read, root, owned, cycle_id, bars, news, investor, modes, db, bar_cache=bar_cache) if v2_open else None
     if pick is None and v2_open:
-        pick = v2_reentry_entry(read, root, owned, cycle_id, bars, news, investor, modes)
+        pick = v2_reentry_entry(read, root, owned, cycle_id, bars, news, investor, modes, bar_cache=bar_cache)
     if pick is None and late:
         journal_event(root, 'v2_entry_gate', choice='WAIT', permitted=False, reason='entry_window_closed', cycle_id=cycle_id)
         return 'wait'
     if pick is None and etf7 and OVERSOLD.get('oversold_on') and can_confirm:
-        found = oversold_entry(read, root, owned, bars, news, investor, modes, cycle_id)
+        found = oversold_entry(read, root, owned, bars, news, investor, modes, cycle_id, bar_cache=bar_cache)
         pick = (*found, 'oversold') if found else None
     if pick:  # 낙폭과대 (선별 v2, then the intraday rebound) comes first: such a fall is rare and does not wait
         code, rows, oversold_basis, source = pick
@@ -4507,7 +4955,8 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
                 gate_time = datetime.now(KST)
                 journal_event(root, 'v2_entry_gate', choice='WAIT', permitted=False, reason=reason,
                               strength_reason=strength_why, strength_reasons=strength_all, ipo_reason=facts, cycle_id=cycle_id)
-                record_blocked_quotes(read, root, strength_all or {}, cycle_id, gate_time)
+                record_blocked_quotes(read, root, strength_all or {}, cycle_id, gate_time,
+                                      observer=observe_entry, bar_cache=bar_cache)
                 return 'wait'
             candidate, source = code, 'new_listing'
             _PICK['pick'] = (code, source)
@@ -4535,7 +4984,8 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
     if RISING_CHECK and source not in V2_SOURCES and int(bars[candidate][0]['stck_prpr']) <= int(bars[candidate][5]['stck_prpr']):
         gate_time = datetime.now(KST)
         journal_event(root, 'v2_entry_gate', choice=candidate, source=source, permitted=False, reason='trend_not_rising', cycle_id=cycle_id)
-        record_blocked_quotes(read, root, {symbols[candidate]: 'trend_not_rising'}, cycle_id, gate_time)
+        record_blocked_quotes(read, root, {symbols[candidate]: 'trend_not_rising'}, cycle_id, gate_time,
+                              observer=observe_entry, bar_cache=bar_cache)
         if etf7 and source == 'jev':
             shadow('trend_not_rising')
         return 'wait'
@@ -4613,6 +5063,8 @@ def cycle(db, read, broker, account, root, execute_orders, now, *, etf7=False):
     if quoted.get('status') != 'ok':
         raise ValueError('quote unavailable')
     quote = fresh_quote(quoted.get('data', {}), symbol, datetime.now(KST))
+    if observe_entry is not None and symbol in movers and symbol not in owned:
+        observe_entry(symbol, quote)
     price = quote.get('askp')
     cash = balance.get('Output_0', {}).get('orr_pbl_amt1')
     if type(price) is not int or price <= 0 or type(cash) not in (int,float) or not math.isfinite(cash) or cash < 0:

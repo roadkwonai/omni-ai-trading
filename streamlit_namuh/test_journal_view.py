@@ -164,3 +164,55 @@ class ViewTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def _stored_journal_page():
+    import journal_view
+
+    journal_view.render()
+
+
+def test_journal_header_separates_trade_date_from_korean_collection_time(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    day = '2026-11-19'
+    monkeypatch.setattr(tj, 'day_list', lambda: [day])
+    monkeypatch.setattr(tj, 'load', lambda _day: {'day': day, 'built': '2026-11-19T16:02:00+00:00'})
+    monkeypatch.setattr(jv, 'day_view', lambda _record: None)
+    page = AppTest.from_function(_stored_journal_page).run()
+    assert not page.exception
+    assert any('2026-11-19 (목) · 모은 시각 2026-11-20 01:02 KST' in item.value for item in page.caption)
+
+
+def test_journal_guides_missing_days_to_available_actions(monkeypatch):
+    from datetime import datetime, timedelta
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setattr(tj, 'day_list', lambda: [])
+    monkeypatch.setattr(tj, 'load', lambda _day: None)
+    page = AppTest.from_function(_stored_journal_page).run()
+    today = datetime.now(jv.KST).date()
+    earlier_monday = today - timedelta(days=today.weekday() + 7)
+    page.date_input(key='journal_day').set_value(earlier_monday + timedelta(days=5)).run()
+    assert not page.exception
+    assert page.button(key='journal_rebuild').disabled
+    assert any('주말' in item.value and '거래일' in item.value for item in page.info)
+    assert not any('다시 만들기' in item.value or '이전 일지' in item.value for item in page.info)
+
+    page.date_input(key='journal_day').set_value(today + timedelta(days=1)).run()
+    assert not page.exception
+    assert page.button(key='journal_rebuild').disabled
+    assert any('미래 날짜' in item.value and '다시 만들기' not in item.value for item in page.info)
+
+    page.date_input(key='journal_day').set_value(earlier_monday).run()
+    assert not page.exception
+    assert not page.button(key='journal_rebuild').disabled
+    assert any('이날 일지 다시 만들기' in item.value for item in page.info)
+
+
+def test_unpriced_sell_is_not_rendered_as_zero():
+    import journal_view
+    from trading_journal import performance
+
+    row = {'side': 'SELL', 'pnl': None, 'symbol': '005930', 'time': '2026-12-01T10:00:00+09:00'}
+    assert journal_view.realized_text(performance([row])) == '미확인'

@@ -12,7 +12,7 @@ import pandas as pd
 import streamlit as st
 
 import status_cards as sc
-from schedules import clock, times_text
+from schedules import clock, times_text, upcoming_start
 
 KST = ZoneInfo('Asia/Seoul')
 COLORS = {'launchd 서비스': '#22c55e', 'Claude 예약 작업': '#a855f7', 'Codex 자동화': '#64748b'}
@@ -48,16 +48,38 @@ def date_text(value):
     return str(value)
 
 
-def job_rows(jobs):
-    return [{'작업': j['name'], '구분': j['kind'], '상태': '만료' if j.get('expired') else j['state'], '일정': j['when'],
-             'AI': j.get('provider') or '시스템', '설정 모델': j.get('model') or '확인 불가',
-             '최근 실행': date_text(j.get('last_run')) if j.get('last_run') else
-                        f"관측 {date_text(j['last_observed'])}" if j.get('last_observed') else '기록 없음',
-             '최근 실행 모델': j.get('last_model') or ('모델 ID 미기록' if j.get('last_model_at') else
-                                                   '해당 없음' if j.get('model') == '직접 호출 없음' else '확인 불가'),
-             '최근 결과': j.get('last_status') or '확인 불가',
-             '다음 예정': date_text(j['next_run']) if j.get('next_run') else '—',
-             'AI 전환': j.get('route_state') or '—'} for j in jobs]
+def recent_run_text(job):
+    if started := job.get('last_run'):
+        return date_text(started)
+    return observed_text(job.get('last_observed'))
+
+
+def observed_text(value):
+    return f'관측 {date_text(value)}' if value else '기록 없음'
+
+
+def job_state(job):
+    return '만료' if job.get('expired') else job['state']
+
+
+def recent_model_text(job):
+    if job.get('last_model'):
+        return job['last_model']
+    if job.get('last_model_at'):
+        return '모델 ID 미기록'
+    return '해당 없음' if job.get('model') == '직접 호출 없음' else '기록 없음'
+
+
+def job_rows(jobs, now=None):
+    rows = []
+    for job in jobs:
+        planned = upcoming_start(job, now) if now else job.get('next_run')
+        rows.append({'작업': job['name'], '구분': job['kind'], '상태': job_state(job), '일정': job['when'],
+                     'AI': job.get('provider') or '시스템', '설정 모델': job.get('model') or '확인 불가',
+                     '최근 실행': recent_run_text(job), '최근 실행 모델': recent_model_text(job),
+                     '최근 결과': job.get('last_status') or '기록 없음', '다음 예정': date_text(planned) if planned else '—',
+                     'AI 전환': job.get('route_state') or '—'})
+    return rows
 
 
 def sorted_jobs(jobs, order):
@@ -105,7 +127,7 @@ def _route_form(job, runtime):
                                 key=f'sched_model_{identity}_{provider}')
         model = st.text_input('모델 이름', value=current_model if selected == '직접 입력' else '',
                               key=f'sched_model_custom_{identity}_{provider}') if selected == '직접 입력' else selected
-    st.caption('변경을 저장한 뒤 Claude 앱의 기존 예약을 일시 정지하면 다음 예정 시각부터 선택한 AI로 실행됩니다. '
+    st.caption('설정을 저장한 뒤 원본 Claude 예약의 일시 정지를 확인합니다. 중복 예약, 원본 일정 변경, 실행기나 CLI 문제로 조건을 충족하지 못하면 전환 대기와 사유를 표시합니다. '
                '기존 방식으로 돌아갈 때는 여기에 저장된 전환을 해제한 뒤 Claude 앱에서 예약을 다시 켜세요.')
     if st.button('AI 실행 설정 저장', key=f'sched_save_{identity}', type='primary'):
         try:
@@ -122,19 +144,19 @@ def job_detail(job, runtime):
     import schedules as S
 
     a, b, c = st.columns(3)
-    a.metric('등록 상태', job['state'])
-    b.metric('최근 실행', date_text(job.get('last_run')))
-    c.metric('최근 결과', job.get('last_status') or '확인 불가')
+    a.metric('등록 상태', job_state(job))
+    b.metric('최근 실행', recent_run_text(job))
+    c.metric('최근 결과', job.get('last_status') or '기록 없음')
     st.write(f"**일정** {job['when']} · 한국 시간")
-    if job.get('next_run'):
-        st.write(f"**다음 예정** {date_text(job['next_run'])}")
+    if (at := upcoming_start(job, datetime.now(KST))) is not None:
+        st.write(f'**다음 예정** {date_text(at)}')
     st.write(f"**실행 방식** {job.get('provider') or '시스템'} · **설정 모델** {job.get('model') or '확인 불가'}")
     if job.get('model_detail'):
         st.caption(job['model_detail'])
-    if job.get('last_model_at'):
-        used = job.get('last_model') or '응답 확인'
-        st.write(f"**최근 모델 사용** {used} · {date_text(job['last_model_at'])}")
-        st.caption(job['last_model_source'])
+    model_at = job.get('last_model_at')
+    st.write(f'**최근 실행 모델** {recent_model_text(job)}' + (f' · 모델 사용 {date_text(model_at)}' if model_at else ''))
+    if source := job.get('last_model_source'):
+        st.caption(source)
     if job.get('what'):
         st.caption(job['what'])
     st.caption(f"{job['kind']} · {job['key']}")
@@ -142,9 +164,10 @@ def job_detail(job, runtime):
     st.markdown('##### 실행 이력')
     history = S.job_history(job, runtime=runtime)
     if not history:
-        st.info('확인 가능한 실행 이력이 없습니다.')
+        st.info('보관된 실행 이력이 없습니다. 실행 앱이나 서비스 로그의 기록을 확인하세요.')
         return
-    rows = [{'시작': date_text(row.get('started')), '종료·최근 기록': date_text(row.get('finished') or row.get('observed')),
+    rows = [{'시작': date_text(row.get('started')), '종료·최근 기록': (
+                 date_text(row['finished']) if row.get('finished') else observed_text(row.get('observed'))),
              '상태': row.get('status') or '확인 불가', 'AI': row.get('provider') or '확인 불가',
              '실행 모델': row.get('model') or '확인 불가', '기록 출처': row.get('source') or '확인 불가'} for row in history]
     st.dataframe(pd.DataFrame(rows), hide_index=True, width='stretch', alt='예약 작업 실행 이력')
@@ -349,7 +372,7 @@ def render(runtime=None):
                query.casefold() in ' '.join(str(j.get(k) or '') for k in ('name', 'key', 'provider', 'model', 'last_model')).casefold()]
     if visible:
         visible = sorted_jobs(visible, order)
-        st.dataframe(pd.DataFrame(job_rows(visible)), hide_index=True, width='stretch', alt='자동 작업 전체 목록')
+        st.dataframe(pd.DataFrame(job_rows(visible, now)), hide_index=True, width='stretch', alt='자동 작업 전체 목록')
         choices = {f"{job['kind']}:{job['key']}": job for job in visible}
         selected = st.selectbox('상세 이력을 볼 작업', choices,
                                 format_func=lambda key: f"{choices[key]['name']} · {choices[key]['kind']}",
@@ -358,7 +381,8 @@ def render(runtime=None):
             job = choices[selected]
             dialogs.open_dialog(job['name'], job_detail, job, runtime, icon=':material/event_note:')
     else:
-        st.info('조건에 맞는 작업이 없습니다.')
+        st.info('조건에 맞는 작업이 없습니다. 구분이나 검색어를 바꾸거나 운용 중인 작업만을 해제하세요.' if jobs
+                else '확인 가능한 예약 작업이나 서비스가 없습니다. 실행 앱과 서비스 등록 상태를 확인하세요.')
     st.caption('최근 실행 모델은 AI 사용 기록을 기준으로 표시합니다. 서비스 실행과 모델 사용 시각은 작업 상세에서 확인할 수 있습니다.')
 
     if st.button('예약 작업 이전', key='sched_migrate', icon=':material/swap_horiz:'):

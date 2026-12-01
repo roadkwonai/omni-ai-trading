@@ -77,7 +77,7 @@ def test_systemd_units_keep_seoul_time_whatever_the_machine_clock_is_set_to():
         start = next(line for line in unit.splitlines() if line.startswith('ExecStart='))
         assert name == 'shared-etf-dashboard' or shlex.split(start.removeprefix('ExecStart='))[-len(args):] == [f'/my repo/{args[0]}', *args[1:]]
         assert 'WorkingDirectory=/my repo' in unit and 'PYTHONUTF8=1' in unit and f'StandardOutput=append:/h/.vibe-trading/nhplug/{folder}/' in unit
-        assert 'Restart=no' in unit  # a runner that stopped is checked before it is started again
+        assert ('Restart=on-failure' if name == 'live-account-sync' else 'Restart=no') in unit
         assert ('WantedBy=default.target' in unit) is at_load
         timer = made.get(f'com.vibetrading.{name}.timer')
         assert (timer is not None) is bool(schedule)
@@ -305,3 +305,40 @@ def test_a_process_killed_by_a_signal_keeps_its_negative_exit():
 
 def test_windows_tasks_wake_the_pc():
     assert b'<WakeToRun>true</WakeToRun>' in S.render('windows', user='pc\\me')['com.vibetrading.trading-day-start.xml'].decode('utf-16').encode()
+
+
+def test_load_display_definition_reloads_only_read_only_launch_agent(tmp_path):
+    name = 'shared-etf-dashboard'
+    spec = tmp_path / f'{S.LABEL}{name}.plist'
+    spec.write_bytes(plistlib.dumps(L.render(name)))
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        if args[:2] == ['launchctl', 'list']:
+            return out()
+        return out()
+
+    S.load_macos_display_agent(name, spec, run=run)
+    assert [command[1] for command in calls] == ['list', 'bootout', 'bootstrap']
+    with pytest.raises(ValueError):
+        S.load_macos_display_agent('live-follow-1', spec, run=run)
+    assert len(calls) == 3
+
+
+def test_display_agent_retries_transient_bootstrap_after_unload(tmp_path):
+    name = 'shared-etf-dashboard'
+    spec = tmp_path / f'{S.LABEL}{name}.plist'
+    spec.write_bytes(plistlib.dumps(L.render(name)))
+    attempted = []
+
+    def run(args, **kwargs):
+        if args[1] == 'bootstrap':
+            attempted.append(args)
+            if len(attempted) == 1:
+                raise subprocess.CalledProcessError(5, args)
+        return out()
+
+    waiting = []
+    S.load_macos_display_agent(name, spec, run=run, sleep=waiting.append)
+    assert len(attempted) == 2 and waiting == [1]

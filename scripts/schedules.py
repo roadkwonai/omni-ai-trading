@@ -437,7 +437,7 @@ def job_history(job, runtime=None, home=None):
 
 
 def job_next_start(job, now):
-    if job['state'] in NON_ACTIVE:
+    if job['always'] or job['state'] in NON_ACTIVE or job.get('expired'):
         return None
     if (rule := job.get('calendar')) is not None:
         at = rule.after(now)
@@ -451,11 +451,18 @@ def job_next_start(job, now):
     return None
 
 
+def upcoming_start(job, now):
+    if job['always'] or job['state'] in NON_ACTIVE or job.get('expired'):
+        return None
+    saved = job.get('next_run')
+    return saved if saved and saved > now else job_next_start(job, now)
+
+
 def next_start(jobs, now):
     """(datetime, job) for the next scheduled start."""
     future = []
     for job in jobs:
-        if job['state'] not in NON_ACTIVE and (at := job.get('next_run') or job_next_start(job, now)) and at > now:
+        if (at := upcoming_start(job, now)) is not None:
             future.append((at, job))
     return min(future, key=lambda pair: (pair[0], pair[1]['name']), default=None)
 

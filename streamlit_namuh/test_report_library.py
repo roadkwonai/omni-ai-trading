@@ -66,6 +66,15 @@ def test_period_boundaries():
     assert library.period('2026-13') == (None, None)
 
 
+def test_published_filter_includes_the_entire_selected_end_minute():
+    day = date(2026, 11, 27)
+    reports = [library.Report('journal', str(i), f'보고서 {i}', published_at=datetime.combine(day, clock, library.KST))
+               for i, clock in enumerate((time(16, 54, 59), time(16, 55, 42), time(16, 56)))]
+
+    matches = library.search(reports, basis='published', start=day, end=day, after=time(16, 55), before=time(16, 55))
+    assert [match.report.key for match in matches] == ['1']
+
+
 def test_journal_body_and_account_summary_share_the_saved_revision(tmp_path, monkeypatch):
     import trading_journal as journal
 
@@ -110,8 +119,10 @@ def _app():
 
 def test_saved_journal_and_publish_view_skip_automatic_sidebar_quotes(monkeypatch):
     import app
+    import backup_view
     import journal_view
     import report_pages_view
+    import skills_view
 
     requested = []
     monkeypatch.setattr(app, 'load_agent_config', lambda: SimpleNamespace(mcp_servers={'nhplug_readonly': {}, 'nhplug_paper': {}}))
@@ -121,13 +132,25 @@ def test_saved_journal_and_publish_view_skip_automatic_sidebar_quotes(monkeypatc
     monkeypatch.setattr(app, 'display_prices', lambda *args: requested.append(args) or {})
     monkeypatch.setattr(journal_view, 'render', lambda: None)
     monkeypatch.setattr(report_pages_view, 'render', lambda runtime: None)
-    for tab, view in [('매매일지', None), ('운영', '리포트 발행')]:
+    monkeypatch.setattr(skills_view, 'render', lambda runtime: None)
+    monkeypatch.setattr(backup_view, 'render', lambda runtime: None)
+    for tab, view, guide in [('매매일지', None, 'journal'), ('운영', '리포트 발행', 'report_publish'),
+                             ('운영', '스킬', 'skills'), ('운영', '백업·이식', 'backup')]:
         at = AppTest.from_function(_app, default_timeout=20)
         at.query_params['tab'] = tab
         if view:
             at.query_params['view'] = view
         at.run()
         assert not at.exception
+        assert at.button(key=f'guide_open_{guide}')
+        if view:
+            assert not any('ops_view' in warning.value for warning in at.warning)
+        if guide == 'backup':
+            at.sidebar.button(key='sidebar_guide_center').click().run()
+            assert not at.exception
+            assert at.selectbox(key='guide_screen').value == 'backup'
+        if guide not in ('journal', 'report_publish'):
+            continue
         assert any('시세는 요청할 때만' in caption.value for caption in at.caption)
         assert not requested
         next(button for button in at.button if button.label == '시세 새로고침').click().run()
@@ -177,9 +200,17 @@ def test_top_filters_combine_with_search_and_follow_document_links(tmp_path, mon
     assert at.selectbox(key='library_filter_kind').value == ''
     assert at.text_input(key='library_query').value == ''
 
+    at.text_input(key='library_query').input('결과가없는검색문구').run()
+    assert not at.exception
+    assert any('검색어' in node.value and '필터' in node.value for node in at.info)
+    assert any(button.label == '기간 넓히기' for button in at.button)
+    assert not any('카테고리를 펼쳐' in node.value for node in at.caption)
+
 
 def test_dashboard_library_opens_and_reads_without_nh(tmp_path, monkeypatch):
     import app
+    import ask_ai
+    import guides
 
     def fail_nh():
         raise AssertionError('the report route must never load NH configuration')
@@ -202,6 +233,19 @@ def test_dashboard_library_opens_and_reads_without_nh(tmp_path, monkeypatch):
     tab = next(tab for tab in at.tabs if tab.label == '리포트')
     assert any(node.value == '리포트' for node in tab.header)
     assert any(node.value == 'Omni AI Trading' for node in at.title)
+    assert at.sidebar.button(key='sidebar_guide_center')
+    with monkeypatch.context() as isolated:
+        isolated.setattr(guides, 'values', fail_nh)
+        isolated.setattr(ask_ai, 'guide_questions', lambda _key: fail_nh())
+        at.button(key='guide_open_report_library').click().run()
+        assert not at.exception
+        assert at.selectbox(key='guide_screen').value == 'report_library'
+        at.run()
+    assert not at.exception
+    assert at.selectbox(key='guide_screen').value == 'report_library'
+    assert any('날짜 기준' in node.value and '감사 회차' in node.value for node in at.markdown)
+    del at.session_state['dialog_open']
+    at.run()
     assert any(folder.label == '장전·매매' for folder in at.expander)
     assert not any((button.key or '').startswith(('library_item_', 'library_kind_')) for button in at.button)
     at.query_params['group'] = '장전·매매'

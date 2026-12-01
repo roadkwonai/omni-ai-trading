@@ -41,7 +41,14 @@ def accounts(runtime, records, now, names=None):
         out.append(longterm)
     follow = latest_follow(runtime)
     from accounts import longterm_accounts
+    from live_fills import sync_times
+    from sqlite3 import Error as DatabaseError
     longterm = longterm_accounts(records)
+    managed = tuple(key for key, record in records.items() if record.get('connected_at'))
+    try:
+        completed = sync_times(runtime, managed, now.date())
+    except (OSError, DatabaseError):
+        completed = {}
     events = latest_longterm(runtime) if longterm else {}
     for key, record in records.items():
         if key in longterm:
@@ -51,13 +58,18 @@ def accounts(runtime, records, now, names=None):
             event = events.get(key) or {}
             out.append({'key': key, 'label': record.get('label', key), 'engine': '장기투자', 'kind': '실계좌',
                         'mode': '실주문' if event.get('mode') == 'execute' else '관찰', 'rows': mine,
+                        'fills_ready': key not in managed or key in completed,
                         'holdings': {c: {'qty': p['qty'], 'avg': p['avg'], 'price': None, 'pnl': None} for c, p in ec.positions(mine).items()},
                         'last': f"{L.clock(event['time'], now.strftime('%Y-%m-%d'))} {LV.event_text(event)}" if event.get('time') else '기록 없음'})
             continue
         if record.get('kind') != 'live' or record.get('invalid') or record.get('engine') not in engine_rows:
             continue
         rows, root = engine_rows[record['engine']]
-        mine = ec.account_rows(runtime, key, record, rows, root, now)
+        if record.get('connected_at'):
+            from live_fills import rows as broker_fills
+            mine = ec.real_journal(broker_fills(runtime, key), rows)
+        else:
+            mine = ec.account_rows(runtime, key, record, rows, root, now)
         event = follow.get(key) or {}
         positions = ec.positions(mine)
         held = event.get('held') or {}
@@ -66,7 +78,7 @@ def accounts(runtime, records, now, names=None):
         last = (f"{L.clock(event['time'], now.strftime('%Y-%m-%d'))} {L.ACTIONS.get(event.get('action'), event.get('action', ''))} · {L.reason(event.get('reason'))}"
                 if event.get('time') else '기록 없음')
         out.append({'key': key, 'label': record.get('label', key), 'engine': ec.ENGINES[record['engine']], 'kind': '실계좌',
-                    'mode': mode, 'rows': mine, 'holdings': holdings, 'last': last})
+                    'mode': mode, 'rows': mine, 'holdings': holdings, 'last': last, 'fills_ready': key not in managed or key in completed})
     return out
 
 
@@ -159,7 +171,9 @@ def heatmap(frame):
 def activity(runtime, day, jev_root):
     """10-minute activity counts for the heatmap: Jev judgments, engine orders, live plans and blocks."""
     rows = []
-    bucket = lambda stamp: stamp[11:15] + '0'
+    def bucket(stamp):
+        return stamp[11:15] + '0'
+
     for event in ec.recent_events(Path(jev_root) / 'events.jsonl', 8000):
         stamp, kind = str(event.get('time', '')), event.get('event')
         if not stamp.startswith(day):
@@ -269,10 +283,26 @@ def alerts(runtime, states, follow, today, now=None):
     return found
 
 
+def _day_realized(item, today):
+    todays = [r for r in (item.get('rows') or ()) if str(r.get('time', ''))[:10] == today]
+    if item.get('fills_ready') is False or any(row.get('side') == 'SELL' and row.get('pnl') is None for row in todays):
+        return None
+    return round(sum(row['pnl'] for row in todays if row.get('pnl') is not None))
+
+
+def _complete_sum(values):
+    values = list(values)
+    return sum(values) if all(value is not None for value in values) else None
+
+
+def _realized_amount(value):
+    return '미확인' if value is None else f'{value:+,}원'
+
+
 def today_realized(items, today):
-    """(공유 모의계좌, 실계좌 합) of today's realized P&L for the two cards: the long-term books are 장기투자's."""
-    pnl = lambda kind: sum(ec.summary(ec.in_period(i['rows'], today))['pnl'] for i in items if i['kind'] == kind)  # noqa: E731
-    return pnl(PAPER_KIND), pnl('실계좌')
+    """Today's realized P&L of the shared paper account and the active live accounts."""
+    return tuple(_complete_sum(_day_realized(item, today) for item in items if item['kind'] == kind)
+                 for kind in (PAPER_KIND, '실계좌'))
 
 
 PAPER_KIND = '모의(공유)'  # the shared paper account item (accounts())
@@ -287,10 +317,10 @@ def realized_overview(items, now):
     for item in items:
         sells = [r for r in item['rows'] if r.get('pnl') is not None and str(r['time'])[:10] == day]
         wins = sum(r['pnl'] > 0 for r in sells)
-        out.append({'계좌': item['label'], '구분': item['kind'], '오늘 실현': round(sum(r['pnl'] for r in sells)),
+        out.append({'계좌': item['label'], '구분': item['kind'], '오늘 실현': _day_realized(item, day),
                     '매도': len(sells), '승률': f'{wins / len(sells):.0%}' if sells else '—', '_wins': wins})
     sold, wins = sum(r['매도'] for r in out), sum(r.pop('_wins') for r in out)
-    return out + [{'계좌': '합계', '구분': '', '오늘 실현': sum(r['오늘 실현'] for r in out), '매도': sold,
+    return out + [{'계좌': '합계', '구분': '', '오늘 실현': _complete_sum(r['오늘 실현'] for r in out), '매도': sold,
                    '승률': f'{wins / sold:.0%}' if sold else '—'}]
 
 
@@ -300,10 +330,10 @@ def realized_section(items, now):
     import streamlit as st
     from dialogs import _tone, table_frame
     rows = realized_overview(items, now)
-    st.markdown(f"##### 오늘 실현손익 · 전체 계좌 :gray[· 합계 {rows[-1]['오늘 실현']:+,}원]",
-                help='오늘 매도 체결의 실현손익 합입니다(체결가 기준, 수수료·세금 미반영). 실계좌는 실체결이 없는 날 가상 추정이 섞일 수 있습니다. '
+    st.markdown(f"##### 오늘 실현손익 · 전체 계좌 :gray[· 합계 {_realized_amount(rows[-1]['오늘 실현'])}]",
+                help='오늘 매도 기록의 실현손익 합입니다(체결가 기준, 수수료·세금 미반영). 일부 미러 기록은 가상 추정이 함께 표시됩니다. '
                      '계좌 전체가 이익인지 손실인지는 위 잔고 현황의 전체 손익(총자산 − 원금)을 봅니다.')
-    frame = pd.DataFrame([{**r, '오늘 실현': f"{r['오늘 실현']:+,}원"} for r in rows])
+    frame = pd.DataFrame([{**r, '오늘 실현': _realized_amount(r['오늘 실현'])} for r in rows])
     table_frame(frame.style.map(_tone, subset=['오늘 실현']))
 
 
@@ -317,7 +347,9 @@ def balance_overview(items, runtime, today, principals=None, *, include_observed
     from cash_flow import adjustment, anchor_of
 
     runtime, out, principals = Path(runtime), [], principals or {}
-    rate = lambda gain, base: round(gain / base * 100, 4) if base and base > 0 else None
+    def rate(gain, base):
+        return round(gain / base * 100, 4) if base and base > 0 else None
+
     for item in items:
         last = first = flow = None
         pending = ''
@@ -355,7 +387,7 @@ def balance_overview(items, runtime, today, principals=None, *, include_observed
                 if pending:
                     principal = None
 
-        realized = round(sum(r['pnl'] for r in item.get('rows') or [] if r.get('pnl') is not None and str(r.get('time', ''))[:10] == today))
+        realized = _day_realized(item, today)
         row = {'계좌': item['label'], '구분': item['kind'], '오늘 실현': realized, '총자산': None, '원금': principal, '전체 손익': None,
                '전체 수익률': None, '매입': None, '평가손익': None, '보유 수익률': None, '오늘 변동': None, '기준': '기록 없음'}
         if last:
@@ -386,7 +418,7 @@ def balance_overview(items, runtime, today, principals=None, *, include_observed
             values = [r[field] for r in group if r[field] is not None]
             return sum(values) if values else None
         invested, pnl, principal, gain = add('매입', known), add('평가손익', known), add('원금', based), add('전체 손익', based)
-        return {'계좌': name, '구분': '' if len(based) == len(rows) else f'{len(based)}/{len(rows)} 계좌 기준', '오늘 실현': add('오늘 실현', rows),
+        return {'계좌': name, '구분': '' if len(based) == len(rows) else f'{len(based)}/{len(rows)} 계좌 기준', '오늘 실현': _complete_sum(r['오늘 실현'] for r in rows) if rows else None,
                 '총자산': add('총자산', known) if known else None, '원금': principal if not pending else None,
                 '전체 손익': gain if not pending else None, '전체 수익률': rate(gain, principal) if not pending and gain is not None else None,
                 '매입': invested, '평가손익': pnl if known else None, '보유 수익률': rate(pnl, invested) if pnl is not None else None,
@@ -453,8 +485,12 @@ def balance_section(items, runtime, today, refresh=None, records=None):
     import streamlit as st
     from dialogs import _tone, table_frame
     principals = principals_of(records or {})
-    won = lambda v: '확인 불가' if v is None else f'{v:,.0f}원'
-    signed_won = lambda v: '—' if v is None else f'{v:+,.0f}원'
+    def won(value):
+        return '확인 불가' if value is None else f'{value:,.0f}원'
+
+    def signed_won(value):
+        return '—' if value is None else f'{value:+,.0f}원'
+
     head, button = st.columns([4, 1], vertical_alignment='center')
     head.markdown('##### 잔고 현황 · 계좌별 · 전체',
                   help='카드 아래 줄은 오늘 실현손익(오늘 매도, 체결가 기준)입니다. 계좌 전체가 이익인지 손실인지는 표의 전체 손익·전체 수익률'
@@ -492,20 +528,27 @@ def balance_section(items, runtime, today, refresh=None, records=None):
     cards = []
     for r in rows:
         gain = r['오늘 실현']  # user 2026-11-18: the cards show today's realized P&L; the whole gain is in the table below
-        tone = sc.signed(gain)
-        mark = '▲ ' if gain > 0 else '▼ ' if gain < 0 else ''
+        tone = sc.signed(gain or 0)
+        mark = '▲ ' if tone == 'up' else '▼ ' if tone == 'down' else ''
+        basis = '잔고 기록 없음' if r['기준'] == '기록 없음' else r['기준']
         cards.append({'label': r['계좌'], 'value': won(r['총자산']), 'tone': tone, 'signed_sub': True, 'icon': 'functions' if '합계' in r['계좌'] else 'account_balance_wallet',
-                      'sub': f"오늘 실현 {mark}{signed_won(gain)}" + ('' if r['총자산'] is not None else f" · 잔고 {r['기준']}")
-                             + (f" · {r['기준']}" if r['기준'] and r['총자산'] is not None else '') + (f" · {r['구분']}" if '합계' in r['계좌'] and r['구분'] else '')})
+                      'sub': f"오늘 실현 {mark}{_realized_amount(gain)}"
+                             + (f" · {basis}" if basis else '') + (f" · {r['구분']}" if '합계' in r['계좌'] and r['구분'] else '')})
     for start in range(0, len(cards), 3):  # three a row: a 50억 paper balance does not fit a sixth of the width
         sc.row(cards[start:start + 3], 3)
     if any(r['구분'] == '실계좌' and r['총자산'] is None for r in rows):
         st.caption('잔고 기록이 없는 실계좌는 "실계좌 잔고 지금 갱신"으로 다시 확인할 수 있습니다.')
-    rate = lambda v: '—' if v is None else f'{v:+.2f}%' if abs(v) >= 0.01 or v == 0 else f'{v:+.4f}%'  # 50억 moves in thousandths
+    def rate(value):
+        if value is None:
+            return '—'
+        # Large balances can move by less than 0.01%.
+        return f'{value:+.2f}%' if abs(value) >= 0.01 or value == 0 else f'{value:+.4f}%'
+
     frame = pd.DataFrame([{**r, '총자산': won(r['총자산']), '매입': '—' if r['매입'] is None else f"{r['매입']:,.0f}원",
                            '원금': (('확인 중' if r.get('입출금 상태') else '—')
                                   if r['원금'] is None else f"{r['원금']:,.0f}원"),
-                           **{k: signed_won(r[k]) for k in ('오늘 실현', '전체 손익', '평가손익', '오늘 변동')},
+                           '오늘 실현': _realized_amount(r['오늘 실현']),
+                           **{k: signed_won(r[k]) for k in ('전체 손익', '평가손익', '오늘 변동')},
                            '전체 수익률': rate(r['전체 수익률']), '보유 수익률': rate(r['보유 수익률'])} for r in rows])
     frame['최근 순입출금'] = [signed_won(r.get('최근 순입출금')) for r in rows]
     frame['입출금 거래일'] = [r.get('입출금 거래일') or '—' for r in rows]
@@ -523,21 +566,24 @@ def render(runtime, records, states, names, refresh_balances=None):
     import pandas as pd
     import streamlit as st
     from engine_roles import ledger_root
-    runtime, now = Path(runtime), datetime.now().astimezone()
+    runtime, now = Path(runtime), datetime.now(KST)
     today = now.strftime('%Y-%m-%d')
     head, button = st.columns([4, 1], vertical_alignment='center')
     head.subheader('종합 현황')
     if button.button('다시 읽기', icon=':material/refresh:', width='stretch', key='overview_refresh',
-                     help='원장·실행기 기록을 다시 읽습니다(증권사 조회 없음).'):
+                     help='체결 원장과 실행기 기록을 다시 읽습니다.'):
         ec._cached_journal.cache_clear()
         ec._cached_live.cache_clear()
     items = accounts(runtime, records, now, names)
-    st.caption(f'모의계좌·실계좌를 한 화면에 모았습니다 · 원장과 실행기 기록 기준(증권사 조회 없음) · {now:%H:%M:%S} · '
-               '수수료·세금 미반영 · 실계좌는 실체결이 없는 날 가상 추정(시황별 1% 손절 미반영)')
+    st.caption(f'체결과 실행 상태는 원장·실행기 기록 기준입니다 · {now:%H:%M:%S} KST. '
+               '실계좌 잔고·입출금은 갱신이 필요할 때 NH에서 조회합니다. 오늘 실현손익에는 수수료·세금이 빠집니다.')
 
     day = {i['key']: ec.summary(ec.in_period(i['rows'], today)) for i in items}
     total = {i['key']: ec.summary(i['rows']) for i in items}
     engine_pnl, live_pnl = today_realized(items, today)
+    account_realized = {i['key']: _day_realized(i, today) for i in items}
+    live_estimated = any(str(r.get('source') or '').startswith('가상') for i in items if i['kind'] == '실계좌'
+                         for r in ec.in_period(i['rows'], today))
     trades = sum(day[k]['trades'] for k in day)
     buys, sells = sum(day[k]['buys'] for k in day), sum(day[k]['sells'] for k in day)
     held = sum(len(i['holdings']) for i in items)
@@ -545,10 +591,11 @@ def render(runtime, records, states, names, refresh_balances=None):
     running = sum(v == '실행 중' for v in watched.values())
     follow = latest_follow(runtime)
     warnings = alerts(runtime, states, follow, today)
-    sc.row([{'label': '오늘 실현 · 모의계좌', 'value': f'{engine_pnl:+,}원', 'tone': sc.signed(engine_pnl), 'icon': 'science',
+    sc.row([{'label': '오늘 실현 · 모의계좌', 'value': _realized_amount(engine_pnl), 'tone': sc.signed(engine_pnl or 0), 'icon': 'science',
              'help': '공유 모의계좌(Jev)의 오늘 실현손익(체결가 기준, 비용 미반영)입니다. 장기투자는 "장기투자" 탭에서 봅니다.'},
-            {'label': '오늘 실현 · 실계좌', 'value': f'{live_pnl:+,}원', 'tone': sc.signed(live_pnl), 'icon': 'account_balance',
-             'sub': '실체결이 없으면 가상 추정', 'help': '실계좌들의 오늘 실현손익 합입니다. 실체결이 없는 날은 엔진 원장·계좌 기본 손절 기반 추정이며 시황별 1% 손절은 반영하지 않습니다.'},
+            {'label': '오늘 실현 · 실계좌', 'value': _realized_amount(live_pnl), 'tone': sc.signed(live_pnl or 0), 'icon': 'account_balance',
+             'sub': '가상 추정 포함' if live_estimated else '체결 원장 기준',
+             'help': '체결 동기화나 매도 취득원가를 확인하지 못한 계좌가 있으면 합계를 미확인으로 표시합니다.'},
             {'label': '오늘 거래', 'value': f'{trades}건', 'tone': 'ai' if trades else 'off', 'icon': 'swap_vert',
              'sub': f'매수 {buys} · 매도 {sells}', 'pulse': bool(trades)},
             {'label': '보유', 'value': f'{held}건', 'tone': 'up' if held else 'off', 'icon': 'inventory_2',
@@ -578,8 +625,8 @@ def render(runtime, records, states, names, refresh_balances=None):
     st.markdown('##### 계좌별 요약')
     table = pd.DataFrame([{
         '계좌': i['label'], '엔진': i['engine'], '구분': i['kind'] + ('' if i['kind'] != '실계좌' else f" · {i['mode']}"),
-        '오늘 매수·매도': f"{day[i['key']]['buys']} · {day[i['key']]['sells']}", '오늘 실현': ec._won(day[i['key']]['pnl']),
-        '오늘 수익률': ec._pct(day[i['key']]['return_pct']), '누적 실현': ec._won(total[i['key']]['pnl']),
+        '오늘 매수·매도': f"{day[i['key']]['buys']} · {day[i['key']]['sells']}", '오늘 실현': _realized_amount(account_realized[i['key']]),
+        '오늘 수익률': ec._pct(day[i['key']]['return_pct']) if account_realized[i['key']] is not None else '—', '누적 실현': ec._won(total[i['key']]['pnl']),
         '누적 승률': f"{total[i['key']]['wins']}/{total[i['key']]['sells']}" if total[i['key']]['sells'] else '—',
         '보유': ', '.join(f"{names.get(c, c)} {h['qty']:,}주" for c, h in i['holdings'].items()) or '없음',
         '마지막 활동': i['last']} for i in items])
@@ -625,7 +672,7 @@ def render(runtime, records, states, names, refresh_balances=None):
     with st.container():
         head, pick = st.columns([1, 2], vertical_alignment='bottom')
         head.markdown('###### 오늘 거래 타임라인')
-        traded = [l for l in labels if any(r['계좌'] == l for r in todays)]
+        traded = [label for label in labels if any(r['계좌'] == label for r in todays)]
         if traded:
             who = pick.segmented_control('계좌', traded, default=traded[0], key='ov_timeline_account', label_visibility='collapsed') or traded[0]
             mine = [r for r in todays if r['계좌'] == who]
@@ -718,19 +765,19 @@ def render_orders(runtime, records, states, names):
     """주문·정리 종합: holdings, today's orders/fills and pending exit requests of every account at once (local records)."""
     import pandas as pd
     import streamlit as st
-    runtime, now = Path(runtime), datetime.now().astimezone()
+    runtime, now = Path(runtime), datetime.now(KST)
     today = now.strftime('%Y-%m-%d')
     items = accounts(runtime, records, now, names)
     warnings = [w for w in alerts(runtime, states, latest_follow(runtime), today) if w.startswith('정리 요청')]
     st.subheader('주문·정리 종합')
-    st.caption('모든 계좌의 보유·오늘 체결·정리 요청을 원장과 실행기 기록으로 모았습니다(증권사 조회 없음). '
-               '증권사 잔고·미체결 확인과 정리 요청은 위 "보기"에서 계좌 이름을 고른 뒤 그 계좌의 "주문·정리" 탭에서 합니다.')
+    st.caption('모든 계좌의 보유·오늘 체결·정리 요청을 로컬 원장과 실행기 기록으로 모았습니다. '
+               '증권사 잔고·당일 주문은 보기에서 계좌를 고른 뒤 Jev 미러는 주문·정리, 장기투자는 증권사 조회·보호에서 확인합니다.')
     cards = []
     for i in items:
         day = ec.summary(ec.in_period(i['rows'], today))
-        cards.append({'label': i['label'], 'value': f"보유 {len(i['holdings'])}종목", 'icon': 'inventory_2',
+        cards.append({'label': i['label'], 'value': f"기록상 보유 {len(i['holdings'])}종목", 'icon': 'inventory_2',
                       'tone': 'up' if i['holdings'] else 'off',
-                      'sub': f"오늘 매수 {day['buys']} · 매도 {day['sells']} · {i['kind']}" + (f" {i['mode']}" if i['kind'] == '실계좌' else '')})
+                      'sub': f"오늘 기록 매수 {day['buys']} · 매도 {day['sells']} · {i['kind']}"})
     sc.row(cards)
     if warnings:
         for line in warnings:
@@ -740,21 +787,21 @@ def render_orders(runtime, records, states, names):
         plans = longterm_plan_rows(runtime, records, today)
         if plans:
             st.dataframe(pd.DataFrame(plans), hide_index=True, width='stretch', alt='장기투자 오늘 주문 계획')
-        st.caption('장기 엔진의 가상 계좌 계획과 장기투자 실계좌의 하루 주문 계획입니다(조회 전용). 가상 계좌는 "가상 체결" 스위치, '
-                   '실계좌는 실주문 스위치가 켜져야 실제로 체결합니다.' if plans else '오늘 장기투자 주문 계획이 없습니다(평일 09:40 이후 계획).')
+        st.caption('장기투자 가상·실계좌의 저장된 하루 주문 계획입니다. 증권사 주문·체결은 계좌별로 확인합니다.' if plans
+                   else '오늘 저장된 장기투자 주문 계획이 없습니다.')
     with hold_tab:
         rows = [{'계좌': i['label'], '종목': names.get(c, c), '수량': f"{h['qty']:,}주",
                  '평균가': f"{h['avg']:,.0f}원" if h['avg'] else '—', '현재가': f"{h['price']:,.0f}원" if h['price'] else '—',
                  '평가손익': ec._won(h['pnl']) if h['pnl'] is not None else '—'}
                 for i in items for c, h in i['holdings'].items()]
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width='stretch') if rows else st.caption('보유 종목이 없습니다.')
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width='stretch') if rows else st.caption('원장에 표시할 보유 기록이 없습니다.')
     with fill_tab:
         rows = [{'시각': r['time'][11:19], '계좌': i['label'], '종목': names.get(r['symbol'], r['symbol']),
                  '구분': '매수 ▲' if r['side'] == 'BUY' else '매도 ▼', '수량': f"{r['qty']:,}주", '가격': f"{r['price']:,.0f}원",
                  '실현손익': ec._won(r['pnl']) if r['pnl'] is not None else '', '사유': r['path'], '기록': r.get('source', '원장')}
                 for i in items for r in ec.in_period(i['rows'], today)]
         rows.sort(key=lambda r: r['시각'], reverse=True)
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width='stretch') if rows else st.caption('오늘 체결이 없습니다.')
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width='stretch') if rows else st.caption('로컬 원장에 저장된 오늘 체결이 없습니다.')
 
 
 def longterm_plan_rows(runtime, records, today):
@@ -806,10 +853,15 @@ def timeline(runtime, day, names, reason_label=str):
     from engine_roles import ledger_root
     from etf_universe import SYMBOLS
     runtime = Path(runtime)
-    name = lambda code: names.get(SYMBOLS.get(code, code), code) if code else ''
     rows, waits = [], {}
-    add = lambda event, source, kind, symbol, text, value=None: rows.append(
-        {'time': str(event.get('time', '')), '출처': source, '종류': kind, '종목': name(symbol), '내용': text, '값': value})
+
+    def name(code):
+        return names.get(SYMBOLS.get(code, code), code) if code else ''
+
+    def add(event, source, kind, symbol, text, value=None):
+        rows.append({'time': str(event.get('time', '')), '출처': source, '종류': kind,
+                     '종목': name(symbol), '내용': text, '값': value})
+
     for engine in ('jev',):  # the intraday vibe ledger moved to the archive (2026-11-19)
         root, label = ledger_root(runtime, engine), ec.ENGINES[engine]
         for event in ec.recent_events(root / 'events.jsonl', 12000):
@@ -930,7 +982,9 @@ def render_records(runtime, records, names, settings, reason_label=str):
     head.subheader('AI·실행 기록 종합')
     day = pick.selectbox('기록 날짜', days, key='records_overview_day')
     rows, waits = timeline(runtime, day, names, reason_label)
-    count = lambda source, kind: sum(1 for r in rows if r['출처'].startswith(source) and r['종류'] == kind)
+    def count(source, kind):
+        return sum(1 for r in rows if r['출처'].startswith(source) and r['종류'] == kind)
+
     jev = [r['값'] for r in rows if r['출처'] == 'Jev' and r['종류'] == '판단' and r['값'] is not None]
     orders = sum(1 for r in rows if r['종류'].endswith('주문'))
     fills = sum(1 for r in rows if r['종류'] == '체결')
@@ -947,8 +1001,11 @@ def render_records(runtime, records, names, settings, reason_label=str):
              'sub': '같은 계획 반복 제외'},
             {'label': '오류 · 차단', 'value': f'{errors}건', 'icon': 'error', 'tone': 'alert' if errors else 'ok'}])
     import dialogs as dlg
-    pick_rows = lambda test: [{'시각': r['time'][11:19], **{k: r[k] for k in ('출처', '종류', '종목', '내용')}}
-                              for r in reversed(rows) if test(r)]
+
+    def pick_rows(test):
+        return [{'시각': r['time'][11:19], **{k: r[k] for k in ('출처', '종류', '종목', '내용')}}
+                for r in reversed(rows) if test(r)]
+
     note = f'{day} 기록 · 최신순.'
     dlg.buttons([('자세히 · 판단', 'rec_d_judged', dlg.table_dialog, (f'{day} 엔진 판단', pick_rows(lambda r: r['종류'] in ('판단', '보유 판단')), note)),
                  ('자세히 · 진입·대기', 'rec_d_waits', dlg.table_dialog,

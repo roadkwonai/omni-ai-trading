@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sqlite3
 import time
 from datetime import datetime, timedelta
@@ -27,51 +28,135 @@ SCHEMA = ('CREATE TABLE IF NOT EXISTS fills (account TEXT NOT NULL, day TEXT NOT
 
 
 def _number(value):
+    if isinstance(value, bool):
+        return None
     try:
         number = float(str(value).replace(',', ''))
     except (TypeError, ValueError):
         return None
-    return number if number == number and number > 0 else None
+    return number if math.isfinite(number) and number >= 0 else None
 
 
-def parse(history_rows, day):
-    """Filled orders from krstockInquiryDailyOrderExecution rows of `day` (YYYYMMDD): [(order_no, symbol, side, qty,
-    price, iso time)]. Rows without an order number, a filled quantity or an average price are skipped."""
+def parse(history_rows, day, *, complete=False):
+    """Normalize a broker day's executed orders. A complete sync rejects malformed fills."""
     fills = []
     for row in history_rows or []:
         if not isinstance(row, dict):
+            if complete:
+                raise ValueError('체결 행 형식이 올바르지 않습니다.')
             continue
-        order_no, qty, price = row.get('itg_orr_no'), _number(row.get('tot_cns_qty')), _number(row.get('cns_avg_uit_pr'))
-        symbol, side_name = row.get('iem_cd'), str(row.get('sby_dit_cd_nm') or '')
-        raw = str(row.get('orr_tmd') or '').replace(':', '')
-        if type(order_no) is not int or not qty or not price or not symbol or ('매수' not in side_name and '매도' not in side_name):
+        qty = _number(row.get('tot_cns_qty'))
+        if qty == 0:
             continue
-        clock = f'{raw[:2]}:{raw[2:4]}:{raw[4:6]}' if raw[:6].isdigit() else '00:00:00'
+        number = row.get('itg_orr_no')
+        price = _number(row.get('cns_avg_uit_pr'))
+        symbol, side = row.get('iem_cd'), str(row.get('sby_dit_cd_nm') or '')
+        if (type(number) is not int or number <= 0 or not qty or not qty.is_integer() or not price
+                or not isinstance(symbol, str) or not symbol or ('매수' not in side and '매도' not in side)):
+            if complete:
+                raise ValueError('체결 자료의 수량·종목·단가를 확인하지 못했습니다.')
+            continue
+        raw = str(row.get('orr_tmd') or '').replace(':', '')[:6]
+        clock = '00:00:00'
+        if len(raw) == 6 and raw.isascii() and raw.isdigit():
+            hour, minute, second = raw[:2], raw[2:4], raw[4:]
+            if int(hour) < 24 and int(minute) < 60 and int(second) < 60:
+                clock = f'{hour}:{minute}:{second}'
         stamp = f'{day[:4]}-{day[4:6]}-{day[6:8]}T{clock}+09:00'
-        fills.append((order_no, symbol, 'BUY' if '매수' in side_name else 'SELL', int(qty), price, stamp))
+        fills.append((number, symbol, 'BUY' if '매수' in side else 'SELL', int(qty), price, stamp))
     return fills
 
 
+SYNC_SCHEMA = ('CREATE TABLE IF NOT EXISTS fill_sync (account TEXT NOT NULL, day TEXT NOT NULL, '
+               'observed TEXT NOT NULL, PRIMARY KEY (account, day))')
+
+
+def _write_fills(root, account_key, day, fills, *, complete=False):
+    from contextlib import closing
+    if not fills and not complete:
+        return 0
+    stamp = datetime.now(KST).isoformat()
+    with closing(sqlite3.connect(Path(root) / NAME, timeout=5)) as db, db:
+        db.execute(SCHEMA)
+        db.execute("CREATE TABLE IF NOT EXISTS fills_revision (id INTEGER PRIMARY KEY CHECK (id=1), version INTEGER NOT NULL)")
+        db.execute('INSERT OR IGNORE INTO fills_revision VALUES (1,0)')
+        for action in ('INSERT', 'UPDATE', 'DELETE'):
+            db.execute(f'CREATE TRIGGER IF NOT EXISTS fills_revision_{action} AFTER {action} ON fills '
+                       'BEGIN UPDATE fills_revision SET version=version+1 WHERE id=1; END')
+        db.executemany('INSERT INTO fills VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (account, day, order_no) DO UPDATE SET '
+                       'symbol=excluded.symbol, side=excluded.side, price=excluded.price, time=excluded.time, '
+                       'recorded=CASE WHEN quantity=excluded.quantity THEN recorded ELSE excluded.recorded END, '
+                       'quantity=excluded.quantity WHERE excluded.quantity > fills.quantity OR '
+                       '(excluded.quantity = fills.quantity AND excluded.price = fills.price AND '
+                       "fills.time LIKE '%T00:00:00%' AND excluded.time NOT LIKE '%T00:00:00%')",
+                       [(account_key, day, *fill, stamp) for fill in fills])
+        if complete:
+            db.execute(SYNC_SCHEMA)
+            db.execute('INSERT INTO fill_sync VALUES (?,?,?) ON CONFLICT (account, day) DO UPDATE SET observed=excluded.observed',
+                       (account_key, day, stamp))
+    return len(fills)
+
+
 def record(root, account_key, history, now=None):
-    """Store the filled orders of one broker history snapshot (the mirror's collect_snapshots()['history']).
-    Returns how many rows were written; never raises (a failure must not stop the mirror)."""
+    """Keep existing executor calls nonblocking on a failed write."""
     try:
         day = history.get('_day') or (now or datetime.now(KST)).strftime('%Y%m%d')
-        fills = parse(history.get('Output_0'), day)
-        if not fills:
-            return 0
-        stamp = datetime.now(KST).isoformat()
-        with sqlite3.connect(Path(root) / NAME, timeout=5) as db:
-            db.execute(SCHEMA)
-            # `recorded` is the first look that showed this filled quantity: NH's live fills have no clock
-            db.executemany('INSERT INTO fills VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (account, day, order_no) DO UPDATE SET '
-                           'symbol=excluded.symbol, side=excluded.side, price=excluded.price, time=excluded.time, '
-                           'recorded=CASE WHEN quantity=excluded.quantity THEN recorded ELSE excluded.recorded END, '
-                           'quantity=excluded.quantity',
-                           [(account_key, day, *fill, stamp) for fill in fills])
-        return len(fills)
+        if history.get('_pagination_complete') is True:
+            return record_complete(root, account_key, datetime.strptime(day, '%Y%m%d').date(), history)
+        return _write_fills(root, account_key, day, parse(history.get('Output_0'), day))
     except Exception:
         return 0
+
+
+def record_complete(root, account_key, day, history):
+    """Publish fully paginated rows and their checkpoint together, including a confirmed empty day."""
+    rows = history.get('Output_0')
+    if history.get('_pagination_complete') is not True or not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+        raise ValueError('체결 조회가 끝나지 않았습니다.')
+    stamp = day.strftime('%Y%m%d')
+    return _write_fills(root, account_key, stamp, parse(rows, stamp, complete=True), complete=True)
+
+
+@lru_cache(maxsize=16)
+def fills_revision(path, signature):
+    """Checkpoint-only writes leave cached trade rows unchanged; older ledgers use the file signature."""
+    if signature[0] is None:
+        return signature
+    try:
+        with ro_connect(path) as db:
+            version = db.execute('SELECT version FROM fills_revision WHERE id=1').fetchone()
+    except sqlite3.Error:
+        return signature
+    return (*signature[0][:2], version[0]) if version else signature
+
+
+def sync_times(root, account_keys, day):
+    path = Path(root) / NAME
+    if not account_keys or not path.exists():
+        return {}
+    with ro_connect(path) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fill_sync'").fetchone():
+            return {}
+        marks = ','.join('?' for _ in account_keys)
+        return {key: datetime.fromisoformat(stamp) for key, stamp in db.execute(
+            f'SELECT account, observed FROM fill_sync WHERE account IN ({marks}) AND day=?',
+            (*account_keys, day.strftime('%Y%m%d')))}
+
+
+def last_complete(root, account_key, day):
+    return sync_range(root, account_key, day, day).get(day.strftime('%Y%m%d'))
+
+
+def sync_range(root, account_key, start, end):
+    path = Path(root) / NAME
+    if not path.exists():
+        return {}
+    with ro_connect(path) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fill_sync'").fetchone():
+            return {}
+        return {day: datetime.fromisoformat(stamp) for day, stamp in db.execute(
+            'SELECT day, observed FROM fill_sync WHERE account=? AND day BETWEEN ? AND ?',
+            (account_key, start.strftime('%Y%m%d'), end.strftime('%Y%m%d')))}
 
 
 SENT_LOGS = ('live-follow.jsonl', 'longterm-live.jsonl')  # the two live executors' records (time + guard intent)
@@ -210,7 +295,7 @@ def balance_is_fresh(stamp, now, seconds=BALANCE_MAX_AGE):
     return 0 <= age < seconds
 
 
-def refresh_balance(root, key, fetch, now, *, force=False):
+def refresh_balance(root, key, fetch, now, *, force=False, publish=None, raise_on=()):
     """Refresh a display balance once per account across concurrent dashboard sessions."""
     from src import file_lock
 
@@ -242,10 +327,12 @@ def refresh_balance(root, key, fetch, now, *, force=False):
                 attempt.write(value)
 
             started = time.monotonic()
+            failure = None
             try:
                 balance, observed = fetch()
-                saved = record_balance(root, key, balance, observed, every=0)
-            except Exception:
+                saved = publish(balance, observed) if publish else record_balance(root, key, balance, observed, every=0)
+            except Exception as exc:
+                failure = exc
                 problem = '잔고 조회 실패'
             else:
                 latest, _ = balance_snapshots(path, day)
@@ -258,6 +345,8 @@ def refresh_balance(root, key, fetch, now, *, force=False):
                 problem = '잔고 합계를 저장하지 못했습니다'
             finished = now + timedelta(seconds=time.monotonic() - started)
             save_attempt(f'failed {finished.isoformat()}')
+            if isinstance(failure, raise_on):
+                raise failure
             return problem
     except BlockingIOError:
         return '다른 화면에서 잔고 갱신 중'

@@ -13,7 +13,7 @@ from weakref import finalize
 from zoneinfo import ZoneInfo
 
 from engine_compare import apply_fill
-from live_fills import days_order_times, plausible
+from live_fills import days_order_times, fills_revision, plausible
 from sqlite_ro import ro_connect
 
 ACCOUNTS = ('paper-shared', 'live-1', 'live-2')
@@ -112,7 +112,7 @@ def _paper(root):
             for order, symbol, side, quantity, price, stamp in rows]
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=16)
 def _live_records(root, account, signature):
     root = Path(root)
     path = root / 'live-fills.sqlite3'
@@ -203,17 +203,17 @@ def _paper_book(root, signature):
     return tuple(_book('paper-shared', _paper(Path(root))))
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=16)
 def _live_book(root, account, signatures, checkpoints):
     return tuple(_book(account, _live(Path(root), account, signatures[0]), checkpoints))
 
 
 @lru_cache(maxsize=1)
-def _load(root, signatures):
+def _load(root, signatures, keys):
     live_keys = []
-    for account in ACCOUNTS[1:]:
+    for account in keys[1:]:
         checkpoints = []
-        for snapshot in balances(root, account):
+        for snapshot in _account_balances(root, account):
             if (type(snapshot.get('invested')) in (int, float) and snapshot['invested'] == 0
                     and type(snapshot.get('evaluation')) in (int, float) and snapshot['evaluation'] == 0):
                 stamp = datetime.fromisoformat(snapshot['time'])
@@ -232,32 +232,46 @@ def _merged(root, paper_signature, live_keys):
     return tuple(sorted(records, key=lambda r: (str(r['time']), r['account'], str(r['order_no'])), reverse=True))
 
 
-def revision(root):
+def account_labels(root, *, include_archived=False):
+    from accounts import load
+    path = Path(root) / 'accounts.json'
+    if not path.exists():
+        return dict(zip(ACCOUNTS, ('모의', '실계좌 1', '실계좌 2')))
+    return {'paper-shared': '모의', **{
+        key: record.get('label') or key for key, record in load(path, include_archived=include_archived).items()
+        if record.get('kind') == 'live'
+    }}
+
+
+def revision(root, keys=None):
     root = Path(root)
-    related = ('live-follow.jsonl', 'longterm-live.jsonl', 'live-balance-live-1.jsonl', 'live-balance-live-2.jsonl')
-    return freshness_revision(root) + tuple(_signature(root / name) for name in related)
+    keys = tuple(account_labels(root, include_archived=True)) if keys is None else keys
+    related = ('live-follow.jsonl', 'longterm-live.jsonl', *(f'live-balance-{key}.jsonl' for key in keys[1:]))
+    return freshness_revision(root) + tuple(_signature(root / name) for name in related) + (keys,)
 
 
 def freshness_revision(root):
-    return tuple(_signature(Path(root) / name) for name in TRADE_STORES)
+    paper, live, guard = (Path(root) / name for name in TRADE_STORES)
+    return _signature(paper), fills_revision(live, _signature(live)), _signature(guard)
 
 
 def load(root):
-    """Return the three accounts' recorded fills, newest first. Invalid databases raise errors."""
+    """Return registered accounts' recorded fills, newest first. Invalid databases raise errors."""
     with _load_lock:
-        return _load(str(Path(root).resolve()), revision(root))
+        keys = tuple(account_labels(root, include_archived=True))
+        return _load(str(Path(root).resolve()), revision(root, keys), keys)
 
 
-def _matching_indices(rows, accounts=ACCOUNTS, start=None, end=None, time_start=None, time_end=None, side=None):
+def _matching_indices(rows, accounts=None, start=None, end=None, time_start=None, time_end=None, side=None):
     start, end = str(start or '0000-01-01'), str(end or '9999-12-31')
     start_clock = str(time_start)[:5] if time_start is not None else None
     end_clock = str(time_end)[:5] if time_end is not None else None
     if start > end or (start_clock and end_clock and start_clock > end_clock):
         raise ValueError('시작은 종료보다 늦을 수 없습니다')
-    account_set = set(accounts)
+    account_set = None if accounts is None else set(accounts)
     for index, row in enumerate(rows):
         stamp = str(row['time'])
-        if row['account'] not in account_set or not start <= stamp[:10] <= end or (side and row['side'] != side):
+        if (account_set is not None and row['account'] not in account_set) or not start <= stamp[:10] <= end or (side and row['side'] != side):
             continue
         if start_clock or end_clock:
             if not row['time_known']:
@@ -268,12 +282,12 @@ def _matching_indices(rows, accounts=ACCOUNTS, start=None, end=None, time_start=
         yield index
 
 
-def select(rows, accounts=ACCOUNTS, start=None, end=None, time_start=None, time_end=None, side=None):
+def select(rows, accounts=None, start=None, end=None, time_start=None, time_end=None, side=None):
     """Filter inclusive dates and minute window. Unknown times remain visible without a time filter."""
     return tuple(iter_selected(rows, accounts, start, end, time_start, time_end, side))
 
 
-def iter_selected(rows, accounts=ACCOUNTS, start=None, end=None, time_start=None, time_end=None, side=None):
+def iter_selected(rows, accounts=None, start=None, end=None, time_start=None, time_end=None, side=None):
     return (rows[index] for index in _matching_indices(rows, accounts, start, end, time_start, time_end, side))
 
 
@@ -404,11 +418,15 @@ def _balances(path):
 
 
 def balances(root, account):
+    if account not in account_labels(root, include_archived=True):
+        raise ValueError('지원하지 않는 계좌입니다')
+    return _account_balances(root, account)
+
+
+def _account_balances(root, account):
     root = Path(root)
     path = (root / 'shared-etf-paper' / 'account-snapshots.jsonl' if account == 'paper-shared'
             else root / f'live-balance-{account}.jsonl')
-    if account not in ACCOUNTS:
-        raise ValueError('지원하지 않는 계좌입니다')
     path = str(path.resolve())
     with _balance_lock:
         for _ in range(3):

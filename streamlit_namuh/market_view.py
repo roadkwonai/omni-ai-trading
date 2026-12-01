@@ -26,14 +26,15 @@ def breadth(item):
 
 
 def index_display(item):
+    from session_times import MARKET_OPEN, shifted
+
     at = timestamp(item.get('traded_at'))
-    history = item.get('history') or []
-    if at and at.strftime('%H:%M') < '09:00':
-        if history:
-            day, close = history[-1]
-            return str(day)[:10], close, None
-        return '', None, None
-    return str(item.get('traded_at') or '')[:10], item.get('close'), item.get('change_pct')
+    day = at.date().isoformat() if at else ''
+    if at and at.strftime('%H:%M') < shifted(MARKET_OPEN, at.date()):
+        previous_day, close = next(((str(on)[:10], price) for on, price in reversed(item.get('history') or [])
+                                    if str(on)[:10] < day), ('', None))
+        return previous_day, close, None
+    return day, item.get('close'), item.get('change_pct')
 
 
 def render_summary(data, now=None):
@@ -51,10 +52,10 @@ def render_summary(data, now=None):
         item = indices.get(key) or {}
         regime = (item.get('regime') or {}).get('label', '미확인')
         tone, icon = sc.regime(regime)
-        count = breadth(item)
-        if count and str(item.get('traded_at') or '')[:10] == now.date().isoformat() and not item.get('reused_from'):
-            counts.append(count)
         day, close, delta = index_display(item)
+        count = breadth(item)
+        if count and day == now.date().isoformat() and not item.get('reused_from'):
+            counts.append(count)
         price, change = number(close, ',.2f'), number(delta, '+.2f')
         day = day or '기준일 미확인'
         cards.append(dict(label=name + ' 일봉 국면', value=regime, tone=tone, icon=icon,

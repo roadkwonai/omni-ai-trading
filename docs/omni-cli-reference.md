@@ -2,7 +2,7 @@
 
 `agent-harness/build_reference.py`가 코드에서 만든 문서입니다. 직접 고치지 않습니다. 사용법은 [omni CLI 가이드](omni-cli.md)에 있습니다.
 
-명령 183개. 모든 명령에 `--json`을 붙일 수 있습니다. `--json`은 명령 앞뒤 어디에 써도 됩니다.
+명령 188개. 모든 명령에 `--json`을 붙일 수 있습니다. `--json`은 명령 앞뒤 어디에 써도 됩니다.
 
 **성격**: 조회는 기록만 읽습니다. 외부 조회는 증권사·시세 서버를 부릅니다. 계획은 `~/.vibe-trading/cli`에 저장만 하고 설정·주문을 바꾸지 않습니다. 승인 코드는 사용자가 알림에서 받아 알려 주는 값입니다.
 
@@ -34,7 +34,15 @@
 
 ## account
 
-계좌 설정 보기와 묶음 변경 계획
+계좌 목록·NH 연결 후보 조회와 계좌 변경 계획
+
+### omni account add
+
+가린 번호로 실계좌 추가·재연결 계획(승인 코드)
+
+- 성격: **계획 · 승인 코드** · 외부 조회: NH
+- 인자: `<nh_account>` (필수): `account discover`에 나온 가린 번호 · `--name <name>` (필수): 화면에 표시할 이름 · `--reason <reason>` (필수): 요청 이유(기록에 남음)
+- 예: `omni account add '123-45-****67' --name 장기투자용 --reason '조회 연결'`
 
 ### omni account checklist
 
@@ -45,13 +53,29 @@
 - 예: `omni account checklist live-1`
 - 답: `service` · `conditions`(registered, registered_for_real_orders, auto, live_orders, halt_off)
 
+### omni account disconnect
+
+실계좌 연결 해제 계획(거래 기록 보관)
+
+- 성격: **계획 · 승인 코드 + 확인 문구 `연결 해제 <실계좌 ID>`**
+- 인자: `<account>` (필수): 실계좌 키(`live-1` 등) · `--reason <reason>` (필수): 요청 이유(기록에 남음)
+- 예: `omni account disconnect live-1 --reason "조회 연결 정리"`
+
+### omni account discover
+
+연결 가능한 NH 실계좌 후보(가린 번호, 조회 1회)
+
+- 성격: 조회 · 외부 조회: NH
+- 인자: 없음
+- 예: `omni account discover `
+
 ### omni account list
 
-모든 계좌(계좌번호 제외)
+계좌 목록과 연결·주문 상태
 
 - 성격: 조회
-- 인자: 없음
-- 예: `omni account list`
+- 인자: `--include-disconnected`: 연결 해제한 계좌도 표시
+- 예: `omni account list --include-disconnected`
 - 답: `accounts`[] (account, label, kind, engine, auto, live_orders)
 
 ### omni account match
@@ -70,6 +94,22 @@
 - 인자: `<key>` (필수): 계좌 키나 기간 키 · `<price>` (필수): 1주 가격(원) (1~) · `<qty>` (필수): 주식 수 (1~)
 - 예: `omni account quote live-1 50000 20`
 - 답: `amount`(shares, why) · `share`(shares, why) · `now_uses`
+
+### omni account rename
+
+실계좌 이름 변경 계획(승인 코드)
+
+- 성격: **계획 · 승인 코드**
+- 인자: `<account>` (필수): 실계좌 키(`live-1` 등) · `--name <name>` (필수): 새 표시 이름 · `--reason <reason>` (필수): 요청 이유(기록에 남음)
+- 예: `omni account rename live-1 --name 국내주식 --reason "계좌 구분"`
+
+### omni account replace
+
+기존 실계좌를 가린 번호의 다른 NH 계좌로 교체하는 계획
+
+- 성격: **계획 · 승인 코드 + 확인 문구 `계좌 교체 <실계좌 ID>`** · 외부 조회: NH
+- 인자: `<account>` (필수): 실계좌 키(`live-1` 등) · `<nh_account>` (필수): `account discover`에 나온 가린 번호 · `--name <name>` (필수): 새 계좌의 표시 이름 · `--reason <reason>` (필수): 요청 이유(기록에 남음)
+- 예: `omni account replace live-1 '123-45-****67' --name 조회용 --reason '계좌 교체'`
 
 ### omni account shadow
 

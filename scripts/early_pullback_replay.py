@@ -55,7 +55,7 @@ def _existing_quotes(timeline):
     return quotes
 
 
-def replay(root, day, *, since=None, until=None, symbols=DEFAULT_SYMBOLS):
+def replay(root, day, *, since=None, until=None, symbols=DEFAULT_SYMBOLS, include_selected=False, momentum=False):
     """Compare observed candidate data and recorded fills without inferring executable prices."""
     from early_candidate_scan import discover
     from early_pullback import evaluate
@@ -107,11 +107,12 @@ def replay(root, day, *, since=None, until=None, symbols=DEFAULT_SYMBOLS):
             timeline.append((at, kind, payload))
     timeline.sort(key=lambda item: item[0])
     quotes = _existing_quotes(timeline)
-    previous = None
+    oldest = previous = None
     active = {}
     tracked = {}
     bar_history = defaultdict(dict)
     market = None
+    rank_coverage = {'snapshots': 0, 'with_raw_scan_rows': 0}
     for at, kind, data in timeline:
         if kind == 'movers':
             captured = _at(data.get('time'))
@@ -140,7 +141,22 @@ def replay(root, day, *, since=None, until=None, symbols=DEFAULT_SYMBOLS):
                 if (symbols is None or code in results) and results[code]['first_early_candidate'] is None:
                     results[code]['first_early_candidate'] = {**candidate, 'detected_at': at.isoformat(),
                                                               'provenance': 'recorded' if recorded else 'recomputed'}
-            previous = {**data, 'early_candidates': active}
+            if momentum:
+                from early_candidate_scan import discover_accelerating
+
+                rank_coverage['snapshots'] += 1
+                rank_coverage['with_raw_scan_rows'] += bool(data.get('early_scan_rows'))
+                persisted = data.get('momentum_candidates')
+                found = persisted if isinstance(persisted, dict) else discover_accelerating(oldest, previous, data, market)
+                for code, candidate in found.items():
+                    if not isinstance(candidate, dict):
+                        continue
+                    first, observed = _at(candidate.get('first_seen')), _at(candidate.get('observed_at'))
+                    if (first is not None and observed is not None and start <= first <= observed <= at
+                            and (symbols is None or code in results)):
+                        results[code].setdefault('first_momentum_candidate', {**candidate, 'detected_at': at.isoformat(),
+                                                                            'provenance': 'recorded' if found is persisted else 'recomputed'})
+            oldest, previous = previous, {**data, 'early_candidates': active}
         elif kind == 'watchlist':
             if symbols is None:
                 for code in data.get('stocks') or {}:
@@ -207,9 +223,12 @@ def replay(root, day, *, since=None, until=None, symbols=DEFAULT_SYMBOLS):
             results[code]['fills'].append({'time': at.isoformat(), 'side': side, 'quantity': quantity,
                                            'price': price, 'cycle_id': cycle})
     if symbols is None:
-        results = {code: item for code, item in results.items() if item['first_early_candidate']}
+        results = {code: item for code, item in results.items()
+                   if item['first_early_candidate'] or (include_selected and (item['first_selected'] or item['fills']))
+                   or item.get('first_momentum_candidate')}
     return {'day': day.isoformat(), 'since': since.isoformat(), 'until': until.isoformat(),
             'orders_placed': False, 'symbols': results,
+            **({'momentum_rank_coverage': rank_coverage} if momentum else {}),
             'limitations': ['only archived ranking rows and recorded bars are considered',
                             'market snapshots require a prior matching recorded market observation',
                             'same-cycle archived asks are observations only; no simulated fills']}

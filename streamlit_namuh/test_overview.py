@@ -91,7 +91,9 @@ class OverviewTests(unittest.TestCase):
 class HoldingSpanTests(unittest.TestCase):
     def test_round_trips_split_and_open_position_runs_to_now(self):
         import overview
-        row = lambda t, side, qty, pnl=None, name='A': {'time': t, 'side': side, 'qty': qty, 'pnl': pnl, '종목': name}
+        def row(t, side, qty, pnl=None, name='A'):
+            return {'time': t, 'side': side, 'qty': qty, 'pnl': pnl, '종목': name}
+
         spans = overview.holding_spans([row('09:10', 'BUY', 2), row('09:20', 'SELL', 1, 50), row('09:30', 'SELL', 1, -80),
                                         row('10:00', 'BUY', 1), row('10:05', 'SELL', 1, 0), row('11:00', 'BUY', 3, name='B')], '12:00')
         self.assertEqual([(s['종목'], s['start'], s['end'], s['결과']) for s in spans],
@@ -215,7 +217,9 @@ def test_realized_overview_shows_only_todays_sells_of_each_account_and_their_tot
     from zoneinfo import ZoneInfo
     import overview as O
     now = datetime(2026, 11, 18, 13, 0, tzinfo=ZoneInfo('Asia/Seoul'))
-    sell = lambda day, pnl: {'time': f'{day}T10:00:00+09:00', 'side': 'SELL', 'pnl': pnl, 'symbol': '114800'}
+    def sell(day, pnl):
+        return {'time': f'{day}T10:00:00+09:00', 'side': 'SELL', 'pnl': pnl, 'symbol': '114800'}
+
     buy = {'time': '2026-11-18T09:30:00+09:00', 'side': 'BUY', 'pnl': None, 'symbol': '114800'}
     items = [{'key': 'jev', 'label': '모의계좌', 'kind': '모의(공유)', 'rows': [sell('2026-11-17', 5_000), buy, sell('2026-11-18', 1_000),
                                                                            sell('2026-11-18', -400)]},
@@ -230,8 +234,10 @@ def test_balance_overview_measures_the_whole_gain_against_the_money_put_in(tmp_p
     # The whole gain is 총자산 − 원금 (what was deposited), so fees, taxes and trades outside the ledger are counted;
     # adding up fill-price sells showed a profit while the account was below its deposit.
     import vibe_longterm as LT
-    snap = lambda t, total, invested, evaluation: json.dumps({'time': f'2026-11-18T{t}:00+09:00', 'total_assets': total,
-                                                              'invested': invested, 'evaluation': evaluation})
+    def snap(t, total, invested, evaluation):
+        return json.dumps({'time': f'2026-11-18T{t}:00+09:00', 'total_assets': total,
+                           'invested': invested, 'evaluation': evaluation})
+
     (tmp_path / 'shared-etf-paper').mkdir()
     (tmp_path / 'shared-etf-paper' / 'account-snapshots.jsonl').write_text(
         json.dumps({'time': '2026-11-17T15:00:00+09:00', 'total_assets': 1}) + '\n'
@@ -315,7 +321,10 @@ def test_record_dates_come_from_the_journals_the_timeline_reads(tmp_path):
 
 def test_the_paper_card_counts_the_shared_paper_account_alone():
     # the long-term virtual book (kind 가상 체결) has its own tab; its first sale must not move "오늘 실현 · 모의계좌"
-    sell = lambda pnl: {'time': '2026-11-18T10:00:00+09:00', 'side': 'SELL', 'pnl': pnl, 'cost': 1000, 'return_pct': 0.0, 'symbol': 'A'}
+    def sell(pnl):
+        return {'time': '2026-11-18T10:00:00+09:00', 'side': 'SELL', 'pnl': pnl,
+                'cost': 1000, 'return_pct': 0.0, 'symbol': 'A'}
+
     items = [{'key': 'jev', 'kind': '모의(공유)', 'rows': [sell(500)]},
              {'key': 'longterm-virtual', 'kind': '가상 체결', 'rows': [sell(90_000)]},
              {'key': 'live-1', 'kind': '실계좌', 'rows': [sell(-200)]}]
@@ -460,3 +469,31 @@ def test_balance_labels_use_seoul_date_for_utc_snapshots(tmp_path):
     )
     assert rows[0]['기준'] == '01:30'
     assert rows[0]['오늘 변동'] == 0
+
+
+def test_unconfirmed_live_realized_is_not_zero():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    now = datetime(2026, 12, 1, 10, tzinfo=ZoneInfo('Asia/Seoul'))
+    pending = {'key': 'live-3', 'label': '동기화 중', 'kind': '실계좌', 'rows': [], 'fills_ready': False}
+    unknown = {**pending, 'fills_ready': True, 'rows': [{'time': now.isoformat(), 'side': 'SELL', 'pnl': None}]}
+    for item in (pending, unknown):
+        assert overview.realized_overview([item], now)[0]['오늘 실현'] is None
+        assert overview.today_realized([item], now.date().isoformat())[1] is None
+
+
+def test_overview_renders_when_live_realized_is_unconfirmed(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setattr('api_status_view.current_alerts', lambda: [])
+    monkeypatch.setattr('market_context.load', lambda: {})
+    records = {'live-3': {'kind': 'live', 'label': '동기화 중 계좌', 'engine': 'jev',
+                          'connected_at': '2026-11-30T10:00:00+09:00'}}
+    at = AppTest.from_function(_overview_page, args=(tmp_path, records)).run()
+    assert not at.exception
+    ledger_rows = next(frame.value for frame in at.dataframe if '전체 손익' in frame.value)
+    assert ledger_rows.loc[ledger_rows['계좌'] == '동기화 중 계좌', '오늘 실현'].item() == '미확인'
+    accounts = next(frame.value for frame in at.dataframe if '누적 실현' in frame.value)
+    assert accounts.loc[accounts['계좌'] == '동기화 중 계좌', '오늘 실현'].item() == '미확인'
+    assert not any('잔고 잔고 미확인' in item.value for item in at.markdown)

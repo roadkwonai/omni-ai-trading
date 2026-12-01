@@ -118,3 +118,17 @@ class StrategySettingsTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_read_settings_snapshot_pairs_saved_metadata_with_effective_values(tmp_path):
+    import json
+
+    path = tmp_path / s.FILE
+    assert s.read_settings_snapshot(tmp_path) == (s.DEFAULTS, 'default', frozenset(), None)
+    path.write_text(json.dumps({'swing_max_days': 4, 'updated': '2026-12-01T09:00:00+09:00'}))
+    settings, status, keys, stamp = s.read_settings_snapshot(tmp_path)
+    assert status == 'custom' and settings['swing_max_days'] == 4
+    assert keys == {'swing_max_days'} and stamp == '2026-12-01T09:00:00+09:00'
+    assert settings['early_pullback_on'] == s.DEFAULTS['early_pullback_on']
+    path.write_text('{')
+    assert s.read_settings_snapshot(tmp_path) == (s.DEFAULTS, 'invalid', frozenset(), None)

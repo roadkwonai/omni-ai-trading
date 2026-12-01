@@ -23,6 +23,8 @@ PAGE_SIZE = 15
 ALL = '전체 리포트'
 PARAMS = ('library', 'group', 'kind', 'period', 'from', 'to', 'basis', 'after', 'before', 'order', 'doc', 'round')
 PERIODS = ['최근 30일', '최근 7일', '이번 달', '전체 기간', '직접 지정']
+DATE_BASES = {'reference': '기준일·대상 기간', 'published': 'Pages 게시 시각',
+              'round': '감사 회차 시각', 'changed': '문서 변경일'}
 _FILTER_LAYOUT = '''<style>
 .st-key-library_filters { container: library-filters / inline-size; }
 .st-key-library_filters [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .st-key-library_query) {
@@ -148,7 +150,7 @@ def _load_url(groups):
     st.session_state['library_period'] = (params['period'] if params['period'] in PERIODS
                                           else '직접 지정' if start or end else fallback)
     st.session_state['library_dates'] = tuple(sorted((start or today - timedelta(days=29), end or today)))
-    st.session_state['library_basis'] = params['basis'] if params['basis'] in ('reference', 'published', 'round', 'changed') else 'reference'
+    st.session_state['library_basis'] = params['basis'] if params['basis'] in DATE_BASES else 'reference'
     st.session_state['library_after'] = _parse_time(params['after'])
     st.session_state['library_before'] = _parse_time(params['before'])
     st.session_state['library_oldest'] = params['order'] == 'oldest'
@@ -464,14 +466,13 @@ def _filters(groups, labels):
         if period == '직접 지정':
             dates = st.date_input('날짜 범위', key='library_dates', on_change=_first_page,
                                   help='하루를 조회하려면 시작일과 종료일에 같은 날짜를 선택하세요.')
-        basis = st.selectbox('날짜 기준', ['reference', 'published', 'round', 'changed'], key='library_basis',
-                             format_func={'reference': '기준일·대상 기간', 'published': 'Pages 게시 시각',
-                                          'round': '감사 회차 시각', 'changed': '문서 변경일'}.get, on_change=_first_page)
+        basis = st.selectbox('날짜 기준', list(DATE_BASES), key='library_basis', format_func=DATE_BASES.get, on_change=_first_page)
         after = before = None
         if basis in {'published', 'round'}:
             start_col, end_col = st.columns(2)
-            after = start_col.time_input('시작 시각', key='library_after', value=None, on_change=_first_page)
-            before = end_col.time_input('종료 시각', key='library_before', value=None, on_change=_first_page)
+            after = start_col.time_input('시작 시각', key='library_after', value=None, step=60, on_change=_first_page)
+            before = end_col.time_input('종료 시각', key='library_before', value=None, step=60, on_change=_first_page)
+            st.caption('한국시간 기준이며 시작 분과 종료 분을 모두 포함합니다.')
         oldest = st.toggle('오래된 순', key='library_oldest', on_change=_first_page)
         st.button('필터 초기화', icon=':material/filter_alt_off:', on_click=_reset_filters)
     if period == '직접 지정' and (not isinstance(dates, (list, tuple)) or len(dates) != 2):
@@ -497,6 +498,9 @@ def render(runtime: Path, repo: Path):
     if filters is None:
         return
     query, period, start, end, basis, after, before, oldest = filters
+    if basis != 'reference':
+        timing = f" · {after.strftime('%H:%M') if after else '00:00'}~{before.strftime('%H:%M') if before else '23:59'} KST" if after or before else ''
+        st.caption(f'날짜 기준 · {DATE_BASES[basis]}{timing}')
     group, kind = st.session_state['library_group'], st.session_state.get('library_kind', '')
     kinds = (kind,) if kind else tuple(groups[group]) if group != ALL else ()
     matches = library.search(reports, kinds=kinds, query=query, start=start, end=end, basis=basis,
@@ -521,7 +525,13 @@ def render(runtime: Path, repo: Path):
                   'before': before.isoformat(timespec='minutes') if before else '', 'order': 'oldest' if oldest else '', 'doc': selected_id,
                   'round': st.session_state.get('library_round', '')}
     wide = selected and st.session_state.get('library_wide')
-    if wide and selected:
+    if not matches:
+        st.subheader('탐색기')
+        if reports:
+            _empty_results()
+        else:
+            st.info('아직 보관된 리포트나 가이드 문서가 없습니다.')
+    elif wide and selected:
         st.button('목록으로', icon=':material/arrow_back:', on_click=_set_wide, args=(False,))
         _reader(selected, reports, labels, url_values, basis == 'round')
     else:
@@ -531,8 +541,6 @@ def render(runtime: Path, repo: Path):
             with listing, st.container(key='library_selected_list' if selected else 'library_list'):
                 _tree(groups, group, kind, by_kind, selected_id, basis, page, page_count,
                       search_active=bool(query.strip()) or period != '최근 30일' or basis != 'reference')
-                if not kind and not matches:
-                    _empty_results()
             with reading:
                 if selected:
                     with st.container(key='library_mobile_back'):
@@ -583,7 +591,7 @@ def _list_title(report):
 
 
 def _empty_results():
-    st.caption('조건에 맞는 문서가 없습니다.')
+    st.info('조건에 맞는 문서가 없습니다. 검색어, 카테고리, 리포트 종류 또는 상세 필터의 날짜 기준을 확인하세요.')
     actions = st.container(horizontal=True)
     if st.session_state.get('library_period') != '전체 기간':
         actions.button('기간 넓히기', on_click=_widen_period)

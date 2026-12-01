@@ -85,6 +85,9 @@ def test_sort_toggles_list_order_and_keeps_the_selected_task(monkeypatch):
     assert '만료된 일회성 점검' in page.dataframe[0].value['작업'].values
     assert page.dataframe[0].value.loc[lambda frame: frame['작업'] == '만료된 일회성 점검', '상태'].item() == '만료'
     assert len(reads) == 1
+    page.selectbox(key='sched_detail_pick').select('launchd 서비스:expired').run()
+    page.button(key='sched_detail').click().run()
+    assert next(metric.value for metric in page.metric if metric.label == '등록 상태') == '만료'
 
 
 def test_detail_opens_retained_history(monkeypatch):
@@ -112,11 +115,36 @@ def test_detail_opens_retained_history(monkeypatch):
     assert not page.exception, page.exception
     assert any('실행 이력' in item.value for item in page.markdown)
     assert any('Opus' in str(frame.value) for frame in page.dataframe)
+    assert any('전환 대기' in item.value for item in page.caption)
     page.selectbox(key='sched_provider_Claude 예약 작업:audit').select('Codex').run()
     assert not page.exception, page.exception
     page.button(key='sched_save_Claude 예약 작업:audit').click().run()
     assert not page.exception, page.exception
     assert saved == [(None, 'audit', 'Codex', 'GPT')]
+
+
+def test_detail_matches_list_for_services_with_observation_only(monkeypatch):
+    import automation_status
+    import schedules as S
+    from streamlit.testing.v1 import AppTest
+
+    observed = datetime(2026, 11, 25, 1, 0, tzinfo=timezone.utc)
+    job = {'kind': 'launchd 서비스', 'key': 'prep', 'name': '장전 수집', 'state': '종료',
+           'when': '평일 08:00', 'what': '', 'always': False, 'days': frozenset(range(5)),
+           'monthday': None, 'date': None, 'times': [(8, 0)], 'last_observed': observed}
+    monkeypatch.setattr(S, 'all_jobs', lambda *_args, **_kwargs: [job])
+    monkeypatch.setattr(S, 'job_history', lambda *_args, **_kwargs: [
+        {'observed': observed, 'status': '로그 관측', 'source': '서비스 로그'},
+    ])
+    monkeypatch.setattr(automation_status, 'processes', lambda: {})
+    page = AppTest.from_function(_page).run()
+    recent = page.dataframe[0].value.iloc[0]['최근 실행']
+    assert recent == '관측 2026-11-25 10:00:00'
+    page.button(key='sched_detail').click().run()
+    assert not page.exception
+    assert next(metric.value for metric in page.metric if metric.label == '최근 실행') == recent
+    history = next(frame.value for frame in page.dataframe if '기록 출처' in frame.value)
+    assert history.iloc[0]['종료·최근 기록'] == recent
 
 
 def test_migration_dialog_displays_plan_and_applies_selected_profile(monkeypatch):

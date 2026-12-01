@@ -241,9 +241,16 @@ def sends_today(guard, day, code, side):
     again as its replacement; an intent aborted before sending excluded)."""
     op = 'krstockOrderCashSell' if side == 'SELL' else 'krstockOrderCashBuy'
     with closing(guard._db()) as db:
+        revised = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_revisions'").fetchone()
+        revision_filter = ("AND NOT EXISTS (SELECT 1 FROM order_revisions r WHERE r.child=i.fingerprint) "
+                           if revised else '')
+        original_filter = ("AND NOT EXISTS (SELECT 1 FROM order_revisions r WHERE r.original=i.fingerprint) "
+                           if revised else '')
         return db.execute("SELECT COUNT(*) FROM live_intents i WHERE scope=? AND day=? AND symbol=? AND operation=? "
                           "AND fingerprint NOT IN (SELECT fingerprint FROM live_pre_send_aborts) "
-                          "AND NOT (filled=0 AND state='terminal' AND fingerprint IN (SELECT fingerprint FROM sell_cancellations))",
+                          + revision_filter +
+                          "AND NOT (filled=0 AND state='terminal' AND fingerprint IN (SELECT fingerprint FROM sell_cancellations) "
+                          + original_filter + ")",
                           (guard.scope, day.replace('-', ''), code, op)).fetchone()[0]
 
 
@@ -259,8 +266,8 @@ def cycle(reader, account, credentials, record, key, *, now, execute_orders, may
     from accounts import DEFAULT_BUDGET, LIVE_PRICE_HARD_CAP, live_limits
     from live_fills import record as record_fills
     from nh_guarded_live import execute
-    from nh_live_broker import collect_snapshots, orderable_cash, quote_before_advance
-    from nh_live_follow import bid_ask, cancelled_sell, pending_step
+    from nh_live_broker import read_trading_account, orderable_cash, quote_before_advance
+    from nh_live_follow import bid_ask, cancelled_sell, has_revision, pending_step, revision_step
     from src.tools.nhplug_live_guard import ORDER_QTY_MAX, LiveOrderBlocked, LiveOrderGuard
     hhmm, day = now.strftime('%H:%M'), now.date().isoformat()
     from session_times import shifted  # the exchange clock (수능 day 2026-11-19 opens 10:00)
@@ -287,19 +294,26 @@ def cycle(reader, account, credentials, record, key, *, now, execute_orders, may
     guard = LiveOrderGuard(account, root, symbols=set(L.CODE_KEY) | set(longterm_dca.sleeve(cfg) if cfg else ()) | {L.code_of(k) for k in yeo_keys})
     if not auto and not open_order(guard):
         return {'action': 'WAIT', 'reason': 'automation off'}
-    if hhmm <= end and not (fresh or sendable or dca_due or alert_due) and not open_order(guard):
+    if (hhmm <= end and not (fresh or sendable or dca_due or alert_due) and not open_order(guard)
+            and (not execute_orders or not has_revision(guard, now))):
         return {'action': 'HOLD', 'reason': idle, **info}  # nothing to reconcile, plan, check or send: no broker reads
-    snapshots = collect_snapshots(reader, account, now)
+    snapshots = read_trading_account(reader, account, now)
     record_fills(root, key, snapshots['history'], now)
     from live_fills import record_balance
     record_balance(root, key, snapshots['balance'], now)  # account totals for Discord and the dashboard (user 2026-11-18)
-    pending = pending_step(reader, guard, credentials, account, snapshots, info, may_cancel)
+    pending = pending_step(reader, guard, credentials, account, snapshots, info, may_cancel,
+                           revision_allowed=execute_orders and auto and hhmm < end,
+                           revision_cutoff=lambda _: end)
     if pending is not None:
         return pending
     if not auto:
         return {'action': 'WAIT', 'reason': 'automation off', **info}
     if hhmm > end:
         return {'action': 'HOLD', 'reason': f'order window closed ({end})', **info}
+    revision_result = revision_step(reader, guard, credentials, account, record, key, now,
+                                    execute_orders=execute_orders, end=end)
+    if revision_result is not None:
+        return {**info, **revision_result}
     rows = [r for r in snapshots['balance']['Output_1'] if isinstance(r, dict)]
     held = {r['iem_cd']: r['rsdl_qty'] for r in rows if isinstance(r.get('iem_cd'), str) and type(r.get('rsdl_qty')) is int and r['rsdl_qty'] > 0}
     cash = orderable_cash(snapshots['balance'].get('Output_0'))  # a sale counts at once: the plan must not sell again for money on its way
@@ -438,7 +452,7 @@ def cycle(reader, account, credentials, record, key, *, now, execute_orders, may
                   'orr_cnd_dit_cd': '00', 'ssl_nmn_pr_dit_cd': '00', 'rmt_mkt_cd': 'KRX', 'sor_mkt_sli_yn': 'N'}
         try:
             replaces = cancelled_sell(guard, code) if sell else None  # a sell cancelled after 60 s unfilled is re-sent as its replacement
-            kwargs = {'replacement_of': replaces}
+            kwargs = {'replacement_of': replaces, 'binding': (key, record.get('connected_at'))}
             if not sell:
                 kwargs.update(quote_audit=result['quote_gap_audit'], previous_quote=previous)
             result['intent'] = execute(reader, guard, credentials, CASH[order['side']], fields, **kwargs)

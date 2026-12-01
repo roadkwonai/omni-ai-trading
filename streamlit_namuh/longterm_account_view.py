@@ -161,7 +161,8 @@ def status(key, record, nhplug, engine_root=None):
     state = L.read_state(engine_root or L.ROOT, ('plan', 'last_plan'))
     plan, last = state.get('plan') or {}, state.get('last_plan') or {}
     today = LL.load_state(nhplug, key)
-    same_day = lambda s: plan.get('day') and s.get('day') == plan.get('day')
+    def same_day(s):
+        return plan.get('day') and s.get('day') == plan.get('day')
     weights = L.today_want(plan, ((today.get('info') or {}).get('want') if same_day(today) else None)
                            or (last.get('want') if same_day(last) else None))
     service = f'longterm-{key}' if f'longterm-{key}' in SERVICES else None
@@ -177,6 +178,11 @@ def mode_of(record):
     return '실주문' if armed else '계획만 기록' if record.get('auto') is True else '멈춤(자동매매 꺼짐)'
 
 
+def settings_mode(record):
+    mode = mode_of(record)
+    return '실주문 설정' if mode == '실주문' else mode
+
+
 def card_rows(record, mode=None):
     """The long-term account's card rows (계좌·자동매매 한눈에 보기 · 계좌 탭): no Jev mirror field."""
     from accounts import live_limits
@@ -186,7 +192,7 @@ def card_rows(record, mode=None):
             ('회당 매수 한도', won(limits['order_max_krw'])), ('1주 가격 상한', won(budget.get('order_price_max_krw'))),
             ('하루 실현 손실 한도', won(budget.get('daily_loss_krw'))),
             ('하루 새 종목', f"{limits['daily_new_symbols']}개" + (f' (첫 투입일 {FIRST_DAY_NEW_SYMBOLS}개)' if limits['daily_new_symbols'] == 5 else '')),
-            ('실행', mode or mode_of(record))]
+            ('저장된 실행 설정', mode or settings_mode(record))]
 
 
 def asset_names_by_code():
@@ -226,7 +232,8 @@ def summary_cards(data):
     has_today = today.get('day') == day
     info = (today.get('info') or {}) if has_today else {}
     sc.row([{'label': '운용 방식', 'value': '장기투자', 'tone': 'ai', 'icon': 'savings', 'sub': '미국 지수·테마 ETF · 거장 모듈'},
-            {'label': '실행 모드', 'value': data['mode'], 'icon': 'bolt' if data['mode'] == '실주문' else 'edit_note',
+            {'label': '저장된 실행 설정', 'value': '실주문 설정' if data['mode'] == '실주문' else data['mode'],
+             'icon': 'bolt' if data['mode'] == '실주문' else 'edit_note',
              'tone': 'warn' if data['mode'] == '실주문' else 'off',
              'sub': checklist_text(data['checklist']),
              'help': f"실행기 {data['service'] or '미정의'} · 평일 09:35~14:40. ① launchd 등록 인자(ProgramArguments)에 --execute가 있어야 "
@@ -251,8 +258,9 @@ def target_cuts(plan, stories, book_state, before, after):
     """[(ETF name, before, after)] whose target weight a strategy change lowers by more than 0.5%p (the reservoir aside):
     what the account may sell at its next order plan when it holds them (review 2026-11-18)."""
     day = plan.get('day') or ''
-    weight = lambda mods: L.targets(plan['indicators'], mods, plan['regime'], book_state, stories, day, plan.get('weights'),
-                                    plan.get('params'))[0]
+    def weight(mods):
+        return L.targets(plan['indicators'], mods, plan['regime'], book_state, stories, day, plan.get('weights'),
+                                        plan.get('params'))[0]
     old, new = weight(before), weight(after)
     return [(a[1], old[k], new[k]) for k, a in L.ASSETS.items() if k != 'RES' and old[k] - new[k] > 0.005]
 
@@ -656,9 +664,11 @@ def shadow_summary(rows, nav, contributed):
     start, capital = rows[0][0], rows[0][2]
     engine = {d: v for d, b, v in nav if b == 'actual'}
     base_day = next((d for d in sorted(engine) if d >= start), None)
-    paid = lambda d: max((v for k, v in contributed.items() if k <= d), default=0)
-    curve = lambda d: (round(((engine[d] - (paid(d) - paid(base_day))) / engine[base_day] - 1) * 100, 2)
-                       if base_day and d in engine and d >= base_day else None)
+    def paid(d):
+        return max((v for k, v in contributed.items() if k <= d), default=0)
+    def curve(d):
+        return (round(((engine[d] - (paid(d) - paid(base_day))) / engine[base_day] - 1) * 100, 2)
+                           if base_day and d in engine and d >= base_day else None)
     value = rows[-1][1]
     return {'value': value, 'gain': value - capital, 'pct': round((value / capital - 1) * 100, 2), 'capital': capital,
             'mdd': max_drawdown([v for _, v, _ in rows]), 'days': len(rows), 'start': start,
@@ -669,7 +679,8 @@ def flow_dot(data, strategy, regime, service):
     """The account's day as a graph: the engine's 08:45 call → this account's strategy → its 09:40 plan → the live guard
     → live order or a plan only (the way taken today drawn bold) → the 15:40 virtual run of the same strategy."""
     live = data['mode'] == '실주문'
-    q = lambda s: str(s).replace('"', "'")
+    def q(s):
+        return str(s).replace('"', "'")
     bold, faint = 'penwidth=2.4, color="#a855f7"', 'style=dashed, color="#94a3b8"'
     return f'''digraph G {{
   rankdir=LR; bgcolor="transparent"; node [shape=box, style="rounded,filled", fillcolor="#f1f5f9", fontname="Pretendard", fontsize=11];
@@ -1085,7 +1096,7 @@ def first_step_panel(cfg, engine_plan, account_plan, snapshot, events, fills, da
                 st.caption('가용 현금 또는 저수지 ETF 평가 기록이 확인되면 예상 배정액을 표시합니다.')
 
 
-def desk(key, record, nhplug, control, service_state, *, broker_view=None, load_assets=None, chart=None):
+def desk(key, record, nhplug, control, service_state, *, halted=False, broker_view=None, load_assets=None, chart=None):
     """Long-term live account dashboard backed by broker snapshots, confirmed fills and runner records."""
     import engine_compare as ec
     from dialogs import table_frame
@@ -1111,13 +1122,15 @@ def desk(key, record, nhplug, control, service_state, *, broker_view=None, load_
     capital = (record.get('budget') or {}).get('capital_krw') or 0
 
     st.markdown(f"#### {record.get('label', key)} · 장기투자")
-    mode = data['mode']
-    if mode == '실주문' and not all(done for _, done in data['checklist']):
-        mode = '실주문 설정 · 실행 조건 미확인'
+    from settings_view import live_execution_label
+
+    mode = live_execution_label(record, service_state, data['checklist'][0][1], halted)
     tone, icon, pulse = sc.service(service_state)
     sc.row([{'label': '장기투자 실행기', 'value': service_state, 'tone': tone, 'icon': icon, 'pulse': pulse, 'sub': mode},
             {'label': '계좌 전략', 'value': strategy, 'tone': 'ai', 'icon': 'account_tree',
              'sub': f"엔진 국면 {regime} · {data['plan'].get('day') or '판단 기록 없음'}"}, *control])
+    st.caption(f"저장된 계좌 설정 · 자동매매 {'켜짐' if record.get('auto') else '꺼짐'} · "
+               f"실주문 스위치 {'켜짐' if record.get('live_orders') else '꺼짐'}")
 
     assets, orders, virtual, ops = st.tabs(['자산·보유', '주문·체결', '가상 비교', '증권사 조회·보호'],
                                          key=f'lt_desk_tabs_{key}', on_change='rerun')
@@ -1222,7 +1235,7 @@ def desk(key, record, nhplug, control, service_state, *, broker_view=None, load_
             if recorded := fill_rows(key, nhplug, fills=fills):
                 table_frame(recorded, alt='실계좌 증권사 체결 이력')
             else:
-                st.caption('아직 저장된 증권사 체결이 없습니다.')
+                st.caption('이 계좌 원장에 저장된 증권사 체결이 없습니다. 당일 증권사 주문·체결은 증권사 조회·보호에서 조회할 수 있습니다.')
             with st.expander('국내 매수 직전 호가 감사'):
                 quote_gap_panel(today_events)
             with st.expander('장기투자 실행 기록'):

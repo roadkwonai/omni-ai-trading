@@ -24,6 +24,7 @@ SERVICES = {
     'shared-etf-learning': (['scripts/isolated_paper_learning_watch.py', '--shared-default'], 'shared-etf-paper', True, None),
     'shared-etf-regime': (['scripts/etf_regime_observer.py', '--watch'], 'shared-etf-paper', True, None),
     'shared-etf-dashboard': (['streamlit_namuh/app.py'], 'shared-etf-paper', True, None),
+    'live-account-sync': (['scripts/live_account_sync.py'], 'live-account-sync', True, None),
     'market-movers': (['scripts/market_movers.py'], 'shared-etf-paper', False, (8, 50, WEEKDAYS)),
     'premarket': (['scripts/premarket.py', '--once'], 'shared-etf-paper', False,
                   tuple((hour, minute, WEEKDAYS) for hour, minute in [(7, 40), *[(8, m) for m in range(0, 60, 5)], (9, 0), (9, 10)])),  # NXT pre-market every 5 min (2026-11-19)
@@ -84,7 +85,7 @@ def render(name, repo=REPO, home=None):
         log = logs / f'{label}.log'
         env = {'PATH': PATH, 'PYTHONPATH': f'{repo / "agent"}:{repo / "scripts"}'}
     plist = {'Label': label, 'ProgramArguments': program, 'WorkingDirectory': str(repo), 'EnvironmentVariables': env,
-             'RunAtLoad': at_load, 'KeepAlive': False, 'StandardOutPath': str(log), 'StandardErrorPath': str(log)}
+             'RunAtLoad': at_load, 'KeepAlive': name == 'live-account-sync', 'StandardOutPath': str(log), 'StandardErrorPath': str(log)}
     if schedule:
         plist['StartCalendarInterval'] = [{'Weekday': day, 'Hour': hour, 'Minute': minute}
                                           for hour, minute, days in _times(schedule) for day in days]

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable
 
-from . import reads
+from . import account_management, reads
 from . import settings as S
 from .output import KST, Refused
 
@@ -211,9 +211,22 @@ def live_sell_prepare(nh, a):
     return [[f"{a['account']} {a['code']}", f"미러 보유 {held[a['code']]:,}주", text]], [a['account']]
 
 
+def queue_live_request(nh, a, side, path):
+    from manual_requests import live_locked
+
+    key = a['account']
+    record = live_record(nh, key)
+    binding = record.get('hash'), record.get('connected_at')
+    try:
+        with live_locked(nh, key, expected=binding):
+            rewrite(path, lambda: {**live_pending(nh, key, side), a['code']: a['qty']})
+    except (ValueError, BlockingIOError) as exc:
+        raise Refused('계좌 연결 변경 또는 주문 확인 중입니다. 다시 확인해 주세요.') from exc
+
+
 def live_sell_run(nh, a):
     from nh_live_follow import exit_request_path
-    rewrite(exit_request_path(nh, a['account']), lambda: {**live_pending(nh, a['account'], 'sell'), a['code']: a['qty']})
+    queue_live_request(nh, a, 'sell', exit_request_path(nh, a['account']))
     return {'filed': True, 'when': '실계좌 미러의 다음 회차(약 1분 이내), 실계좌 가드를 거침'}
 
 
@@ -588,7 +601,7 @@ def live_buy_prepare(nh, a):
 
 def live_buy_run(nh, a):
     from nh_live_follow import manual_buy_path
-    rewrite(manual_buy_path(nh, a['account']), lambda: {**live_pending(nh, a['account'], 'buy'), a['code']: a['qty']})
+    queue_live_request(nh, a, 'buy', manual_buy_path(nh, a['account']))
     return {'filed': True, 'when': '실계좌 미러의 다음 회차(약 1분 이내), 실계좌 가드를 거침. 추가 매수분은 정리 시각에 함께 팝니다.'}
 
 
@@ -670,6 +683,12 @@ def test_send_run(nh, a):
 
 
 ACTIONS = {
+    'account_add': Action('NH 실계좌 추가 또는 재연결', account_management.prepare('add'), account_management.run('add'), 10),
+    'account_rename': Action('실계좌 표시 이름 변경', account_management.prepare('rename'), account_management.run('rename'), 10),
+    'account_replace': Action('실계좌 교체', account_management.prepare('replace'), account_management.run('replace'), 10,
+                              phrase=lambda nh, a: f"계좌 교체 {a['account']}", risk=True),
+    'account_disconnect': Action('실계좌 연결 해제', account_management.prepare('disconnect'), account_management.run('disconnect'), 10,
+                                 phrase=lambda nh, a: f"연결 해제 {a['account']}", risk=True),
     'live_off': Action('실주문 끄기(보유 손절 주문도 나가지 않습니다)', live_off_prepare, live_off_run),
     'live_on': Action('실주문 켜기(이 계좌에 실제 주문이 나갑니다)', live_on_prepare, live_on_run, phrase=live_on_phrase, risk=True),
     'halt': Action('HALT 걸기(모든 실주문이 막히며 손절 주문도 나가지 않습니다)', halt_prepare, halt_run),

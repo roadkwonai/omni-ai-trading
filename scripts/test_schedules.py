@@ -35,6 +35,14 @@ def test_a_day_plan_lists_each_start_in_time_order():
     assert nxt['name'] == '평일' and at.hour == 16
 
 
+def test_next_start_ignores_expired_jobs_and_rolls_a_cached_start_forward():
+    now = datetime(2026, 11, 18, 9, 21, tzinfo=KST)
+    job = {'name': '점검', 'state': '등록됨', 'always': False, 'times': [(9, 20), (10, 20)],
+           'days': frozenset(range(5)), 'date': None, 'monthday': None, 'next_run': now.replace(minute=20)}
+    expired = {**job, 'name': '만료', 'expired': True, 'next_run': now.replace(minute=22)}
+    assert S.next_start([job, expired], now) == (now.replace(hour=10, minute=20), job)
+
+
 def test_codex_automations_of_this_repo_only(tmp_path):
     base = tmp_path / '.codex/automations'
     (base / 'mine').mkdir(parents=True)

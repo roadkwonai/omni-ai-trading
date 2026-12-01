@@ -4,6 +4,20 @@ from datetime import date
 from streamlit.testing.v1 import AppTest
 
 
+def test_holdings_empty_result_only_applies_to_accounts_that_responded():
+    def render():
+        from trade_history_assets import holdings
+
+        holdings(('paper-shared', 'live-1'), lambda _keys: (
+            {'paper-shared': {'holdings': [], 'account': {}}}, {'live-1': '실계좌 1 잔고 조회 실패'}))
+        holdings(('live-1',), lambda _keys: ({}, {'live-1': '실계좌 1 잔고 조회 실패'}))
+
+    ui = AppTest.from_function(render).run()
+    assert not ui.exception
+    assert any('잔고 조회에 성공한 계좌에 보유 종목이 없습니다' in item.value for item in ui.info)
+    assert any('보유주식 새로고침으로 다시 조회' in item.value for item in ui.info)
+
+
 def _single_day():
     from datetime import date
     import os
@@ -230,3 +244,22 @@ def test_balance_read_error_is_reported_without_crashing(monkeypatch, tmp_path):
     app = AppTest.from_function(_single_day).run()
     assert not app.exception
     assert any('잔고 기록을 읽지 못했습니다' in message.value for message in app.error)
+
+
+def test_period_sum_keeps_pre_connection_observations(tmp_path, monkeypatch):
+    path = tmp_path / 'accounts.json'
+    path.write_text(json.dumps({'accounts': {
+        'live-1': {'kind': 'live', 'label': '실계좌 1'},
+        'live-2': {'kind': 'live', 'label': '실계좌 2', 'connected_at': '2026-11-26T09:00:00+09:00'},
+    }}), encoding='utf-8')
+    for key, values in {
+        'live-1': [('25', 100), ('26', 150)], 'live-2': [('26', 250)],
+    }.items():
+        (tmp_path / f'live-balance-{key}.jsonl').write_text(''.join(
+            json.dumps({'time': f'2026-11-{day}T15:00:00+09:00', 'total_assets': total}) + '\n'
+            for day, total in values), encoding='utf-8')
+    monkeypatch.setenv('TEST_ASSETS_ROOT', str(tmp_path))
+    app = AppTest.from_function(_combined_period).run()
+    assert not app.exception
+    table = app.dataframe[0].value.set_index('계좌')
+    assert (table.loc['실계좌 합산', '시작 총자산'], table.loc['실계좌 합산', '마지막 총자산']) == (100, 400)

@@ -58,21 +58,22 @@ def render(root=None):
         st.warning('거래 서비스가 실행 중이라 가져올 수 없습니다: ' + ', '.join(r.removeprefix('com.vibetrading.') for r in running))
     upload = st.file_uploader('백업 파일(.tar.gz)', type=['gz'], key='backup_up')
     if upload is not None:
-        tmp = Path(tempfile.mkdtemp(prefix='state-upload-')) / 'upload.tar.gz'
-        tmp.write_bytes(upload.getbuffer())
-        problems = ss.verify(tmp)
-        if problems:
-            st.error('검증 실패: ' + '; '.join(problems[:5]))
-        else:
-            manifest = ss.read_manifest(tmp)
-            st.success(f'검증 통과: 파일 {len(manifest["files"])}개, 만든 시각 {manifest["created"]}, 커밋 {manifest.get("git_commit", "")[:8]}')
-            typed = st.text_input(f"가져오려면 '{PHRASE}'를 입력하세요. 덮어쓸 파일은 restore-backup-시각 폴더로 옮겨 둡니다.", key='backup_phrase')
-            if st.button('가져오기', key='backup_import', disabled=running is None or bool(running) or typed.strip() != PHRASE):
-                try:
-                    result = ss.import_archive(tmp, root)
-                    st.success(f'복원 {result["restored"]}개, 기존 {result["moved_aside"]}개는 {result["aside"] or "(없음)"}에 보관')
-                except SystemExit as exc:
-                    st.error(str(exc))
+        with tempfile.TemporaryDirectory(prefix='state-upload-') as directory:
+            archive = Path(directory) / 'upload.tar.gz'
+            archive.write_bytes(upload.getbuffer())
+            problems = ss.verify(archive)
+            if problems:
+                st.error('검증 실패: ' + '; '.join(problems[:5]))
+            else:
+                manifest = ss.read_manifest(archive)
+                st.success(f'검증 통과: 파일 {len(manifest["files"])}개, 만든 시각 {manifest["created"]}, 커밋 {manifest.get("git_commit", "")[:8]}')
+                typed = st.text_input(f"가져오려면 '{PHRASE}'를 입력하세요. 덮어쓸 파일은 restore-backup-시각 폴더로 옮겨 둡니다.", key='backup_phrase')
+                if st.button('가져오기', key='backup_import', disabled=running is None or bool(running) or typed.strip() != PHRASE):
+                    try:
+                        result = ss.import_archive(archive, root)
+                        st.success(f'복원 {result["restored"]}개, 기존 {result["moved_aside"]}개는 {result["aside"] or "(없음)"}에 보관')
+                    except SystemExit as exc:
+                        st.error(str(exc))
 
     st.subheader('새 계정·새 기기 점검')
     info = ss.check(root)

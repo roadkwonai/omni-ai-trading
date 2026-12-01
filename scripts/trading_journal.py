@@ -44,7 +44,9 @@ from market_context import naver as _naver, num as _num  # one Naver client for 
 import api_calls  # noqa: F401,E402 - counts this process's external API calls (dashboard 'API 연동')
 
 KST = ZoneInfo('Asia/Seoul')
-RUNTIME = Path.home() / '.vibe-trading/nhplug'
+from src.config.paths import get_runtime_root
+
+RUNTIME = get_runtime_root() / 'nhplug'
 ROOT = RUNTIME / 'shared-etf-paper'
 DB = ROOT / 'trading-journal.sqlite3'
 REVIEWS = ROOT / 'reviews'
@@ -98,8 +100,8 @@ def books():
         pass
     try:
         from accounts import load
-        for key, record in load(RUNTIME / 'accounts.json').items():
-            if key.startswith('live'):
+        for key, record in load(RUNTIME / 'accounts.json', include_archived=True).items():
+            if record.get('kind') == 'live':
                 name = str(record.get('label') or key)
                 label = name if name.startswith('실계좌') else f'실계좌 {name}'
                 if record.get('engine') == 'longterm':  # user 2026-11-17: a live account on the long-term engine
@@ -113,7 +115,8 @@ def books():
 
 def performance(rows):
     """The day's (or period's) numbers from journal rows with realized P&L on sells."""
-    sells = [r for r in rows if r['side'] == 'SELL' and r.get('pnl') is not None]
+    all_sells = [r for r in rows if r['side'] == 'SELL']
+    sells = [r for r in all_sells if r.get('pnl') is not None]
     buys = [r for r in rows if r['side'] == 'BUY']
     wins, losses = [r for r in sells if r['pnl'] > 0], [r for r in sells if r['pnl'] < 0]
     bought = sum(r['amount'] for r in buys)
@@ -128,7 +131,8 @@ def performance(rows):
         if running > 0 and (peak is None or running > peak[1]):  # a day that never went positive has no peak
             peak = (r['time'], round(running))
     return {'buys': len(buys), 'sells': len(sells), 'bought_krw': round(bought), 'realized_krw': realized,
-            'return_on_buys_pct': round(realized / bought * 100, 2) if bought else None,
+            'unpriced_sells': len(all_sells) - len(sells),
+            'return_on_buys_pct': round(realized / bought * 100, 2) if bought and len(sells) == len(all_sells) else None,
             'wins': len(wins), 'losses': len(losses), 'win_rate': round(len(wins) / len(sells) * 100) if sells else None,
             'avg_win_pct': round(statistics.mean(r['return_pct'] for r in wins if r.get('return_pct') is not None), 2) if wins else None,
             'avg_loss_pct': round(statistics.mean(r['return_pct'] for r in losses if r.get('return_pct') is not None), 2) if losses else None,

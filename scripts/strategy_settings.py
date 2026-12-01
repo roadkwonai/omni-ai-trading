@@ -273,17 +273,24 @@ def problems(values):
 
 def read_settings(root):
     """(settings, status): status is 'default', 'custom' or 'invalid' (invalid falls back to defaults)."""
+    return read_settings_snapshot(root)[:2]
+
+
+def read_settings_snapshot(root):
+    """Read effective values and saved key names/timestamp from one version of the file."""
     try:
         stored = json.loads((Path(root) / FILE).read_text(encoding='utf-8'))
     except FileNotFoundError:
-        return dict(DEFAULTS), 'default'
+        return dict(DEFAULTS), 'default', frozenset(), None
     except (OSError, ValueError):
-        return dict(DEFAULTS), 'invalid'
+        return dict(DEFAULTS), 'invalid', frozenset(), None
     # a file saved before a setting existed keeps its values; the new setting starts at its default
     values = {key: stored.get(key, DEFAULTS[key]) for key in DEFAULTS} if isinstance(stored, dict) else {}
     if problems(values):
-        return dict(DEFAULTS), 'invalid'
-    return {key: float(value) for key, value in values.items()}, 'custom'
+        return dict(DEFAULTS), 'invalid', frozenset(), None
+    saved_at = stored.get('updated')
+    return ({key: float(value) for key, value in values.items()}, 'custom', frozenset(stored.keys() & DEFAULTS.keys()),
+            saved_at if isinstance(saved_at, str) else None)
 
 
 def write_settings(root, values, who='dashboard'):

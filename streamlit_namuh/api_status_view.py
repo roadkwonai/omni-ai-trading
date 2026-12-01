@@ -38,6 +38,12 @@ STATES = {'정상': 'ok', '주의': 'warn', '지연': 'alert', '실패': 'alert'
 SESSION = ('09:15', '15:00')  # the cadence check runs inside the session, away from the open and close edges
 
 
+def delay_window(day):
+    from session_times import shifted
+
+    return shifted(SESSION[0], day), shifted(SESSION[1], day)
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def credentials():
     """{.env key: set?} — presence only."""
@@ -52,18 +58,18 @@ def credentials():
 
 @st.cache_data(ttl=30, show_spinner=False)
 def load(day_from, day_to):
-    return api_calls.rows(day_from, day_to), api_calls.failures(day_from), api_calls.last_seen()
+    return api_calls.rows(day_from, day_to, strict=True), api_calls.failures(day_from, strict=True), api_calls.last_seen(strict=True)
 
 
 @st.cache_data(ttl=30, show_spinner=False)
 def provider_failures(key, since):
-    return api_calls.failures(since, provider=key)
+    return api_calls.failures(since, provider=key, strict=True)
 
 
 def recent_totals(rows, now, minutes=30):
     """totals() of the slots that started within the last `minutes` (yesterday's late slots count after midnight)."""
     since = now - timedelta(minutes=minutes)
-    picked = [r for r in rows if datetime.fromisoformat(f"{r['day']}T{r['slot']}:00").replace(tzinfo=KST) >= since]
+    picked = [r for r in rows if since <= datetime.fromisoformat(f"{r['day']}T{r['slot']}:00").replace(tzinfo=KST) <= now]
     return totals(pd.DataFrame(picked))
 
 
@@ -81,7 +87,7 @@ def totals(frame, by='provider'):
     return out
 
 
-def state(provider, today, recent, keys, now, active=False):
+def state(provider, today, recent, keys, now, active=False, *, latest_failure=None):
     """(label, reason) from keys, the last 30 minutes, the expected cadence and today's failures. `active`: some API was
     called today with services up, so on a KRX trading day a silent API with an expected cadence is late, not idle."""
     from nh_paper_isolated import is_trading_day  # the runners' KRX holiday table: discord-notify and FRED run on holidays
@@ -91,17 +97,22 @@ def state(provider, today, recent, keys, now, active=False):
     if recent and recent['n'] and (recent['fail'] + recent['bad']) / recent['n'] >= 0.5:
         return '실패', f"최근 30분 {recent['n']}건 중 {recent['fail'] + recent['bad']}건 실패"
     expect, hm = provider.get('expect_min'), now.strftime('%H:%M')
-    if expect and active and SESSION[0] <= hm < SESSION[1] and is_trading_day(now.date()):
+    start, end = delay_window(now.date())
+    if expect and active and start <= hm < end and is_trading_day(now.date()):
         last_ok = today.get('last_ok') if today else None
         if not last_ok:
             return '지연', f'오늘 성공 없음 (장중 {expect}분 주기 예상)'
         late = (now - datetime.fromisoformat(last_ok)).total_seconds() / 60
         if late > max(3 * expect, 5):
             return '지연', f'마지막 성공 {last_ok[11:16]} · {late:,.0f}분 전 (장중 {expect}분 주기 예상)'
-    last_fail = today.get('last_fail') if today else None
-    if last_fail and now - datetime.fromisoformat(last_fail) <= timedelta(hours=1):
-        return '주의', f"마지막 실패 {last_fail[11:16]}"
+    last_fail = latest_failure or (today.get('last_fail') if today else None)
+    if last_fail:
+        stamp = datetime.fromisoformat(last_fail).astimezone(KST)
+        if timedelta(0) <= now - stamp <= timedelta(hours=1):
+            return '주의', f'마지막 실패 {stamp:%m/%d %H:%M} KST'
     if today and today['n']:
+        if not today.get('last_ok') and today['fail'] + today['bad']:
+            return '주의', '오늘 실패 기록이 있고 성공 기록이 없습니다.'
         return '정상', f"오늘 {today['n']:,}건"
     return '호출 없음', '오늘 기록 없음'
 
@@ -112,7 +123,14 @@ def provider_states(calls, keys, now):
     calls = [r for r in calls if r['caller'] not in cat.BY_HAND]  # a one-off script's mistake says nothing about the API
     today_totals = totals(pd.DataFrame([r for r in calls if r['day'] == today]))
     recent = recent_totals(calls, now)
-    return {p['key']: state(p, today_totals.get(p['key']), recent.get(p['key']), keys, now, bool(today_totals)) for p in cat.CATALOG}
+    last_failures = {}
+    cutoff = (now - timedelta(hours=1)).isoformat(timespec='seconds')
+    for row in calls:
+        if (stamp := row.get('last_fail')) and stamp >= cutoff:
+            key = row['provider']
+            last_failures[key] = max(stamp, last_failures.get(key, ''))
+    return {p['key']: state(p, today_totals.get(p['key']), recent.get(p['key']), keys, now, bool(today_totals),
+                            latest_failure=last_failures.get(p['key'])) for p in cat.CATALOG}
 
 
 def alert_lines(states):
@@ -1056,8 +1074,10 @@ def load_audit(now):
     st.markdown('##### 오늘 부하·분산 감사')
     for x in found:
         st.warning(f"{x['detail']}  \n→ {x['advice']}", icon=':material/warning:')
-    if not found:
-        st.success(f'최근 {api_load.WINDOW_MIN}분에 과한 호출, 거절, 지연이 없습니다.' if table else '오늘 호출 기록이 없습니다.', icon=':material/check_circle:')
+    if not found and table:
+        st.success(f'최근 {api_load.WINDOW_MIN}분에 과한 호출, 거절, 지연이 없습니다.', icon=':material/check_circle:')
+    if not found and not table:
+        st.info('오늘 호출 기록이 없어 부하를 판정할 수 없습니다.')
     if past := [v for k, v in known.items() if k not in {x['key'] for x in found}]:
         st.caption('오늘 지나간 문제: ' + ' / '.join(f"{v['first'][11:16]}~{v['last'][11:16]} {v['detail']}" for v in past))
     if not table:
@@ -1113,15 +1133,19 @@ def render(runtime):
         provider_failures.clear()
     day_to = now.strftime('%Y-%m-%d')
     day_from = (now - timedelta(days=PERIODS[period])).strftime('%Y-%m-%d')
-    calls, fails, seen = load(min(day_from, (now - timedelta(days=1)).strftime('%Y-%m-%d')), day_to)  # yesterday too: 30-minute window
+    try:
+        calls, fails, seen = load(min(day_from, (now - timedelta(days=1)).strftime('%Y-%m-%d')), day_to)
+    except (sqlite3.Error, OSError):
+        st.error('API 호출 원장을 읽지 못했습니다. 잠시 뒤 새로고침을 눌러 다시 확인하세요.')
+        return
     frame = pd.DataFrame([r for r in calls if r['day'] >= day_from])
     fails = [f for f in fails if f['time'] >= day_from]
     period_totals, keys = totals(frame), credentials()
-    st.caption(f"확인 {now:%H:%M:%S} · 실행기·수집기·대시보드가 보낸 외부 호출을 10분 단위로 셉니다. 요청·응답 내용, 쿼리 문자열, 키 값은 남기지 않습니다. "
+    st.caption(f"확인 {now:%Y-%m-%d %H:%M:%S} KST · 실행기·수집기·대시보드가 보낸 외부 호출을 10분 단위로 셉니다. 요청·응답 내용, 쿼리 문자열, 키 값은 남기지 않습니다. "
                "기록은 각 서비스가 이 기능이 든 코드로 다시 시작한 뒤부터 쌓입니다.")
     if frame.empty:
-        st.info('아직 호출 기록이 없습니다. 서비스가 새 코드로 다시 시작하면 쌓이기 시작합니다. 아래 표의 상태는 인증 키와 산출물 파일만으로 판단합니다.',
-                icon=':material/info:')
+        st.info(f'선택한 기간({period})의 호출 기록을 확인하지 못했습니다. 마지막 성공·실패는 보관된 기록 전체에서 조회합니다. '
+                '산출물 갱신 시각은 파일 변경 시각입니다.', icon=':material/info:')
 
     states = provider_states(calls, keys, now)
     counts = {label: sum(1 for s, _ in states.values() if s == label) for label in STATES}
@@ -1129,7 +1153,7 @@ def render(runtime):
              'sub': f"정상 {counts['정상']} · 호출 없음 {counts['호출 없음']}"},
             {'label': '실패·지연·주의', 'value': f"{counts['실패']} · {counts['지연']} · {counts['주의']}", 'icon': 'error',
              'tone': 'alert' if counts['실패'] or counts['지연'] else 'warn' if counts['주의'] else 'ok',
-             'sub': '30분 절반 이상 실패 · 장중 주기 3배 무응답 · 1시간 안 실패'},
+             'sub': '30분 실패 비율 · 장중 호출 주기 · 최근 실패와 당일 성공 여부'},
             {'label': f'{period} 호출', 'value': f"{int(frame['n'].sum()):,}건" if not frame.empty else '0건', 'icon': 'swap_vert', 'tone': 'off',
              'sub': f"받은 양 {size(int(frame['bytes'].sum()))}" if not frame.empty else None},
             {'label': f'{period} 실패', 'value': f"{int(frame['fail'].sum() + frame['bad'].sum()):,}건" if not frame.empty else '0건',
@@ -1157,9 +1181,12 @@ def render(runtime):
                      '실패율': st.column_config.ProgressColumn(format='%.1f%%', min_value=0.0, max_value=100.0),
                      '평균 응답(ms)': st.column_config.NumberColumn(format='%,.0f'),
                      '쓰는 화면': st.column_config.TextColumn(width='large')})
-    st.caption('상태: 미사용(선택 키 미설정) · 키 없음(필요한 .env 키 미설정) → 실패(최근 30분 절반 이상 실패) → 지연(장중 09:15~15:00에 예상 주기의 3배, 최소 5분 넘게 성공 없음; '
-               '오늘 아무 API도 호출되지 않은 날은 판단하지 않음) → 주의(1시간 안 실패) → 정상(오늘 호출 있음) → 호출 없음 순으로 판단합니다. '
-               '"호출 없음"은 장 시간 밖이거나 그 API를 쓰는 서비스가 아직 새 코드로 재시작하지 않았다는 뜻일 수 있습니다.')
+    start, end = delay_window(now.date())
+    st.caption('호출·실패 수는 선택 기간 합계입니다. 상태는 오늘 기록과 최근 호출을 바탕으로 표시합니다. '
+               '실패는 최근 30분 기록 중 절반 이상 실패, 주의는 최근 1시간 안 실패했거나 오늘 실패 기록만 있는 경우입니다. '
+               f'지연은 KRX 거래일 {start}~{end}에 장중 호출이 예상되는 API에 표시합니다. 다른 API를 포함해 당일 호출 기록이 있고, '
+               '해당 API의 예상 주기 3배(최소 5분)를 넘겨 성공이 없는 경우입니다. '
+               '오늘 성공 기록이 없는 경우도 포함합니다. 호출 없음은 오늘 확인된 호출 기록이 없는 상태입니다.')
 
     load_audit(now)
     load_news(now)
@@ -1223,16 +1250,21 @@ def render(runtime):
             st.dataframe([{'프로그램': cat.CALLERS.get(r.caller, r.caller), '스크립트': r.caller, '호출': int(r.n), '실패': int(r.fail + r.bad)}
                           for r in g.itertuples()], hide_index=True, width='stretch', alt=f"{p['name']}를 호출한 프로그램")
     with fail_tab:
-        rows = provider_failures(p['key'], day_from)  # its own query: another API's failure storm cannot crowd it out
+        try:
+            rows = provider_failures(p['key'], day_from)  # isolated from other providers' 1,000-row limit
+        except (sqlite3.Error, OSError):
+            rows = None
         if rows:
             st.dataframe([{'시각': f['time'][5:19].replace('T', ' '), '엔드포인트': f['endpoint'], '프로그램': cat.CALLERS.get(f['caller'], f['caller']),
                            '종류': KINDS.get(f['kind'], f['kind']), '상태 코드': f['status'], '내용': f['detail']} for f in rows],
                          hide_index=True, width='stretch', alt=f"{p['name']} 실패 이력")
+        elif rows is None:
+            st.warning('이 API의 실패 이력을 읽지 못했습니다. 새로고침으로 다시 확인하세요.')
         else:
             st.caption(f'{period} 실패 기록이 없습니다.')
     with output_tab:
         st.dataframe(output_rows(p, runtime, now), hide_index=True, width='stretch', alt=f"{p['name']} 산출물 갱신 시각")
-        st.caption('호출 기록이 없어도 산출물 파일이 최근에 바뀌었으면 그 API를 쓰는 작업이 돌았다는 뜻입니다.')
+        st.caption('산출물 갱신 시각은 파일 변경 시각입니다. API 호출 성공은 마지막 성공 시각과 호출 기록에서 확인합니다.')
 
     st.markdown('##### 화면별 데이터 출처')
     usage = pd.DataFrame(cat.screen_map())

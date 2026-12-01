@@ -132,7 +132,9 @@ def rules(items):
 
 def compare(rows, left, right):
     """Two approaches side by side, one aligned row per item (label, left text, right text); stacks on a phone."""
-    cell = lambda cls, text: f'<div class="{cls}">{_inline(text)}</div>'
+    def cell(cls, text):
+        return f'<div class="{cls}">{_inline(text)}</div>'
+
     _html('<div class="gd-cmp" role="table">' + cell('gd-ch gd-k', '항목') + cell('gd-ch gd-a', left) + cell('gd-ch gd-b', right)
           + ''.join(cell('gd-k', k) + cell('gd-a', a) + cell('gd-b', b) for k, a, b in rows) + '</div>')
 
@@ -191,7 +193,7 @@ def workflow(title, lanes, nodes, edges, main=None, phases=()):
     legend = {t: {'label': LEGEND[t]} for t in dict.fromkeys(n['type'] for n in built) if t in LEGEND}
     spec = {'schema_version': 2, 'diagram_type': 'workflow', 'meta': {'title': title, 'output': 'flow.html', 'quality_profile': 'standard',
                                                                        'locale': 'ko-KR', 'animation': 'trace', 'legend': {'entries': legend}},
-            'lanes': [{'id': l[0], 'label': l[1], **({'variant': l[2]} if len(l) > 2 else {})} for l in lanes],
+            'lanes': [{'id': lane[0], 'label': lane[1], **({'variant': lane[2]} if len(lane) > 2 else {})} for lane in lanes],
             'nodes': built, 'edges': [edge(e) for e in edges]}
     if main:
         spec['mainPath'] = list(main)

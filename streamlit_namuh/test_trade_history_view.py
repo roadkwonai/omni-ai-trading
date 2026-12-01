@@ -50,7 +50,7 @@ def test_account_shortcut_and_minute_filter(monkeypatch):
     monkeypatch.setattr(trade_history_data, 'load', lambda _: rows)
     ui = AppTest.from_function(_view).run()
     assert not ui.exception
-    assert ui.segmented_control(key='trade_history_scope').value == '실계좌 1'
+    assert ui.segmented_control(key='trade_history_scope').value == 'live-1'
     assert ui.segmented_control(key='trade_history_view').value == '체결·손익'
     assert ui.radio(key='trade_history_period').value == '오늘'
     assert ' · 2건"' in _buy_card(ui)
@@ -60,6 +60,21 @@ def test_account_shortcut_and_minute_filter(monkeypatch):
     ui.segmented_control(key='trade_history_scope').set_value('전체').run()
     assert not ui.exception
     assert ' · 2건"' in _buy_card(ui)
+
+
+def test_empty_time_filter_explains_how_to_recover_date_only_fills(monkeypatch):
+    import trade_history_data
+
+    fill = {**_fills()[0], 'time_known': False, 'time_basis': '시각 미확인'}
+    monkeypatch.setattr(trade_history_data, 'load', lambda _: (fill,))
+    ui = AppTest.from_function(_view).run()
+    assert ' · 1건"' in _buy_card(ui)
+    ui.checkbox(key='trade_history_intraday').check().run()
+    assert not ui.exception
+    assert any('계좌·기간·구분' in item.value and '시간 지정' in item.value for item in ui.info)
+    assert ' · 0건"' in _buy_card(ui)
+    ui.checkbox(key='trade_history_intraday').uncheck().run()
+    assert ' · 1건"' in _buy_card(ui)
 
 
 def test_new_ledger_keeps_current_results_until_refresh(monkeypatch):
@@ -97,7 +112,7 @@ def _holdings_with_broker_error():
         return {}, {'live-1': '실계좌 1 잔고를 확인하지 못했습니다.'}
 
     st.session_state.setdefault('trade_history_view', '보유주식')
-    st.session_state.setdefault('trade_history_scope', '실계좌 1')
+    st.session_state.setdefault('trade_history_scope', 'live-1')
     def unnecessary_names():
         raise AssertionError('보유주식 조회에서 체결 원장 종목명을 읽지 않아야 합니다.')
 

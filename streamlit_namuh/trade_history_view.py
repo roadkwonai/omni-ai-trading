@@ -1,7 +1,8 @@
 """Account and execution history in the dashboard."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+from pathlib import Path
 from datetime import date, datetime, time, timedelta
 from time import monotonic
 from typing import NamedTuple
@@ -19,12 +20,6 @@ import trade_history_scroll as scroll
 import trade_history_sessions as sessions
 
 KST = ZoneInfo('Asia/Seoul')
-LABELS = dict(zip(data.ACCOUNTS, ('모의', '실계좌 1', '실계좌 2')))
-SCOPES = {
-    '전체': data.ACCOUNTS,
-    **{label: (key,) for key, label in LABELS.items()},
-    '실계좌 합산': data.ACCOUNTS[1:],
-}
 PAGE = 50
 LARGE_QUERY_ROWS = 10_000
 LARGE_PAGE = 500
@@ -70,19 +65,19 @@ def _date_range(today):
     return starts[preset], today
 
 
-def _display_rows(rows, names):
+def _display_rows(rows, names, labels):
     def display(row):
         symbol = str(row['symbol'])
         stamp = row['time'] if row['time_known'] else row['time'][:10]
         name = names.get(symbol) or symbol
         return {**{key: row.get(key) for key in ORDER_FIELDS},
                 'time': stamp.replace('T', ' ').removesuffix('+09:00'),
-                'account': LABELS[row['account']], 'symbol': f'{name} ({symbol})' if name != symbol else symbol}
+                'account': labels.get(row['account'], row['account']), 'symbol': f'{name} ({symbol})' if name != symbol else symbol}
     return [display(row) for row in rows]
 
 
 @st.fragment
-def _ledger(token, names, query_id):
+def _ledger(token, names, query_id, labels):
     try:
         query = data.get_query(token)
     except data.QueryExpired:
@@ -100,7 +95,7 @@ def _ledger(token, names, query_id):
             offset, request_id = requested, requested_id
             st.session_state[CURSOR] = (offset, request_id)
     scroll.render(key=WIDGET, query_id=query_id,
-                  rows=_display_rows(query.page(offset, PAGE if offset == 0 else page_size), names),
+                  rows=_display_rows(query.page(offset, PAGE if offset == 0 else page_size), names, labels),
                   offset=offset, total=total, page_size=page_size, first_page_size=PAGE, request_id=request_id)
 
 
@@ -113,6 +108,9 @@ def _ledger_freshness(runtime, revision, checked_at):
         st.caption('원장의 변경 여부를 확인하지 못했습니다.')
         return
     if changed:
+        if Path(runtime, 'accounts.json').exists():
+            st.session_state['trade_history_data_changed'] = True
+            st.rerun()
         st.info('체결 또는 주문 연결 기록이 변경됐습니다. 새 기록 확인을 누르면 다시 조회합니다.')
 
 
@@ -214,7 +212,7 @@ def _analytics(rows, hourly):
             st.caption('실계좌 실현손익은 주문 순서와 주문별 평균체결가를 사용한 추정치입니다.')
 
 
-def _trades(runtime, keys, start, end, load_names):
+def _trades(runtime, keys, start, end, load_names, labels):
     controls = st.container(horizontal=True, vertical_alignment='bottom')
     day = controls.date_input('거래일 (선택)', value=None, min_value=start, max_value=end,
                               key=f'trade_history_day_{start}_{end}') if start != end else None
@@ -232,7 +230,7 @@ def _trades(runtime, keys, start, end, load_names):
     refresh = controls.button('새 기록 확인', icon=':material/refresh:', key='trade_history_refresh')
     filters = (keys, start, end, from_time, to_time, {'매수': 'BUY', '매도': 'SELL'}.get(kind))
     snapshot = st.session_state.get(SNAPSHOT)
-    if refresh or snapshot is None or snapshot.filters != filters:
+    if refresh or st.session_state.pop('trade_history_data_changed', False) or snapshot is None or snapshot.filters != filters:
         try:
             revision = data.freshness_revision(runtime)
             lease, query = data.acquire_query(runtime, filters)
@@ -255,26 +253,30 @@ def _trades(runtime, keys, start, end, load_names):
             return
     _ledger_freshness(runtime, snapshot.revision, snapshot.checked_at)
     if intraday:
-        st.caption('지정 시간은 각 거래일에 적용됩니다. 시각 미확인 거래는 시간 범위 없이 조회할 수 있습니다.')
+        st.caption('지정 시간(KST)은 각 거래일에 적용됩니다. 시각 미확인 체결을 보려면 시간 지정을 끄세요.')
     _analytics(query, hourly=start == end)
     st.markdown('#### 매수·매도 상세 내역')
-    st.caption('한국시간 · 모의는 원장 기록 시각 · 실계좌는 주문 또는 제출 시각 기준')
+    st.caption('한국시간 · 모의는 실행기의 체결 확인 기록 · 실계좌는 증권사 주문 시각 또는 실행기 제출 기록 · 시각 미확인은 거래일만 표시')
     if len(query):
-        _ledger(snapshot.lease.token, snapshot.names, snapshot.query_id)
+        _ledger(snapshot.lease.token, snapshot.names, snapshot.query_id, labels)
         if start == end:
             st.button('이날 매매일지 열기', on_click=_journal, args=(start,), key='trade_history_to_journal')
     else:
-        st.info('선택한 조건의 로컬 체결 기록이 없습니다.')
+        hint = '계좌·기간·구분을 바꿔 보세요.'
+        if intraday:
+            hint += ' 시각 미확인 체결을 포함하려면 시간 지정을 끄세요.'
+        st.info(f'선택한 조건의 로컬 체결 기록이 없습니다. {hint}')
 
 
-def _realized_overview(runtime, keys, start, end, combine_live):
+def _realized_overview(runtime, keys, start, end, combine_live, labels=None):
+    labels = labels if labels is not None else data.account_labels(runtime, include_archived=True)
     try:
         rows = data.iter_selected(data.load(runtime), keys, start, end)
         by_account = data.summary_by_account(rows)
     except (DatabaseError, OSError, ValueError):
         st.warning('계좌별 실현손익 원장을 읽지 못했습니다.')
         return
-    scopes = [(LABELS[key], (key,)) for key in keys]
+    scopes = [(labels[key], (key,)) for key in keys]
     if combine_live:
         scopes.append(('실계좌 합산', keys))
     values = []
@@ -318,15 +320,28 @@ def _holdings_loader(loader):
 
 
 def render(runtime, load_names, holdings_loader):
+    active = data.account_labels(runtime)
+    chosen_view = st.session_state.get('trade_history_view', '자산·성과')
+    historical = chosen_view != '보유주식' and st.checkbox('연결 해제된 계좌 포함', key='trade_history_archived')
+    labels = data.account_labels(runtime, include_archived=True) if historical else active
+    scopes = {'전체': tuple(labels)}
+    if live := tuple(key for key in labels if key != 'paper-shared'):
+        scopes['실계좌 합산'] = live
+    counts = Counter(labels.values())
+    selection_labels = {key: f'{label} ({key})' if label in scopes or counts[label] > 1 else label
+                        for key, label in labels.items()}
+    scopes.update({key: (key,) for key in labels})
     pending = st.session_state.pop('trade_history_open', None)
     if pending:
         account, _ = pending
-        st.session_state['trade_history_scope'] = LABELS[account]
+        st.session_state['trade_history_scope'] = account if account in labels else '전체'
         st.session_state['trade_history_period'] = '오늘'
         st.session_state['trade_history_view'] = '체결·손익'
         st.session_state['trade_history_side'] = '매수·매도 전체'
         st.session_state['trade_history_intraday'] = False
         release_snapshot()
+    if st.session_state.get('trade_history_scope') not in scopes:
+        st.session_state.pop('trade_history_scope', None)
     today = datetime.now(KST).date()
     st.subheader('매매내역')
     view = st.segmented_control('보기', ['자산·성과', '보유주식', '체결·손익'], default='자산·성과',
@@ -335,7 +350,8 @@ def render(runtime, load_names, holdings_loader):
         release_snapshot()
     loader = None
     with st.container(border=True, horizontal=True, vertical_alignment='bottom'):
-        scope = st.segmented_control('계좌', list(SCOPES), default='전체', required=True, key='trade_history_scope')
+        scope = st.segmented_control('계좌', list(scopes), default='전체', required=True, key='trade_history_scope',
+                                     format_func=lambda key: selection_labels.get(key, key))
         if view == '보유주식':
             loader = _holdings_loader(holdings_loader)
             # Keep date widgets' session state while this view hides them.
@@ -348,12 +364,14 @@ def render(runtime, load_names, holdings_loader):
     if start > end:
         st.warning('종료일을 시작일 이후로 지정하세요.')
         return
-    keys = SCOPES[scope]
+    keys = scopes[scope]
+    if view == '보유주식':
+        keys = tuple(key for key in keys if key in active)
     if view == '체결·손익':
-        _trades(runtime, keys, start, end, load_names)
+        _trades(runtime, keys, start, end, load_names, selection_labels)
     else:
         import trade_history_assets
         combine_live = scope == '실계좌 합산'
         trade_history_assets.render(runtime, keys, start, end, holdings_loader=loader, combine_live=combine_live)
         if view == '자산·성과':
-            _realized_overview(runtime, keys, start, end, combine_live)
+            _realized_overview(runtime, keys, start, end, combine_live, selection_labels)

@@ -53,9 +53,11 @@ class Broker:
         self.cash, self.held, self.avg, self.quote = cash, dict(held), avg, quote
         self.refuse = {}  # code -> LiveOrderBlocked message
         self.sent, self.reads, self.replacements, self.previous, self.waited = [], 0, [], [], []
+        self.snapshot_symbols = []
 
-    def snapshots(self, reader, account, now):
+    def snapshots(self, reader, account, now, *, symbol='default'):
         self.reads += 1
+        self.snapshot_symbols.append(symbol)
         rows = [{'iem_cd': c, 'rsdl_qty': q, 'phs_pr': self.avg, 'now_pr': self.quote[0]} for c, q in self.held.items()]
         cost = sum(q * self.avg for q in self.held.values())  # what the guard's capital check counts (tot_byn_amt)
         return {'history': {}, 'balance': {'Output_0': {'orr_pbl_amt1': self.cash, 'tot_byn_amt': cost}, 'Output_1': rows}}
@@ -64,7 +66,7 @@ class Broker:
         self.reads += 1
         return self.quote
 
-    def execute(self, reader, guard, credentials, op, fields, replacement_of=None, quote_audit=None, previous_quote=None):
+    def execute(self, reader, guard, credentials, op, fields, replacement_of=None, quote_audit=None, previous_quote=None, binding=None):
         self.replacements.append(replacement_of)
         self.previous.append(previous_quote)
         if fields['iem_cd'] not in guard.symbols:  # as LiveOrderGuard.reserve: a guard orders only the symbols it was built with
@@ -80,7 +82,7 @@ def run(root, now, broker, *, execute_orders, dca=None, record=RECORD, plan=PLAN
     state = {'plan': plan, 'story': {'stories': stories or {}}}
     with patch.object(L, 'read_state', side_effect=lambda root, keys: {k: state[k] for k in keys}), \
          patch.object(L, 'load_settings', return_value=settings), \
-         patch('nh_live_broker.collect_snapshots', side_effect=broker.snapshots), patch('live_fills.record'), \
+         patch('nh_live_broker.read_trading_account', side_effect=broker.snapshots), patch('live_fills.record'), \
          patch('nh_live_follow.pending_step', return_value=pending), patch('nh_live_follow.bid_ask', side_effect=broker.bid_ask), \
          patch('nh_live_broker.quote_before_advance', side_effect=lambda reader, code: broker.waited.append(code) or f'old {code}'), \
          patch('nh_guarded_live.execute', side_effect=broker.execute):
@@ -90,6 +92,38 @@ def run(root, now, broker, *, execute_orders, dca=None, record=RECORD, plan=PLAN
 
 def guard(root):
     return LiveOrderGuard(ACCOUNT, root, symbols=set(L.CODE_KEY))
+
+
+def test_cycle_does_not_request_unused_default_symbol_quotes(tmp_path):
+    broker = Broker()
+    run(tmp_path, at(9, 41), broker, execute_orders=False)
+    assert broker.snapshot_symbols == ['default']
+
+
+def test_sends_today_counts_revision_original_once_and_preserves_legacy_counts(tmp_path):
+    from order_revision import register
+
+    g = guard(tmp_path)
+    code = CODE['NDX']
+    with g._db() as db:
+        rows = [
+            ('original-buy', g.scope, '20261118', 'krstockOrderCashBuy', code, 3, 10, 'terminal', 1),
+            ('child-buy', g.scope, '20261118', 'krstockOrderCashBuy', code, 2, 11, 'terminal', 2),
+            ('original-sell', g.scope, '20261118', 'krstockOrderCashSell', code, 3, 12, 'terminal', 0),
+            ('child-sell', g.scope, '20261118', 'krstockOrderCashSell', code, 3, 13, 'terminal', 3),
+            ('ordinary-cancel', g.scope, '20261118', 'krstockOrderCashSell', code, 1, 14, 'terminal', 0),
+        ]
+        db.executemany('INSERT INTO live_intents VALUES (?,?,?,?,?,?,?,?,?)', rows)
+        db.executemany('INSERT INTO sell_cancellations VALUES (?)', [('original-sell',), ('ordinary-cancel',)])
+    assert LL.sends_today(g, DAY, code, 'BUY') == 2
+    assert LL.sends_today(g, DAY, code, 'SELL') == 1
+    with g._db() as db:
+        register(db, 'original-buy', 2, 10000)
+        register(db, 'original-sell', 3, 10000)
+        db.execute("UPDATE order_revisions SET state='attempted',child='child-buy' WHERE original='original-buy'")
+        db.execute("UPDATE order_revisions SET state='attempted',child='child-sell' WHERE original='original-sell'")
+    assert LL.sends_today(g, DAY, code, 'BUY') == 1
+    assert LL.sends_today(g, DAY, code, 'SELL') == 1
 
 
 def own(root, key, qty):

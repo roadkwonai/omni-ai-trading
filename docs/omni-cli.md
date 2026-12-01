@@ -394,6 +394,23 @@ omni plan apply 1a2b3c4d --code ABCD2345 --phrase "실계좌 1 실주문" --json
 - 코드가 어느 계획의 것인지 모르면 `omni plan list`로 봅니다. 코드는 가장 최근에 보낸 것만, 해당 계획에만 쓸 수 있습니다.
 - 쓰지 않을 계획은 `omni plan drop 1a2b3c4d`로 버립니다. 같은 대상의 새 **요청** 계획은 앞 계획을 대신합니다(설정 계획은 아님).
 
+### 실계좌 연결 관리
+
+`omni account list`에서 실계좌의 ID와 상태를 확인합니다. 연결을 해제한 계좌까지 보려면 `--include-disconnected`를 붙입니다. `omni account discover`는 NH에서 연결 가능한 계좌를 읽고 가린 번호를 표시합니다. 계좌번호 전체를 입력하거나 `--reason`에 적지 마세요.
+
+| 하려는 일 | 계획 명령 예시 |
+| --- | --- |
+| 추가·재연결 | `omni account add '123-45-****67' --name '장기투자용' --reason '조회 연결'` |
+| 이름 변경 | `omni account rename live-1 --name '국내주식' --reason '계좌 구분'` |
+| 교체 | `omni account replace live-1 '123-45-****67' --name '새 조회 계좌' --reason '조회 계좌 교체'` |
+| 연결 해제 | `omni account disconnect live-1 --reason '현재 현황에서 제외'` |
+
+1. 계획 응답의 계좌와 변경 내용을 확인합니다. 위의 가린 번호는 예시입니다. 실제 후보는 조회 결과에서 복사해 따옴표로 감싸세요.
+2. `omni plan approve <계획>`으로 승인 코드를 요청합니다. 받은 코드로 `omni plan apply <계획> --code <코드>`를 실행합니다.
+3. 교체·해제는 계획에 표시된 확인 문구를 `--phrase`로 입력합니다. 장중 교체·해제에는 `--during-market`이 필요합니다. 보유와 주문을 NH에서 확인할 수 없으면 변경이 거절됩니다.
+
+CLI와 대시보드는 같은 계좌 목록을 읽습니다. 변경 계획을 만든 뒤 대상 계좌가 바뀌면 계획을 다시 만드세요.
+
 ## 9. AI 질문
 
 | 명령 | 요금 | 쓸 때 |

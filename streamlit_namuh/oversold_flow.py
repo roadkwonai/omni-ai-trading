@@ -107,18 +107,9 @@ def flow_dot(v):
 
 
 def rebound_dot(v):
-    """낙폭과대 반등 (intraday), the second route, checked when 선별 v2 has nothing."""
-    on = bool(v.get('oversold_on'))
-    body = ' '.join([
-        _node('fall', f"종목 저가\\n개별주 −{v['oversold_stock_drop_pct']:g}% · ETF −{v['oversold_etf_drop_pct']:g}%\\n"
-                      f"변동폭 {v['oversold_atr_mult']:g}배 이상", GUARD),
-        _node('calm', f"하락 멈춤\\n{int(v['oversold_calm_min'])}분 저가 유지\\n저가 +{v['oversold_rebound_pct']:g}%"),
-        _node('judge', f"엔진 확인\\nJev BUY ≥ {v['oversold_jev_min']:.2f}", INFO),
-        _node('trade', f"매수 → 매도\\n+{v['oversold_tp_pct']:g}% 또는 낙폭 {v['oversold_recover_pct']:g}% 회복\\n"
-                       f"저가 −{v['oversold_stop_pct']:g}% · {int(v['oversold_hold_days'])}거래일", BUY),
-        'fall -> calm; calm -> judge; judge -> trade;',
-        '' if on else 'fall [label="낙폭과대 반등 꺼짐" color="#64748B" style="rounded,filled,dashed"];'])
-    return _dot(body)
+    from strategy_map import dot
+
+    return dot(rebound_spec(v))
 
 
 def loop_dot(v):
@@ -163,16 +154,26 @@ def flow_spec(v):
 
 
 def rebound_spec(v):
+    from oversold import ATR_RETRY_SECONDS
+
     on = bool(v.get('oversold_on'))
-    return _wf('낙폭과대 반등 (장중)' + ('' if on else ' · 꺼짐'), [('flow', '선별 v2 후보가 없을 때')],
-        [('fall', 'flow', 0, '종목 저가', f"개별주 −{v['oversold_stock_drop_pct']:g}% · ETF −{v['oversold_etf_drop_pct']:g}% · 변동폭 {v['oversold_atr_mult']:g}배",
-          'security'),
-         ('calm', 'flow', 1, '하락 멈춤', f"{int(v['oversold_calm_min'])}분 저가 유지 · 저가 +{v['oversold_rebound_pct']:g}%"),
-         ('judge', 'flow', 2, '엔진 확인', f"Jev BUY ≥ {v['oversold_jev_min']:.2f}", 'cloud'),
-         ('trade', 'flow', 3, '매수 → 매도', f"+{v['oversold_tp_pct']:g}% 또는 낙폭 {v['oversold_recover_pct']:g}% 회복 · 저가 −{v['oversold_stop_pct']:g}% · "
-          f"{int(v['oversold_hold_days'])}거래일")],
-        [('fall', 'calm', None, 'main'), ('calm', 'judge', None, 'main'), ('judge', 'trade', None, 'main')],
-        main=['fall', 'calm', 'judge', 'trade'])
+    required = max(6, int(v['oversold_calm_min']))
+    market_drop = v['oversold_market_drop_pct']
+    market = f"소속 시장 저가 −{market_drop:g}% 이상" if market_drop else '시장 낙폭 조건 꺼짐'
+    emphasis = 'main' if on else 'branch'
+    return _wf('낙폭과대 반등 (장중)' + ('' if on else ' · 꺼짐'),
+        [('flow', '선별 v2 후보가 없고 일반 진입 가능할 때'), ('details', '자료 예외')],
+        [('fall', 'flow', 0, '종목 저가·ATR' if on else '낙폭과대 반등 꺼짐', f"개별주 −{v['oversold_stock_drop_pct']:g}% · ETF −{v['oversold_etf_drop_pct']:g}% · ATR {v['oversold_atr_mult']:g}배", 'security'),
+         ('calm', 'flow', 1, '하락 멈춤', f"완료 분봉 {required}개 이상 · 저가 유지·반등"),
+         ('market', 'flow', 2, '시장 관문', market, 'security'),
+         ('judge', 'flow', 3, '엔진 확인', f"Jev BUY ≥ {v['oversold_jev_min']:.2f}", 'cloud'),
+         ('trade', 'flow', 4, '보호 매수·청산', f"+{v['oversold_tp_pct']:g}% 또는 낙폭 {v['oversold_recover_pct']:g}% 회복 · {int(v['oversold_hold_days'])}거래일"),
+         ('atr', 'details', 0, 'ATR 미확인', f"종류별 낙폭 기준 · {ATR_RETRY_SECONDS // 60}분 뒤 재시도"),
+         ('wait', 'details', 2, '자료 부족·관문 미충족', '보류 사유 기록')],
+        [('fall', 'calm', None, emphasis), ('fall', 'atr', '조회 실패', 'branch'),
+         ('calm', 'market', None, emphasis), ('calm', 'wait', '완료 봉 부족', 'error'),
+         ('market', 'judge', None, emphasis), ('market', 'wait', '미충족·미확인', 'error'),
+         ('judge', 'trade', None, emphasis)], main=['fall', 'calm', 'market', 'judge', 'trade'] if on else None)
 
 
 def loop_spec(v):

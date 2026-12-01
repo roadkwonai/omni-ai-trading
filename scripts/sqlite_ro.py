@@ -30,13 +30,14 @@ def day_rows(path, day):
     """(rows whose own "time" falls on `day` (YYYY-MM-DD), lines of that day that did not parse); (None, 0) when the file
     cannot be read. A line that only mentions the day (a daily bar, a news date) is not that day's row."""
     rows, bad = [], 0
+    marker = f'"{day}T'.encode('utf-8')
     try:
-        with Path(path).open(encoding='utf-8') as stream:
+        with Path(path).open('rb') as stream:
             for line in stream:
-                if f'"{day}T' not in line:
+                if marker not in line:
                     continue
                 try:
-                    row = json.loads(line)
+                    row = json.loads(line.decode('utf-8'))
                 except ValueError:
                     bad += 1
                     continue

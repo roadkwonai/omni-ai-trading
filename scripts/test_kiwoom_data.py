@@ -3,6 +3,7 @@ from datetime import date, datetime
 from unittest.mock import patch
 
 import kiwoom_data as k
+import pytest
 
 KST = k.KST
 
@@ -87,7 +88,6 @@ class CallTests(unittest.TestCase):
 
 
 def test_krx_minute_rows_take_the_place_of_nhs_bars(monkeypatch):
-    """NH stamps a 1-minute bar with the minute it ends, Kiwoom with the minute it starts (11-24 10:31~10:38, 6 codes)."""
     from datetime import datetime
     import kiwoom_data as k
     row = lambda t, close, vol='100': {'cntr_tm': t, 'open_pric': '+1000', 'high_pric': '+1010', 'low_pric': '-990',  # noqa: E731
@@ -95,7 +95,8 @@ def test_krx_minute_rows_take_the_place_of_nhs_bars(monkeypatch):
     raw = [row('20261124103800', '-995'), row('20261124103700', '+1005'), row('20261124085500', '+1'), row('20261124090000', '0'),
            row('20261123200000', '+900'), row('20261123153000', '+900'), row('20261123151900', '+901')]
     asked = []
-    monkeypatch.setattr(k, 'call', lambda *a, **kw: asked.append(a) or raw)
+    page = {'stk_cd': '005930', 'stk_min_pole_chart_qry': raw}
+    monkeypatch.setattr(k, 'call', lambda *a, **kw: asked.append(a) or page)
     now = datetime(2026, 11, 24, 10, 38, 41, tzinfo=k.KST)
     today = k.krx_minute_rows('005930', now=now)
     assert asked[0][1]['stk_cd'] == '005930'  # the KRX code: `_AL` and Toss mix NXT volume in
@@ -105,5 +106,9 @@ def test_krx_minute_rows_take_the_place_of_nhs_bars(monkeypatch):
                       'stck_prpr': '1005', 'vol': '100'}]
     prior = k.krx_minute_rows('005930', prior=True, now=now)
     assert prior[:2] == today and [(r['bsop_date'], r['bsop_time']) for r in prior[2:]] == [('20261123', '153000'), ('20261123', '152000')]
+    del page['stk_cd']
+    with pytest.raises(k.KiwoomError, match='symbol'):
+        k.krx_minute_rows('005930', now=now)
+    page['stk_cd'] = '005930'
     raw[:] = [row(f'2026112409{m:02d}00', '+1000') for m in range(60)]
     assert len(k.krx_minute_rows('005930', now=now)) == 30 and k.krx_minute_rows('005930', now=now)[0]['bsop_time'] == '100000'

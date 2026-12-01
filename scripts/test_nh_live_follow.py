@@ -1600,6 +1600,10 @@ def test_an_unfilled_sell_is_cancelled_after_ten_seconds_and_a_buy_after_sixty(t
             db.execute('INSERT INTO live_intents VALUES (?,?,?,?,?,?,?,?,?)', ('o', guard.scope, '20261106', operation, '005930', 1, 42, 'acknowledged', 0))
             db.execute('INSERT INTO observed_pending VALUES (?,?)', ('o', time.time() - age))
         snap = snapshots()
+        snap['history'] = {'_day': '20261106', '_account': A, '_pagination_complete': True,
+                           'rsp_cd': '00166', 'rsp_msg': '조회가 완료되었습니다.',
+                           'Output_0': [{'itg_orr_no': 42, 'iem_cd': '005930', 'orr_qty': 1,
+                                         'tot_cns_qty': 0, 'ny_cns_qty': 1, 'can_qty': 0}]}
         with patch('nh_guarded_live.execute', return_value='cancel') as send, patch('src.live.halt.halt_flag_set', return_value=False), \
                 patch.object(guard, 'reconcile', side_effect=LiveOrderBlocked('open')):
             result = f.pending_step(None, guard, {}, A, snap, {}, True, f.SELL_CANCEL_SECONDS)

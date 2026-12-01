@@ -60,10 +60,34 @@ def test_renders_empty_and_with_records(tmp_path, monkeypatch):
     assert any('조정 국면' in m.value for m in at.info)
     text = ' '.join(m.value for m in at.markdown)
     assert '100,000,000원' in text and '99,000,000원' in text and '99,500,000원' in text  # each book's NAV card
-    assert '-1.00%' in text and '+1.01%p' in text  # base against 1억, actual against base
+    assert '-1.00%' in text and '+1.01%' in text and '+1.01%p' not in text
     assert '**계획(주문 없음)**' in text and '**스토리**' in text and '**국면**' in text  # the latest decisions by kind
     nav = next(df.value for df in at.dataframe if '실제(가상 계좌)' in df.value.columns)
     assert nav.loc['2026-11-18', '기본 비교 전략(기준 비중+달리오)'] == 99_000_000
+
+
+def test_old_longterm_plan_preserves_its_date_and_unknown_indicators(tmp_path, monkeypatch):
+    import vibe_longterm as L
+    import vibe_longterm_view as V
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 19, 8, 20, tzinfo=L.KST).astimezone(tz or L.KST)
+
+    monkeypatch.setattr(V, 'datetime', Clock)
+    seed(tmp_path)
+    with L.connect(tmp_path) as db:
+        plan = L.get_state(db)['plan']
+        plan['indicators'].pop('vix')
+        L.put_state(db, plan=plan)
+
+    page = open_tab(tmp_path, '개요')
+    assert not page.exception
+    sentence = next(item.value for item in page.info if '2026-11-18' in item.value)
+    assert '최근 판단 기록' in sentence and '해당 날짜 계획' in sentence
+    assert '오늘 계획' not in sentence and 'VIX 미확인' in sentence
+    assert '세금 제외' in next(item.value for item in page.markdown if '순자산 비교' in item.value)
 
 
 def test_execute_switch_needs_the_phrase_and_records_history(tmp_path, monkeypatch):
@@ -99,7 +123,6 @@ def test_coming_back_to_auto_asks_for_the_phrase_again(tmp_path, monkeypatch):
 
 def chart_page(root):
     import vibe_longterm_view as V
-    calls = []
     V.daily_bars = lambda code: [{'time': 1_700_000_000 + i * 86_400, 'open': 100 + i, 'high': 101 + i, 'low': 99 + i, 'close': 100 + i,
                                   'volume': 1} for i in range(300)]
     def chart(bars, markers, basis, **kw):
@@ -236,6 +259,24 @@ def test_kpis_and_nav_do_not_count_contributions_as_profit(tmp_path, monkeypatch
     assert '적립 누계' in text and '1,000,000원' in text
     nav_table = next(t for t in tables(at) if '실제(가상 계좌)' in t.columns)
     assert not any('contributed' in str(c) for c in nav_table.columns)
+
+
+def test_longterm_overview_keeps_each_nav_and_weight_basis_visible(tmp_path):
+    import vibe_longterm as L
+
+    seed(tmp_path)
+    with L.connect(tmp_path) as db:
+        db.executemany('INSERT INTO nav VALUES (?,?,?)', [
+            ('2026-11-19', 'actual', 101_000_000),
+            ('2026-11-19', L.CONTRIBUTED, 1_000_000),
+        ])
+    at = open_tab(tmp_path, '개요')
+    assert not at.exception
+    text = cards_text(at)
+    assert '2026-11-19 마감 · +0.00%' in text
+    assert '2026-11-18 마감 · -1.00%' in text
+    assert '기본 비교 전략 대비 순자산' not in text
+    assert any('계획일 2026-11-18' in item.value and '계획에 기록된 보유 비중' in item.value for item in at.caption)
 
 
 def test_engine_switched_off_shows_in_the_status_line(tmp_path, monkeypatch):

@@ -37,8 +37,8 @@ class StrategyViewTests(unittest.TestCase):
         # 11-18 review: with ipo_slot_on/strength_slot_on saved the cards still said "Jev가 대기할 때" / "후보가 없을 때"
         rules = {**DEFAULTS, 'ipo_slot_on': 1, 'strength_slot_on': 1, 'ipo_max_positions': 2, 'ipo_daily_max': 3, 'ipo_time_stop_min': 45}
         cards = {title.split(' · ')[1]: dict(items) for title, items, *_ in v.route_cards(rules)}
-        self.assertIn('Jev 판단보다 먼저', cards['신규주']['언제'])
-        self.assertIn('Jev 판단보다 먼저', cards['관심종목 강도']['언제'])
+        self.assertIn('유효한 Jev 후보가 있으면 슬롯 우선 검토', cards['신규주']['언제'])
+        self.assertIn('유효한 Jev 후보가 있으면 슬롯 우선 검토', cards['관심종목 강도']['언제'])
         self.assertIn('동시 2종목 · 하루 3종목', cards['신규주']['크기'])
         self.assertIn('45분', cards['신규주']['청산'])
         off = {title.split(' · ')[1]: dict(items) for title, items, *_ in v.route_cards(
@@ -57,3 +57,55 @@ class StrategyViewTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_strategy_settings_report_preserves_recorded_zero_and_marks_fallback():
+    import strategy_view
+    rows = strategy_view.applied_rows({'early_pullback_on': 1, 'swing_max_days': 5}, 'invalid',
+        {'time': '2026-12-01T09:00:00+09:00', 'settings': {'early_pullback_on': 0}})
+    by_name = {row['항목']: row for row in rows}
+    assert by_name['조기 후보 첫 눌림']['설정 읽기'] == '설정 읽기 실패 · 기본값'
+    assert by_name['조기 후보 첫 눌림']['마지막 적용값'] == '꺼짐'
+    assert by_name['스윙 최대 보유일']['마지막 적용값'] == '미확인'
+
+
+def test_nonfinite_applied_value_and_legacy_missing_key_are_shown_safely():
+    rows = v.applied_rows({'entry_cutoff_hhmm': 1430, 'early_pullback_on': 0}, 'custom',
+                         {'time': '2026-12-01T09:00:00+09:00', 'settings': {'entry_cutoff_hhmm': float('nan')}},
+                         stored_keys={'entry_cutoff_hhmm'})
+    by_name = {row['항목']: row for row in rows}
+    assert by_name['일반 신규 매수 마감']['마지막 적용값'] == '미확인'
+    assert by_name['일반 신규 매수 마감']['적용 기록 시각'] == '미확인'
+    assert by_name['조기 후보 첫 눌림']['설정 읽기'] == '기본값'
+
+
+def test_applied_rows_require_mapping_and_timezone_aware_record_time():
+    for event in (
+        {'time': '2026-12-01T09:00:00+09:00', 'settings': [4]},
+        {'time': '2026-12-01T09:00:00', 'settings': {'swing_max_days': 4}},
+    ):
+        row = v.applied_rows({'swing_max_days': 5}, 'custom', event)[0]
+        assert row['마지막 적용값'] == '미확인'
+        assert row['적용 기록 시각'] == '미확인'
+
+
+def test_jev_route_card_differentiates_disabled_and_unverified():
+    from strategy_settings import DEFAULTS
+
+    def mode_flag(modes):
+        return next(card[-1] for card in v.route_cards(DEFAULTS, modes=modes) if card[0] == '1 · Jev 판단')
+
+    assert mode_flag({'jev': True}) is True
+    assert mode_flag({'jev': False}) is False
+    assert mode_flag(None) is None
+
+
+def test_new_saved_settings_do_not_inherit_older_application_claim():
+    rows = v.applied_rows(
+        DEFAULTS, 'custom',
+        {'time': '2026-12-01T09:01:00+09:00', 'settings': {'entry_confidence': DEFAULTS['entry_confidence']}},
+        {'entry_confidence'}, keys=('entry_confidence',), saved_at='2026-12-01T09:02:00+09:00',
+    )
+    assert rows[0]['설정 읽기'] == '사용자 저장값'
+    assert rows[0]['마지막 적용값'] == f"{DEFAULTS['entry_confidence']:g}"
+    assert rows[0]['현재 설정 적용'] == '미확인'

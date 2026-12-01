@@ -13,7 +13,7 @@ class RenderTest(unittest.TestCase):
             self.assertNotIn('/Users/', text)
             self.assertEqual(plist['WorkingDirectory'], '/r')
             self.assertTrue(plist['StandardOutPath'].startswith('/h/.vibe-trading/nhplug/'))
-            self.assertFalse(plist['KeepAlive'])
+            self.assertEqual(plist['KeepAlive'], name == 'live-account-sync')
 
     def test_schedules(self):
         self.assertNotIn('StartCalendarInterval', L.render('shared-etf-paper'))

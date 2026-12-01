@@ -302,7 +302,7 @@ def install():
         urllib.request.OpenerDirector.open = open_
 
 
-def _read(sql, args=()):
+def _read(sql, args=(), *, strict=False):
     """Rows as dicts; [] while the log is missing or has no tables yet (a reader never creates it)."""
     if not DB.exists():
         return []
@@ -312,23 +312,25 @@ def _read(sql, args=()):
             db.row_factory = sqlite3.Row
             return [dict(r) for r in db.execute(sql, args)]
     except sqlite3.Error:
+        if strict:
+            raise
         return []
 
 
-def rows(day_from, day_to=None):
+def rows(day_from, day_to=None, *, strict=False):
     """Slot rows between two days (inclusive, 'YYYY-MM-DD') as dicts; [] when the log does not exist yet."""
-    return _read('SELECT * FROM calls WHERE day BETWEEN ? AND ? ORDER BY day, slot', (day_from, day_to or day_from))
+    return _read('SELECT * FROM calls WHERE day BETWEEN ? AND ? ORDER BY day, slot', (day_from, day_to or day_from), strict=strict)
 
 
-def failures(since, limit=1000, provider=None):
+def failures(since, limit=1000, provider=None, *, strict=False):
     """Newest failures since an ISO time or day, of one provider or all."""
     return _read('SELECT * FROM failures WHERE time >= ? AND (? IS NULL OR provider = ?) ORDER BY time DESC LIMIT ?',
-                 (since, provider, provider, limit))
+                 (since, provider, provider, limit), strict=strict)
 
 
-def last_seen():
+def last_seen(*, strict=False):
     """provider -> (last ok, last failure) over the whole kept log."""
     return {r['provider']: (r['ok'], r['bad']) for r in
-            _read('SELECT provider, max(last_ok) AS ok, max(last_fail) AS bad FROM calls GROUP BY provider')}
+            _read('SELECT provider, max(last_ok) AS ok, max(last_fail) AS bad FROM calls GROUP BY provider', strict=strict)}
 
 install()

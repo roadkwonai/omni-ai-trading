@@ -113,7 +113,8 @@ flowchart TD
 
 | 장치 | 파일 | 효과 |
 | --- | --- | --- |
-| 실행기 STOP | `~/.vibe-trading/nhplug/shared-etf-paper/STOP` (NXT는 `nxt-virtual/STOP`) | 실행기가 미확인 주문을 대조한 뒤 스스로 끝남. 다시 쓰려면 파일 삭제 |
+| 공유 모의 실행기 STOP | 운영 → 운영 상태 → **공유 ETF 실행 중단 요청** (`~/.vibe-trading/nhplug/shared-etf-paper/STOP`) | 미확인 주문 대조를 시도한 뒤 실행기가 종료됩니다. 실행기가 종료되면 보유 손절·익절 감시도 멈춥니다 |
+| NXT 가상 실행기 STOP | `~/.vibe-trading/nhplug/nxt-virtual/STOP` | NXT 가상 실행기를 중단합니다 |
 | 모의 매수 정지 | `~/.vibe-trading/nhplug/PAPER_HALT` | 공유 모의계좌 매수를 가드가 거부 |
 | 실계좌 HALT | `~/.vibe-trading/live/HALT`(전역) · `~/.vibe-trading/live/nhplug/HALT`(NH) | 실계좌 주문 경로 전체 차단. 파일 내용과 상관없이 있으면 켜짐 |
 | 실계좌 신규 매수 중단 | `~/.vibe-trading/nhplug/LIVE_BUY_PAUSED` (실계좌 → 자동매매 제어) | 모든 실계좌 실행기의 매수만 멈춤. 매도·손절 계속 |

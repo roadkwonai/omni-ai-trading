@@ -16,6 +16,152 @@ import app
 from streamlit.testing.v1 import AppTest
 
 
+def test_pending_order_view_shows_broker_remainder_and_limit_amount():
+    page = AppTest.from_string("""
+from datetime import datetime
+from app import KST, broker_orders, pending_orders_view
+
+now = datetime(2026, 12, 1, 11, 0, tzinfo=KST)
+orders = broker_orders({'Output_0': [
+    {'iem_cd': '005930', 'iem_nm': '삼성전자', 'sby_dit_cd_nm': '매수',
+     'orr_qty': 3, 'tot_cns_qty': 1, 'ny_cns_qty': 2, 'orr_pr': 122900, 'cns_avg_uit_pr': 122800},
+    {'iem_cd': '009150', 'iem_nm': '삼성전기', 'sby_dit_cd_nm': '매수',
+     'orr_qty': 1, 'ny_cns_qty': 0, 'can_qty': 1, 'orr_pr': 800000},
+    {'iem_cd': '000660', 'sby_dit_cd_nm': '매도',
+     'orr_qty': 1, 'ny_cns_qty': 1, 'orr_pr': 0},
+]})
+pending_orders_view({'orders': orders, 'orders_confirmed_at': now}, now)
+""").run()
+    assert not page.exception
+    assert '체결 대기 주문 2건' in [item.value for item in page.markdown]
+    assert page.dataframe[0].value.to_dict('records') == [
+        {'종목': '삼성전자 (005930)', '구분': '매수', '미체결 수량': '2주',
+         '주문가': '122,900원', '대기 금액': '245,800원'},
+        {'종목': '000660', '구분': '매도', '미체결 수량': '1주',
+         '주문가': '확인 불가', '대기 금액': '확인 불가'},
+    ]
+
+
+def test_pending_order_view_distinguishes_empty_unavailable_and_stale():
+    page = AppTest.from_string("""
+from datetime import datetime, timedelta
+from app import KST, broker_orders, pending_orders_view
+
+now = datetime(2026, 12, 1, 11, 0, tzinfo=KST)
+orders = broker_orders({'Output_0': [
+    {'iem_cd': '005930', 'sby_dit_cd_nm': '매수', 'ny_cns_qty': 1, 'orr_pr': 122900}
+]})
+pending_orders_view({'orders': None, 'balance_confirmed_at': now}, now)
+pending_orders_view({'orders': [], 'confirmed_at': now}, now)
+pending_orders_view({'orders': orders, 'orders_confirmed_at': now - timedelta(minutes=3),
+                     'balance_confirmed_at': now}, now)
+pending_orders_view({'orders': orders, 'orders_confirmed_at': now - timedelta(days=1)}, now)
+""").run()
+    assert not page.exception
+    assert len(page.dataframe) == 1
+    assert page.dataframe[0].value.iloc[0]['대기 금액'] == '122,900원'
+    messages = [item.value for kind in ('caption', 'info', 'warning') for item in getattr(page, kind)]
+    assert any('체결 대기 주문' in value and '없' in value for value in messages)
+    assert any('주문' in value and ('확인하지 못' in value or '확인 불가' in value) for value in messages)
+    assert any('마지막' in value and '10:57' in value for value in messages)
+
+
+def test_pending_order_view_reports_unknown_quantities_even_with_valid_orders():
+    page = AppTest.from_string("""
+from datetime import datetime
+from app import KST, broker_orders, pending_orders_view
+
+now = datetime(2026, 12, 1, 11, 0, tzinfo=KST)
+orders = broker_orders({'Output_0': [
+    {'iem_cd': '005930', 'ny_cns_qty': None},
+    {'iem_cd': '009150', 'ny_cns_qty': 1, 'orr_pr': 122900},
+]})
+pending_orders_view({'orders': orders, 'time': now}, now)
+pending_orders_view({'orders': orders[:1], 'time': now}, now)
+""").run()
+    assert not page.exception
+    assert len(page.dataframe) == 1
+    assert page.dataframe[0].value['종목'].tolist() == ['009150']
+    assert sum('미체결 수량 확인 불가' in warning.value for warning in page.warning) == 2
+    assert all('체결 대기 주문이 없습니다' not in caption.value for caption in page.caption)
+
+
+def test_pending_order_view_excludes_previous_day_request_completed_after_midnight():
+    page = AppTest.from_string("""
+from datetime import datetime, timedelta
+from app import KST, broker_orders, pending_orders_view
+
+now = datetime(2026, 12, 1, 0, 0, 1, tzinfo=KST)
+orders = broker_orders({'Output_0': [{'iem_cd': '005930', 'ny_cns_qty': 1, 'orr_pr': 122900}]})
+pending_orders_view({'orders': orders, 'time': now - timedelta(seconds=2), 'orders_confirmed_at': now}, now)
+""").run()
+    assert not page.exception
+    assert not page.dataframe
+    assert any('체결 대기 주문 확인 불가' in caption.value for caption in page.caption)
+
+
+def test_pending_order_cancel_requires_confirmation_and_only_queues(tmp_path):
+    from manual_order_cancel import requested
+    from nh_paper_isolated import account_hash, connect_journal
+
+    account, day, intent = '12345678901', '20261201', 'a' * 32
+    with connect_journal(tmp_path / 'orders.sqlite3', account_hash(account)) as db:
+        db.execute('INSERT INTO intents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                   (intent, day, '005930', 'BUY', 3, 122900, 'acknowledged', 1234, 0))
+    page = AppTest.from_string(f"""
+from datetime import datetime
+from pathlib import Path
+from app import KST, broker_orders, pending_orders_view
+
+now = datetime(2026, 12, 1, 11, 0, tzinfo=KST)
+orders = broker_orders({{'Output_0': [
+    {{'iem_cd': '005930', 'sby_dit_cd_nm': '매수', 'ny_cns_qty': 2, 'orr_pr': 122900, 'itg_orr_no': 1234}},
+    {{'iem_cd': '009150', 'sby_dit_cd_nm': '매수', 'ny_cns_qty': 1, 'orr_pr': 900000, 'itg_orr_no': 5678}},
+]}})
+pending_orders_view({{'orders': orders, 'orders_confirmed_at': now}}, now,
+                    cancel_account=(Path({str(tmp_path)!r}), 'paper', {account!r}))
+""").run()
+    assert not page.exception
+    assert not requested(tmp_path, intent, day, '005930', 1234)
+    assert len(page.button) == 1
+    page.button[0].click().run()
+    assert not page.exception
+    assert requested(tmp_path, intent, day, '005930', 1234)
+    assert any('취소 요청을 저장했습니다' in item.value for item in page.success)
+    assert '체결 대기 주문 2건' in [item.value for item in page.markdown]
+
+
+def test_pending_order_revision_queues_exact_confirmed_price_and_quantity(tmp_path):
+    from manual_order_cancel import revision
+    from nh_paper_isolated import account_hash, connect_journal
+
+    account, day, intent = '12345678901', '20261201', 'a' * 32
+    with connect_journal(tmp_path / 'orders.sqlite3', account_hash(account)) as db:
+        db.execute('INSERT INTO intents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                   (intent, day, '005930', 'BUY', 3, 122900, 'acknowledged', 1234, 0))
+    page = AppTest.from_string(f"""
+from datetime import datetime
+from pathlib import Path
+from app import KST, broker_orders, pending_orders_view
+
+now = datetime(2026, 12, 1, 11, 0, tzinfo=KST)
+orders = broker_orders({{'Output_0': [
+    {{'iem_cd': '005930', 'sby_dit_cd_nm': '매수', 'ny_cns_qty': 2, 'orr_pr': 122900, 'itg_orr_no': 1234}},
+]}})
+pending_orders_view({{'orders': orders, 'orders_confirmed_at': now}}, now,
+                    cancel_account=(Path({str(tmp_path)!r}), 'paper', {account!r}))
+""").run()
+    assert not page.exception
+    assert revision(tmp_path, intent, day, '005930', 1234) is None
+    page.radio(key=f'pending_action_{intent}').set_value('가격·수량 정정').run()
+    page.number_input(key=f'revision_qty_{intent}').set_value(1)
+    page.number_input(key=f'revision_price_{intent}').set_value(122800).run()
+    page.button(key=f'revise_pending_{intent}').click().run()
+    assert not page.exception
+    assert revision(tmp_path, intent, day, '005930', 1234) == (1, 122800)
+    assert any('정정 요청을 저장했습니다' in item.value for item in page.success)
+
+
 class SettingsSummaryTests(unittest.TestCase):
     def test_split_policy_summary_uses_recorded_runner_version(self):
         old = {'event': 'strategy_settings', 'settings': {'add_step_pct': 0.7}}
@@ -62,7 +208,8 @@ class HoldingStopDisplayTests(unittest.TestCase):
                 'breadth': {'상승': 1, '하락': 1}, 'reused_from': '2026-11-13T15:00:00+09:00'}}}
             (shared / 'market-context.json').write_text(json.dumps(view, ensure_ascii=False))
             (vibe / 'oversold-plans.json').write_text(json.dumps({'114800': {'stop_price': 1190, 'target_price': 1300}}))
-            choose = lambda root, engine: shared if engine == 'jev' else vibe
+            def choose(root, engine):
+                return shared if engine == 'jev' else vibe
             with patch.object(app, 'get_runtime_root', return_value=Path(d)), \
                  patch('engine_roles.ledger_root', side_effect=choose), \
                  patch('nh_live_follow.ordinary_positions', return_value={'114800': True}):
@@ -303,6 +450,40 @@ def test_orders_and_virtual_trades_show_amounts_rates_and_side_colors():
     assert list(virtual['시각']) == ['10:20', '09:42']  # the latest virtual trade first
 
 
+def test_broker_order_table_distinguishes_order_submission_and_unconfirmed_times():
+    def render():
+        from datetime import datetime, timezone
+
+        from app import orders_view
+
+        orders_view({'orders_confirmed_at': datetime(2026, 11, 17, 1, 5, tzinfo=timezone.utc), 'orders': [
+            {'주문번호': 1, '구분': '매수', '주문 시각': '09:30:01'},
+            {'주문번호': 2, '구분': '매수', '주문 시각': '09:35:02', '시각 기준': '제출 기록'},
+            {'주문번호': 3, '구분': '매도', '주문 시각': '000000'},
+            {'주문번호': 4, '구분': '매도', '주문 시각': '259999'},
+        ]})
+
+    ui = AppTest.from_function(render).run()
+    assert not ui.exception
+    assert any('증권사 주문 확인 2026-11-17 10:05:00 KST' in caption.value for caption in ui.caption)
+    table = ui.dataframe[0].value
+    assert list(zip(table['시각'], table['시각 기준'])) == [
+        ('09:35:02', '제출 기록'), ('09:30:01', '주문 시각'), ('—', '시각 미확인'), ('—', '시각 미확인')]
+
+
+def test_order_summary_distinguishes_unpriced_sale_from_no_sale():
+    def render():
+        from app import orders_view
+
+        orders_view({'orders': [{'구분': '매도', '체결수량': 1, '평균체결가': 1000}]}, {}, '2026-11-17')
+
+    ui = AppTest.from_function(render).run()
+    assert not ui.exception
+    cards = ' '.join(item.value for item in ui.markdown)
+    assert '오늘 실현손익: 미확인' in cards
+    assert '오늘 매도 없음' not in cards
+
+
 def test_sell_results_without_books_use_the_days_running_average():
     filled = [{'종목코드': 'A', '구분': '현금매수', '체결수량': 10, '평균체결가': 1000, '주문번호': 1},
               {'종목코드': 'A', '구분': '현금매수', '체결수량': 10, '평균체결가': 1100, '주문번호': 2},
@@ -382,6 +563,10 @@ def test_inverse_buy_pause_is_visible_and_only_blocks_inverse_buys(tmp_path, mon
 def test_live_buy_amount_request_keeps_legacy_quantity_and_submission_day(tmp_path):
     from nh_live_follow import manual_buy_requests
 
+    import accounts
+    linked = [{'acct_no': '00000000001', 'acct_type': '01'}]
+    accounts.register_live(linked, accounts.digest(linked[0]['acct_no']), '수동 요청 테스트', tmp_path / 'accounts.json')
+
     app.request_live_buy(tmp_path, 'live-1', '005930', 2)
     app.request_live_buy(tmp_path, 'live-1', '090710', {'amount_krw': 50_000})
     assert manual_buy_requests(tmp_path, 'live-1') == {
@@ -441,6 +626,10 @@ def test_live_sell_amount_and_full_exit_submit_distinct_requests():
 def test_live_sell_amount_request_coexists_with_quantity_and_full_exit(tmp_path):
     from nh_live_follow import exit_requests
 
+    import accounts
+    linked = [{'acct_no': '00000000001', 'acct_type': '01'}]
+    accounts.register_live(linked, accounts.digest(linked[0]['acct_no']), '수동 요청 테스트', tmp_path / 'accounts.json')
+
     app.request_live_exit(tmp_path, 'live-1', ['005930'], 2)
     app.request_live_exit(tmp_path, 'live-1', ['108490'])
     app.request_live_exit(tmp_path, 'live-1', ['090710'], {'amount_krw': 50_000})
@@ -481,7 +670,7 @@ def test_scale_settings_widgets_save_through_strategy_store():
     from contextlib import ExitStack
     with tempfile.TemporaryDirectory() as d, ExitStack() as stack:
         stack.enter_context(patch.object(app, 'get_runtime_root', return_value=Path(d)))
-        stack.enter_context(patch.object(app, 'strategy_settings', return_value=(dict(app.STRATEGY_DEFAULTS), 'default')))
+        stack.enter_context(patch.object(app, 'read_settings_snapshot', return_value=(dict(app.STRATEGY_DEFAULTS), 'default', frozenset(), None)))
         for name in ('strength_presets', 'oversold_presets', 'oversold_universe_editor', 'ipo_presets', 'volume_presets'):
             stack.enter_context(patch.object(app, name))
         save = stack.enter_context(patch.object(app, 'write_settings'))
@@ -506,7 +695,7 @@ def test_strategy_save_preserves_trial_and_other_settings(trial_value):
     with tempfile.TemporaryDirectory() as d, ExitStack() as stack:
         settings = {**app.STRATEGY_DEFAULTS, 'strength_review_trial_on': trial_value}
         stack.enter_context(patch.object(app, 'get_runtime_root', return_value=Path(d)))
-        stack.enter_context(patch.object(app, 'strategy_settings', return_value=(settings, 'custom')))
+        stack.enter_context(patch.object(app, 'read_settings_snapshot', return_value=(settings, 'custom', frozenset(settings), None)))
         for name in ('strength_presets', 'oversold_presets', 'oversold_universe_editor', 'ipo_presets', 'volume_presets'):
             stack.enter_context(patch.object(app, name))
         save = stack.enter_context(patch.object(app, 'write_settings'))
@@ -593,7 +782,8 @@ class SubmitTest(unittest.TestCase):
         config = SimpleNamespace(args=['--mode', 'paper', '--account', 'paper'])
         configs = SimpleNamespace(mcp_servers={'nhplug_paper': config, 'nhplug_readonly': config})
         response = [{'Output_0': {'dca': 1000}, 'Output_1': [{'iem_cd': '114800', 'rsdl_qty': 1}]},
-                    {'Output_0': []}]
+                    {'Output_0': [{'iem_cd': '005930', 'iem_nm': '삼성전자', 'sby_dit_cd_nm': '현금매수',
+                                   'orr_qty': 1, 'tot_cns_qty': 0, 'ny_cns_qty': 1, 'orr_pr': 122900}]}]
         with patch('src.config.loader.load_agent_config', return_value=configs), \
              patch('src.tools.mcp.MCPServerAdapter', side_effect=[Adapter(), Adapter()] * 10), \
              patch('nh_paper_isolated.paper_pages', side_effect=response) as pages, \
@@ -602,6 +792,9 @@ class SubmitTest(unittest.TestCase):
             self.assertTrue(any('잔고·주문을 불러오는 중' in str(c.value) for c in ui.caption))
             next(button for button in ui.button if button.label == 'ETF 현황 새로고침').click().run()
             self.assertEqual(ui.session_state['etf_broker_snapshot']['holdings'][0]['보유수량'], 1)
+            self.assertTrue(any('체결 대기 주문 1건' in str(m.value) for m in ui.markdown))
+            pending = next(table.value for table in ui.dataframe if '대기 금액' in table.value)
+            self.assertEqual(pending.iloc[0]['대기 금액'], '122,900원')
             observed = ui.session_state['etf_broker_snapshot']['confirmed_at']
             pages.reset_mock()
             next(button for button in ui.button if button.label == 'ETF 현황 새로고침').click().run()
@@ -638,6 +831,7 @@ class SubmitTest(unittest.TestCase):
             self.assertFalse(ui.exception)
             self.assertTrue(any('Jev 보유·오늘 매도' in str(markdown.value) for markdown in ui.markdown))
             self.assertTrue(any('잔고·주문을 불러오는 중' in str(caption.value) for caption in ui.caption))
+            self.assertFalse(any('체결 대기 주문 확인 불가' in str(caption.value) for caption in ui.caption))
             pages.assert_not_called()
 
             snapshot = {'holdings': [], 'time': datetime.now(app.KST),
@@ -1159,9 +1353,12 @@ class LiveMarkerTest(unittest.TestCase):
         from app import order_fills, virtual_markers, KST
         from datetime import date, datetime
         day = date(2026, 11, 12)
-        t = lambda h, m: int(datetime(2026, 11, 12, h, m, tzinfo=KST).timestamp())
+        def t(h, m):
+            return int(datetime(2026, 11, 12, h, m, tzinfo=KST).timestamp())
         orders = [{'종목코드': '069500', '체결수량': 1, '평균체결가': 9000, '구분': '현금매수', '주문 시각': '100130'},
                   {'종목코드': '069500', '체결수량': 0, '구분': '매도', '주문 시각': '100000'},
+                  {'종목코드': '069500', '체결수량': 1, '구분': '매도', '주문 시각': '25:00:00'},
+                  {'종목코드': '069500', '체결수량': 1, '구분': '매도', '주문 시각': '000000'},
                   {'종목코드': '069500', '체결수량': 1, '구분': '매도', '주문 시각': None}]
         self.assertEqual(order_fills(orders, day), [{'시각': datetime(2026, 11, 12, 10, 1, 30, tzinfo=KST).isoformat(),
                                                      '종목': '069500', '구분': 'BUY', '수량': 1, '체결가': 9000}])
@@ -1173,11 +1370,13 @@ class LiveMarkerTest(unittest.TestCase):
 
     def test_a_stock_chart_marks_its_picks_and_strength_passes_not_jevs_minute_choice(self):
         """User 2026-11-25: Jev's minute choice never bought a stock; its watchlist pick and the strength path do."""
-        minute = lambda hhmm: int(datetime.fromisoformat(f'2026-11-25T{hhmm}:00+09:00').timestamp())
+        def minute(hhmm):
+            return int(datetime.fromisoformat(f'2026-11-25T{hhmm}:00+09:00').timestamp())
         bars = [{'time': minute(f'09:{m:02d}')} for m in range(1, 60)]
         picks = [('2026-11-25T08:50:40+09:00', ['257720'], {'257720': 0.44}), ('2026-11-25T09:08:10+09:00', ['257720', '125490'], {'257720': 0.31}),
                  ('2026-11-25T09:30:10+09:00', ['125490'], {}), ('2026-11-25T09:40:10+09:00', ['257720'], {'257720': 0.5})]
-        strength = lambda hhmm, code='257720': {'event': 'watchlist_strength', 'time': f'2026-11-25T{hhmm}:20+09:00', 'symbol': code, 'confidence': 0.44}
+        def strength(hhmm, code='257720'):
+            return {'event': 'watchlist_strength', 'time': f'2026-11-25T{hhmm}:20+09:00', 'symbol': code, 'confidence': 0.44}
         events = [strength('09:32'), strength('09:33'), strength('09:45'), strength('09:50', '125490'), {'event': 'jev_shadow'}, 'x']
         marks = app.stock_markers(events, picks, bars, '257720')
         shown = {(datetime.fromtimestamp(m['time'], app.KST).strftime('%H:%M'), m['text']) for m in marks}
@@ -1197,8 +1396,9 @@ class LiveMarkerTest(unittest.TestCase):
             app.watchlist_picks.clear()
 
     def test_the_choice_line_says_what_jev_chose_and_this_symbols_share(self):
-        shadow = lambda at, choice, probabilities: {'event': 'jev_shadow', 'time': f'2026-11-25T{at}:31+09:00', 'jev': {'candidate': {
-            'choice': choice, 'confidence': 0.48, 'probabilities': probabilities}}}
+        def shadow(at, choice, probabilities):
+            candidate = {'choice': choice, 'confidence': 0.48, 'probabilities': probabilities}
+            return {'event': 'jev_shadow', 'time': f'2026-11-25T{at}:31+09:00', 'jev': {'candidate': candidate}}
         events = [shadow('10:10', 'WAIT', {}), shadow('10:11', 'INV', {'INV': 0.53, '257720': 0.02, 'WAIT': 0.16})]
         day = datetime(2026, 11, 25).date()
         line = app.choice_line(events, '257720', day, {'257720': '이름'})
@@ -1234,8 +1434,9 @@ class LiveMarkerTest(unittest.TestCase):
 class ChartDataTest(unittest.TestCase):
     def test_period_rows_become_ascending_bars_and_ticks_merge_per_second(self):
         from app import bars_from_period
-        row = lambda d, t, o, h, l, c, v: {'bsop_date': d, 'bsop_time': t, 'stck_oprc': str(o), 'stck_hgpr': str(h),
-                                           'stck_lwpr': str(l), 'stck_prpr': str(c), 'vol': str(v)}
+        def row(day, stamp, opening, high, low, close, volume):
+            return {'bsop_date': day, 'bsop_time': stamp, 'stck_oprc': str(opening), 'stck_hgpr': str(high),
+                    'stck_lwpr': str(low), 'stck_prpr': str(close), 'vol': str(volume)}
         ticks = [row('20261112', '100001', 103, 103, 103, 103, 5), row('20261112', '100000', 101, 101, 101, 101, 2),
                  row('20261112', '100000', 100, 100, 100, 100, 1)]  # newest first, two trades in one second
         bars = bars_from_period(ticks, '틱')
@@ -1255,7 +1456,8 @@ class ChartDataTest(unittest.TestCase):
 
     def test_fills_land_on_the_bar_that_contains_them(self):
         from app import containing_markers
-        day = lambda d: int(datetime(2026, 11, d, tzinfo=app.KST).timestamp())
+        def day(d):
+            return int(datetime(2026, 11, d, tzinfo=app.KST).timestamp())
         bars = [{'time': day(11)}, {'time': day(12)}]
         fills = [{'시각': datetime(2026, 11, 12, 10, 5, tzinfo=app.KST).isoformat(), '종목': '069500', '구분': 'BUY', '수량': 3},
                  {'시각': datetime(2026, 11, 10, 10, 5, tzinfo=app.KST).isoformat(), '종목': '069500', '구분': 'SELL', '수량': 1},
@@ -1761,7 +1963,7 @@ def test_display_prices_ask_kiwoom_once_and_nh_only_for_what_it_missed(monkeypat
 
 def test_a_long_term_account_charts_its_own_etfs_not_jev_trading_symbols():
     # user 2026-11-18: 실계좌 2(장기투자) showed the inverse and Jev's watchlist; it trades the long-term ETFs only
-    import app, vibe_longterm as L
+    import vibe_longterm as L
     from unittest.mock import patch
     known = {'114800': 'KODEX 인버스', '005930': '삼성전자'}
     with patch.object(app, 'watchlist_snapshot', return_value={'selected': ['005930']}):
@@ -1867,6 +2069,11 @@ def test_the_desk_shows_a_realized_card_for_today_this_month_and_since_records_s
     assert app.realized_card(None, date(2026, 11, 18))['value'] == '확인 불가'
 
 
+def _strategy_page():
+    import app
+    app.strategy_panel()
+
+
 def _oversold_views():
     import os
     from pathlib import Path
@@ -1877,11 +2084,34 @@ def _oversold_views():
     app.oversold_watch_view(root)
 
 
+@pytest.mark.parametrize('archify_error', [None, OSError('missing renderer')])
+def test_strategy_diagram_explains_shifted_order_start(tmp_path, monkeypatch, archify_error):
+    import strategy_map
+
+    shifted_day = datetime(2026, 11, 19, 10, 4, tzinfo=app.KST)
+    preflight = tmp_path / 'nhplug' / 'preflight'
+    preflight.mkdir(parents=True)
+    recorded = {'time': shifted_day.isoformat(), 'trading_day': True, 'note': 'trading_day'}
+    (preflight / '2026-11-19.jsonl').write_text(json.dumps(recorded) + '\n')
+    state = strategy_map.state
+    monkeypatch.setattr(strategy_map, 'state', lambda root, **kwargs: state(root, shifted_day, **kwargs))
+    monkeypatch.setattr(app, 'get_runtime_root', lambda: tmp_path)
+    monkeypatch.setattr(app, 'auto_on', lambda: False)
+    with patch('automation_status.processes', return_value={}), patch('session_times.shift_min', return_value=60), \
+            patch('strategy_map.render', side_effect=archify_error), patch('guide_ui.archify_frame'):
+        ui = AppTest.from_function(_strategy_page, default_timeout=30).run()
+    assert not ui.exception, [error.value for error in ui.exception]
+    captions = [item.value for item in ui.caption]
+    assert any('주문 시작 기준 10:00' in caption for caption in captions)
+    assert not any('09:00 개장부터 주문' in caption or '주문은 09:00 개장부터' in caption for caption in captions)
+
+
 def test_oversold_views_draw_when_a_recorded_number_is_unknown(tmp_path, monkeypatch):
     # 11-18 14:30:48: the 선별 v2 gate journaled kospi.low_pct null (quote unknown) and 전략 구조 stopped there (TypeError)
     from zoneinfo import ZoneInfo
     today = datetime.now(ZoneInfo('Asia/Seoul')).strftime('%Y-%m-%d')
-    at = lambda hhmm: f'{today}T{hhmm}:00+09:00'
+    def at(hhmm):
+        return f'{today}T{hhmm}:00+09:00'
     events = [{'time': at('14:30'), 'event': 'oversold_v2_gate', 'passed': False, 'kospi': {'low_pct': None}, 'kosdaq': {'low_pct': -1.3}},
               {'time': at('14:31'), 'event': 'oversold_v2_signal', 'symbol': '005930', 'drop_pct': None, 'market_low_pct': None,
                'engine': 'jev', 'choice': 'BUY', 'confidence': None},
@@ -1900,7 +2130,9 @@ def test_oversold_views_draw_when_a_recorded_number_is_unknown(tmp_path, monkeyp
 def test_the_order_tab_names_a_long_term_account_by_its_engine():
     records = {'paper-shared': {'label': '모의계좌', 'engine': 'jev'}, 'live-2': {'label': '실계좌 2', 'engine': 'longterm'}}
     shown = {}
-    fake = lambda label, keys, default=None, key=None, format_func=str: shown.update({k: format_func(k) for k in keys}) or default
+    def fake(label, keys, default=None, key=None, format_func=str):
+        shown.update({k: format_func(k) for k in keys})
+        return default
     with patch.object(app.st, 'segmented_control', side_effect=fake):
         app.account_scope(records, 'scope')
     assert shown == {'paper-shared': '모의계좌 · Jev 트레이딩', 'live-2': '실계좌 2 · 장기투자'}
@@ -2006,7 +2238,9 @@ def test_a_moved_order_is_read_again_at_most_every_few_seconds():
 def test_shared_snapshot_reuses_a_success_for_thirty_seconds():
     app._broker_snapshot_cache().pop(('broker-snapshot', 'live', 'acct-x'), None)
     calls = []
-    fetch = lambda: calls.append(1) or {'n': len(calls)}
+    def fetch():
+        calls.append(1)
+        return {'n': len(calls)}
     assert app.shared_snapshot('live', 'acct-x', fetch) == {'n': 1}
     assert app.shared_snapshot('live', 'acct-x', fetch) == {'n': 1}  # a second tab within the window reuses it
     now = app.time.monotonic()
@@ -2238,7 +2472,7 @@ def test_two_paper_tabs_share_partial_balance_without_repeating_nh_queries():
     from threading import Event
 
     started, release = Event(), Event()
-    now = datetime(2026, 11, 30, 10, 48, tzinfo=app.KST)
+    now = datetime.now(app.KST)
 
     def page(adapter, operation, params, section):
         if operation == 'krstockInquiryBalance':
@@ -2272,6 +2506,100 @@ def test_orders_panel_keeps_missing_orders_distinct_from_no_orders():
     page = AppTest.from_function(render).run()
     assert not page.exception
     assert any('주문 내역을 확인하지 못했습니다' in str(item.value) for item in page.info)
+
+
+def _live_switch_page(state, auto=True, switch=True):
+    import app
+
+    app.live_order_switch('live-1', {'label': '검수 계좌', 'engine': 'jev', 'auto': auto, 'live_orders': switch},
+                          service_state=state)
+
+
+def test_live_switch_separates_saved_switch_from_runner_and_halt(monkeypatch):
+    import longterm_account_view as view
+
+    monkeypatch.setattr(view, 'registered_args', lambda _service: ['runner', '--execute'])
+    monkeypatch.setattr(app, 'halt_flag_set', lambda _broker: False)
+    stopped = AppTest.from_function(_live_switch_page, args=('종료',)).run()
+    assert not stopped.exception
+    cards = ' '.join(node.value for node in stopped.markdown)
+    assert '실주문 스위치: 켜짐' in cards and '실행 상태: 실행기 미실행' in cards
+    running = AppTest.from_function(_live_switch_page, args=('실행 중',)).run()
+    assert '실주문 기본 조건 충족' in ' '.join(node.value for node in running.markdown)
+    monkeypatch.setattr(app, 'halt_flag_set', lambda _broker: True)
+    halted = AppTest.from_function(_live_switch_page, args=('실행 중',)).run()
+    assert 'HALT로 주문 차단' in ' '.join(node.value for node in halted.markdown)
+    off = AppTest.from_function(_live_switch_page, args=('실행 중', False)).run()
+    assert '자동매매 꺼짐' in ' '.join(node.value for node in off.markdown)
+
+
+def test_fresh_mirror_log_is_identified_as_a_record_even_when_it_says_execute(tmp_path, monkeypatch):
+    monkeypatch.setattr(app, 'get_runtime_root', lambda: tmp_path)
+    monkeypatch.setattr(app, 'follow_state', lambda _key: {'mode': 'execute', 'time': datetime.now(app.KST).isoformat()})
+
+    def render():
+        from app import follow_mode_view
+
+        follow_mode_view('live-1', {'engine': 'jev'})
+
+    page = AppTest.from_function(render).run()
+    captions = ' '.join(node.value for node in page.caption)
+    assert '마지막 미러 기록' in captions and '실주문' in captions
+    assert '실주문으로 실행 중' not in captions
+
+
+def _live_broker_lookup_page():
+    import app
+
+    app.live_balances_view(None, [{'key': 'live-1', 'label': '검수 계좌'}], {'live-1': 'synthetic'}, 'audit')
+
+
+def test_live_balance_manual_data_expires_at_korean_midnight(monkeypatch):
+    day = [datetime(2026, 12, 1, 23, 59, tzinfo=app.KST)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return day[0].astimezone(tz)
+
+    monkeypatch.setattr(app, 'datetime', Clock)
+    monkeypatch.setattr(app, 'shared_snapshot', lambda *args, **kwargs: {
+        'time': day[0], 'account': {}, 'holdings': [], 'orders': [],
+    })
+    page = AppTest.from_function(_live_broker_lookup_page).run()
+    page.button(key='live_balance_audit').click().run()
+    assert not page.exception
+    assert any('조회된 당일 주문이 없습니다' in caption.value for caption in page.caption)
+    day[0] += timedelta(minutes=1)
+    page.run()
+    assert not page.exception
+    assert any('아직 조회하지 않았습니다' in caption.value for caption in page.caption)
+    assert not any('조회된 당일 주문이 없습니다' in caption.value for caption in page.caption)
+
+
+def _operations_audit_page(root):
+    from pathlib import Path
+    from app import operations_panel
+
+    operations_panel(Path(root))
+
+
+def test_operations_distinguishes_missing_runtime_evidence_from_zero(tmp_path, monkeypatch):
+    import research_store
+
+    monkeypatch.setattr(app, 'processes', lambda: {'공유 모의 ETF 실행기': '확인 불가'})
+    monkeypatch.setattr(app, 'settings_files_panel', lambda: None)
+    monkeypatch.setattr(research_store, 'ROOT', tmp_path)
+    page = AppTest.from_function(_operations_audit_page, args=(str(tmp_path),)).run()
+    assert not page.exception
+    cards = ' '.join(item.value for item in page.markdown)
+    assert '서비스: 상태 미확인' in cards
+    assert '체결 확인 (매수 / 매도): 원장 미확인' in cards
+    assert any('저장된 모의 실행기 기록이 없습니다' in item.value for item in page.info)
+    monkeypatch.setattr(app, 'processes', lambda: {})
+    page.button(key='ops_d_services').click().run()
+    assert not page.exception
+    assert any('확인 가능한 서비스 상태가 없습니다' in item.value for item in page.info)
 
 
 def test_paper_balance_rejects_fractional_share_before_querying_orders():
@@ -2484,7 +2812,7 @@ def test_live_order_details_only_reads_ledger_for_missing_times(monkeypatch):
     lookup.assert_not_called()
     result = app.live_order_details([timed, untimed], 'live-1', '2026-11-30')
     lookup.assert_called_once()
-    assert result == [timed, {**untimed, '주문 시각': '14:20:12'}]
+    assert result == [timed, {**untimed, '주문 시각': '14:20:12', '시각 기준': '제출 기록'}]
     assert untimed == {'주문번호': 3}
 
 

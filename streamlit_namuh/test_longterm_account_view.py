@@ -147,7 +147,7 @@ def test_desk_shows_remaining_holding_from_raw_broker_fills(tmp_path, monkeypatc
 def test_live_diagram_shows_the_long_term_path():
     import guides
     dot = guides.live_dot(guides.values())
-    assert '장기투자 실행기' in dot and 'lt -> ltlive' in dot and '종목 손절 없음' in dot
+    assert '장기투자 실행기' in dot and '"lt" -> "ltlive"' in dot and '종목 손절 없음' in dot
 
 
 def test_skipped_and_retried_orders_read_in_korean(tmp_path, monkeypatch):
@@ -294,7 +294,8 @@ def test_long_term_settings_screen_renders_the_four_sections_and_saves_the_same_
         assert not any(w.key and w.key.startswith('lt_test_live-2_' + name) for w in ui.radio
                        for name in ('sizing',)) and not any('가격 추격' in s.label for s in ui.slider)
         labels = [s.label for s in ui.slider]
-        assert any(l.startswith('하루 실현 손실 한도') for l in labels) and any(l.startswith('1주 가격 상한') for l in labels)
+        assert any(label.startswith('하루 실현 손실 한도') for label in labels)
+        assert any(label.startswith('1주 가격 상한') for label in labels)
         ui.button(key='lt_test_save_live-2').click().run()
         assert not ui.exception
         key, changes = save.call_args.args

@@ -35,21 +35,46 @@ def response(adapter, tool, args):
     return result['data']
 
 
-def valid_bars(data, code, now, *, required=6):
-    """Validate the required completed candles and return up to ten, or more when requested."""
-    if data.get('rsp_cd') != '00000' or data.get('Output_0', {}).get('iem_cd') != code:
+def chart_as_of(now, requested_at=None):
+    if requested_at is not None:
+        try:
+            requested = datetime.fromisoformat(requested_at)
+            if requested.utcoffset() is None:
+                raise ValueError('missing offset')
+            now = min(now, requested)
+        except (ValueError, TypeError) as exc:
+            raise ValueError('bar request time invalid') from exc
+    return now.astimezone(KST)
+
+
+def completed_bar_cutoff(now, requested_at=None):
+    """Exclude the current and previous minute at acquisition, even when the chart is reused later."""
+    cutoff = chart_as_of(now, requested_at) - timedelta(minutes=1)
+    return cutoff.strftime('%Y%m%d'), cutoff.strftime('%H%M00')
+
+
+def minute_chart_rows(data, code):
+    header = data.get('Output_0') if isinstance(data, dict) else None
+    if not isinstance(header, dict) or header.get('iem_cd') != code or data.get('rsp_cd') != '00000':
         raise ValueError('bar response invalid')
     rows = data.get('Output_1')
     if not isinstance(rows, list):
         raise ValueError('bars missing')
-    # Drop the current and previous minute because NH bar timestamp semantics are not established.
-    cutoff = (now - timedelta(minutes=1)).strftime('%H%M00')
-    bars = [r for r in rows if isinstance(r, dict) and r.get('bsop_date') == now.strftime('%Y%m%d')
-            and r.get('bsop_time', '999999') < cutoff]
+    return rows
+
+
+def valid_bars(data, code, now, *, required=6, requested_at=None):
+    """Validate the required completed candles and return up to ten, or more when requested."""
+    rows = minute_chart_rows(data, code)
+    now = now.astimezone(KST)
+    today = now.strftime('%Y%m%d')
+    cutoff = completed_bar_cutoff(now, requested_at)
+    bars = [r for r in rows if isinstance(r, dict) and r.get('bsop_date') == today
+            and (today, r.get('bsop_time', '999999')) < cutoff]
     bars.sort(key=lambda r: r['bsop_time'], reverse=True)
     if len(bars) < required or len({r['bsop_time'] for r in bars[:required]}) != required:
         raise ValueError('insufficient bars')
-    latest = datetime.strptime(now.strftime('%Y%m%d') + bars[0]['bsop_time'], '%Y%m%d%H%M%S').replace(tzinfo=KST)
+    latest = datetime.strptime(today + bars[0]['bsop_time'], '%Y%m%d%H%M%S').replace(tzinfo=KST)
     if not timedelta(0) <= now - latest <= timedelta(minutes=4):
         raise ValueError('stale bars')
     return [{k: r[k] for k in ('bsop_time', 'stck_oprc', 'stck_hgpr', 'stck_lwpr', 'stck_prpr', 'vol')}

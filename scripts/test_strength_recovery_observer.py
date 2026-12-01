@@ -1,6 +1,6 @@
 import json
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -8,6 +8,48 @@ import pytest
 from strength_recovery_observer import observe
 
 KST = ZoneInfo('Asia/Seoul')
+
+
+def test_recovery_reads_exact_first_ask_from_same_symbol_and_cycle_without_an_order(tmp_path, monkeypatch):
+    import nh_paper_isolated as runner
+
+    start = datetime(2026, 12, 1, 12, 0, tzinfo=KST)
+    now = start
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(runner, 'datetime', Clock)
+    code, other = '272210', '005930'
+    cycles = [f'{i:032x}' for i in range(4)]
+    for i, why in enumerate(('trend_not_rising', 'volume_not_rising', 'eligible', 'eligible')):
+        now = start + timedelta(minutes=i, seconds=5)
+        runner.journal_event(tmp_path, 'strength_priority_review', symbol=code, cycle_id=cycles[i],
+                             bar_end=(now.replace(second=0) - timedelta(minutes=1)).isoformat(),
+                             why=why, price=10000 + i * 10)
+    gate_time = now
+    now += timedelta(seconds=2)
+    raw = {'askp1': 10030, 'askp_rsqn1': 41, 'hoga_bsop_hour': '12:03:06'}
+    runner.journal_event(tmp_path, 'v2_execution_gate', symbol=other, cycle_id=cycles[3],
+                         permitted=False, reason='order_guard_refused',
+                         entry_timing=runner.entry_timing_context({**raw, 'askp_rsqn1': 99}, 10030, [], gate_time))
+    runner.journal_event(tmp_path, 'v2_execution_gate', symbol=code, cycle_id=cycles[2],
+                         permitted=False, reason='order_guard_refused',
+                         entry_timing=runner.entry_timing_context({**raw, 'askp_rsqn1': 98}, 10030, [], gate_time))
+    runner.journal_event(tmp_path, 'v2_execution_gate', symbol=code, cycle_id=cycles[3],
+                         permitted=False, reason='order_guard_refused',
+                         entry_timing=runner.entry_timing_context(raw, 10030, [], gate_time))
+    report = observe(tmp_path, start, now + timedelta(seconds=1))
+    first, recovered = report['observations'][-2:]
+    assert first['shadow']['status'] == 'wait'
+    assert first['recovery_quote'] is None
+    assert recovered['shadow']['status'] == 'permit'
+    assert recovered['recovery_quote'] == {'ask': 10030, 'ask_qty': 41, 'quote_time': '2026-12-01T12:03:06+09:00'}
+    assert recovered['actual']['reason'] == 'order_guard_refused'
+    assert report['orders_placed'] is False
+    assert 'ask_qty' not in runner.entry_timing_context(raw, 10040, [], gate_time)
 
 
 def test_live_observation_uses_only_earlier_evidence_and_same_cycle_gate(tmp_path):

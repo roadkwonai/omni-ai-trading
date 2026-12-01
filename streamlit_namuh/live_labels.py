@@ -38,6 +38,12 @@ REASONS = {
 }
 
 
+def recorded_mode(event):
+    if not event:
+        return '기록 없음'
+    return {'execute': '실주문', 'dry_run': '계획만 기록', 'dry-run': '계획만 기록'}.get(event.get('mode'), '모드 미확인')
+
+
 def reason(text):
     """A plan reason in Korean; unknown text is returned as is."""
     text = str(text or '')

@@ -238,3 +238,14 @@ def test_new_snapshot_remains_readable_after_an_interrupted_append(tmp_path):
     latest, first = lf.balance_snapshots(path, '2026-11-30')
     assert (latest['total_assets'], first['total_assets']) == (200, 100)
     assert [row['total_assets'] for row in lf.balances(tmp_path, 'live-1', '2026-11-30')] == [100, 200]
+
+
+def test_late_partial_snapshot_cannot_replace_newer_fill(tmp_path):
+    import live_fills
+    row = {'itg_orr_no': 42, 'iem_cd': '005930', 'tot_cns_qty': 2,
+           'cns_avg_uit_pr': 100, 'sby_dit_cd_nm': '매수'}
+    live_fills.record(tmp_path, 'live-3', {'_day': '20261201', 'Output_0': [row]})
+    live_fills.record(tmp_path, 'live-3', {'_day': '20261201',
+                                         'Output_0': [{**row, 'tot_cns_qty': 1, 'cns_avg_uit_pr': 99}]})
+    fill, = live_fills.rows(tmp_path, 'live-3')
+    assert (fill['qty'], fill['price']) == (2, 100)

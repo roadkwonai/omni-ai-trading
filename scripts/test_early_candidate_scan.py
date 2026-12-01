@@ -70,6 +70,24 @@ def test_relative_acceleration_beats_large_but_slow_turnover():
     assert list(result)[0] == '011070'
 
 
+def test_turnover_acceleration_uses_three_comparable_scans():
+    from early_candidate_scan import discover_accelerating
+
+    previous, current = snapshots()
+    oldest = {'time': (NOW - timedelta(minutes=10)).isoformat(),
+              'rows': {'011070': row(value_mil=9000, volume=900)}}
+    found = discover_accelerating(oldest, previous, current)['011070']
+    assert found['previous_value_per_min_mil'] == 200
+    assert found['value_per_min_mil'] == 578.6
+    assert found['value_acceleration_ratio'] == 2.893
+    unlabelled = deepcopy(current)
+    del unlabelled['rows']['011070']['source']
+    assert discover_accelerating(oldest, previous, {**unlabelled, 'quote_source': 'kiwoom'}) == {}
+    oldest['rows']['011070']['source'] = 'nh'
+    assert discover_accelerating(oldest, previous, current) == {}
+    assert discover_accelerating({**previous, 'time': current['time']}, previous, current) == {}
+
+
 def test_eligible_slot_count_never_increases():
     previous, current = snapshots()
     early = discover(previous, current)

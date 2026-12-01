@@ -458,7 +458,7 @@ def _search(reports, kinds, tokens, start, end, basis, after, before, oldest):
                 if not rounds:
                     continue
             elif basis == 'published':
-                clock = item.published_at.time()
+                clock = item.published_at.time().replace(second=0, microsecond=0)
                 if not (after or time.min) <= clock <= (before or time.max):
                     continue
         excerpt = ''

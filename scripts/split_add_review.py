@@ -32,14 +32,14 @@ def review(root, start, end):
         at = datetime.fromisoformat(stamp)
         if side == 'BUY' and not positions[symbol]:
             opened[symbol] = (at, price)
-        elif symbol in opened:
+        positions[symbol] += qty if side == 'BUY' else -qty
+        if positions[symbol] == 0 and symbol in opened:
             entry, anchor = opened.pop(symbol)
             if start <= entry.date().isoformat() <= end:
                 tape = sorted(q for q in quotes[symbol] if entry + timedelta(minutes=5) <= q[0] < at
                               and q[0].date() == entry.date())
                 if tape:
                     observed.append((symbol, anchor, tape))
-        positions[symbol] += qty if side == 'BUY' else -qty
 
     results = {}
     for step in (0.3, 0.5, 0.7, 1.0):

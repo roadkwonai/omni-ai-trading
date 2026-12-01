@@ -16,6 +16,24 @@ ROOT = Path.home() / '.vibe-trading/nhplug/shared-etf-paper'
 EVENTS = ('strength_priority_review', 'v2_entry_gate', 'v2_execution_gate', 'watchlist_strength', 'submitted')
 
 
+def recovery_quote(events, symbol):
+    """Use only the executable first ask recorded with this symbol's recovery cycle."""
+    for recorded_at, _, data in events:
+        timing = data.get('entry_timing')
+        if data.get('symbol') != symbol or not isinstance(timing, dict):
+            continue
+        ask, quantity = timing.get('order_ask'), timing.get('ask_qty')
+        if type(ask) is not int or ask <= 0 or type(quantity) is not int or quantity <= 0:
+            continue
+        try:
+            quoted = datetime.combine(recorded_at.date(), time.fromisoformat(timing['quote_time_kst']), KST)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if timedelta(0) <= recorded_at - quoted <= timedelta(seconds=30):
+            return {'ask': ask, 'ask_qty': quantity, 'quote_time': quoted.isoformat()}
+    return None
+
+
 def observe(root, start, end):
     """Evaluate each recorded candidate at its observation time and link later same-cycle results."""
     if (not isinstance(start, datetime) or not isinstance(end, datetime)
@@ -62,6 +80,8 @@ def observe(root, start, end):
         relevant = [(stamp, event, data) for stamp, event, data in events if stamp >= at and (
             event == 'v2_entry_gate' or (data.get('symbol') == item['symbol'] and event in (
                 'v2_execution_gate', 'watchlist_strength', 'submitted')))]
+        item['recovery_quote'] = (recovery_quote(relevant, item['symbol'])
+                                  if item['shadow']['status'] == 'permit' else None)
         actual = {'status': 'unavailable'}
         if relevant:
             recorded = [{'time': stamp.isoformat(), 'event': event, 'reason': data.get('reason'),

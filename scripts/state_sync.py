@@ -238,6 +238,26 @@ def running_services(states=...):
     return None if states is None else [f'com.vibetrading.{n}' for n, row in states.items() if row['running'] and 'dashboard' not in n]
 
 
+def check_live_restore(root, staging):
+    """Keep older snapshots from reopening or reassigning a managed real account."""
+    from accounts import stored
+
+    relative = Path('nhplug/accounts.json')
+    candidate = Path(staging) / relative
+    if not candidate.exists():
+        return
+    current = stored(Path(root) / relative)
+    incoming = stored(candidate)
+    for key, record in current.items():
+        if record.get('kind') != 'live' or not (record.get('connected_at') or record.get('archived_at')):
+            continue
+        target = incoming.get(key) or {}
+        identity = ('hash', 'connected_at', 'archived_at', 'connection_periods')
+        if any(record.get(field) != target.get(field) for field in identity) or any(
+                target.get(flag) is True and record.get(flag) is not True for flag in ('auto', 'live_orders')):
+            raise SystemExit('백업의 실계좌 연결 상태 또는 주문 권한이 현재 설정과 다릅니다.')
+
+
 def import_archive(archive, root, force_offline=False, now_fn=now):
     problems = verify(archive)
     if problems:
@@ -258,6 +278,7 @@ def import_archive(archive, root, force_offline=False, now_fn=now):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with open(target, 'wb') as out:
                         shutil.copyfileobj(tar.extractfile(member), out)
+        check_live_restore(root, Path(tmp))
         for entry in manifest['files']:
             rel = entry['path']
             target = root / rel

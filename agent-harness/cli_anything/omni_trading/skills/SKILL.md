@@ -19,6 +19,7 @@ description: Omni AI Trading(국내 주식·ETF 장중 매매와 장기투자)�
 | 알고 싶은 것 | 명령 |
 | --- | --- |
 | 전체 상태·주의 | `omni status` · `omni status alerts` |
+| 계좌 목록·NH 후보 | `omni account list --include-disconnected` · `omni account discover`(외부 조회) |
 | 잔고·오늘 손익·거래 | `omni status balance` · `realized` · `trades` |
 | 모의 보유 | `omni jev positions` |
 | 매수가 막힌 이유(많은 순) | `omni jev blocks` |
@@ -71,6 +72,10 @@ description: Omni AI Trading(국내 주식·ETF 장중 매매와 장기투자)�
 모두 `--reason "<사용자가 말한 이유>"`가 필요하다. 사용자가 수량·종목·계좌를 분명히 말하지 않았으면 먼저 묻는다.
 
 계획에 `phrase`가 있으면 **사용자가 그 문구를 직접 말했을 때만** `omni plan apply <계획> --code <코드> --phrase "<문구>"`로 적용한다. 문구를 대신 채우지 않는다. 위험을 늘리는 요청의 결과는 알림 채널로도 간다.
+
+### 실계좌 연결 관리
+
+`omni account add <가린-NH-번호>`, `rename <실계좌-ID>`, `replace <실계좌-ID> <가린-NH-번호>`, `disconnect <실계좌-ID>`는 변경 계획을 만든다. 추가·이름 변경·교체에는 `--name`, 모든 변경에는 `--reason`이 필요하다. 후보는 `omni account discover`에서 확인하고 가린 번호를 따옴표로 감싼다. 계획을 사용자에게 보여 주고 기존 승인 코드 절차를 따른다. 교체·해제는 확인 문구가 필요하며 장중 적용은 사용자가 요청했을 때 `--during-market`을 사용한다. [계좌 관리 예시](../../../../docs/omni-cli.md#실계좌-연결-관리)
 
 ## 유료 웹 검색
 

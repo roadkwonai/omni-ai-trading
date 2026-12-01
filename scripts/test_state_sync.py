@@ -243,3 +243,20 @@ def test_export_still_writes_the_archive_when_the_task_manifest_is_unreadable(tm
     monkeypatch.setattr(ss, 'tasks_export', lambda: real(tmp_path / 'src', dst, []))
     assert ss.main(['export', '--runtime', str(runtime), '--out', str(out)]) == 0
     assert list((out / 'backups').glob('*.tar.gz'))
+
+
+def test_import_cannot_reactivate_a_disconnected_live_account(tmp_path):
+    import json
+    import state_sync as S
+
+    source = tmp_path / 'export'
+    registry = source / 'nhplug' / 'accounts.json'
+    registry.parent.mkdir(parents=True)
+    active = {'kind': 'live', 'hash': 'a' * 64, 'auto': False, 'live_orders': False, 'connected_at': '2026-11-29T10:00:00+09:00'}
+    registry.write_text(json.dumps({'accounts': {'live-3': active}}))
+    root = tmp_path / 'current'
+    current = root / 'nhplug' / 'accounts.json'
+    current.parent.mkdir(parents=True)
+    current.write_text(json.dumps({'accounts': {'live-3': {**active, 'archived_at': '2026-11-30T10:00:00+09:00'}}}))
+    with pytest.raises(SystemExit, match='실계좌 연결 상태'):
+        S.check_live_restore(root, source)

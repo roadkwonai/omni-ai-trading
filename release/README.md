@@ -4,6 +4,7 @@ Omni AI Trading의 버전과 릴리스 노트를 두는 곳입니다. 공개 저
 
 | 릴리스 | 날짜 | 노트 |
 | --- | --- | --- |
+| v0.1.14 · 계좌·주문 관리와 전략 보기 | 2026-12-01 | [2026-12-01-v0.1.14-account-order-management.md](2026-12-01-v0.1.14-account-order-management.md) |
 | v0.1.13 · Jev 진입 검토와 계좌 설정 | 2026-11-30 | [2026-11-30-v0.1.13-jev-account-settings.md](2026-11-30-v0.1.13-jev-account-settings.md) |
 | v0.1.12 · 트레이딩봇과 AI 연동 | 2026-11-29 | [2026-11-29-v0.1.12-trading-bot.md](2026-11-29-v0.1.12-trading-bot.md) |
 | v0.1.11 · 리포트 탐색과 매매일지 개선 | 2026-11-29 | [2026-11-29-v0.1.11-reports-and-journal.md](2026-11-29-v0.1.11-reports-and-journal.md) |

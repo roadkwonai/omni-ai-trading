@@ -5,6 +5,7 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 import premarket
+import pytest
 from streamlit.testing.v1 import AppTest
 
 
@@ -17,7 +18,9 @@ def test_engine_data_status_uses_filtered_engine_brief(tmp_path):
     from premarket_view import engine_data_status
 
     now = datetime(2026, 11, 16, 8, 40, tzinfo=ZoneInfo('Asia/Seoul'))
-    section = lambda source, at, data: {'source': source, 'observed_at': at, 'status': 'ok', 'data': data}
+    def section(source, at, data):
+        return {'source': source, 'observed_at': at, 'status': 'ok', 'data': data}
+
     brief = {'time': now.isoformat(), 'trading_day': '2026-11-16', 'sections': {
         'market': section('네이버 금융·Yahoo Finance', '2026-11-16T08:39:00+09:00',
                           {'global': {'나스닥100': {'date': '2026-11-13', 'change_pct': 1}}}),
@@ -158,10 +161,62 @@ def test_before_open_uses_previous_close_and_reports_no_breadth():
     assert breadth(item) == (0, 10)
 
 
+@pytest.fixture
+def delayed_open(monkeypatch):
+    from src.tools import nhplug_calendar
+
+    monkeypatch.setattr(nhplug_calendar, 'SHIFTED_DAYS', {'2026-11-19': 60})
+
+
+@pytest.mark.usefixtures('delayed_open')
+def test_index_basis_uses_korean_date_and_the_shifted_open():
+    from market_view import index_display
+
+    item = {'traded_at': '2026-11-19T00:45:00+00:00', 'close': 200, 'change_pct': 2.0,
+            'history': [['2026-11-18', 100], ['2026-11-19', 200]]}
+    assert index_display(item) == ('2026-11-18', 100, None)
+    assert index_display({**item, 'traded_at': '2026-11-19T01:00:00+00:00'}) == ('2026-11-19', 200, 2.0)
+    assert index_display({**item, 'traded_at': '2026-11-19T23:15:00-05:00'})[0] == '2026-11-20'
+
+
+@pytest.mark.usefixtures('delayed_open')
+def test_summary_does_not_count_breadth_before_shifted_open():
+    def page():
+        from datetime import datetime
+        from market_view import INDICES, KST, render_summary
+
+        now = datetime(2026, 11, 19, 9, 45, tzinfo=KST)
+        render_summary({'time': now.isoformat(), 'indices': {
+            code: {'traded_at': now.isoformat(), 'history': [['2026-11-18', 100]], 'breadth': {'상승': 30, '하락': 10}}
+            for code in INDICES
+        }}, now)
+
+    at = AppTest.from_function(page).run()
+    assert not at.exception
+    assert '오늘 상승 / 하락 종목: 미집계' in ' '.join(item.value for item in at.markdown)
+
+
 def _market():
     import app
 
     app.market_panel()
+
+
+@pytest.mark.usefixtures('delayed_open')
+def test_index_chart_ends_at_previous_close_before_shifted_open(monkeypatch):
+    import app
+    import market_context
+
+    indices = {code: {'name': name, 'traded_at': '2026-11-19T09:45:00+09:00',
+                      'history': [['2026-11-18', 100], ['2026-11-19', 200]]}
+               for code, name in market_context.INDICES.items()}
+    chart_rows = []
+    monkeypatch.setattr(app, 'index_chart', chart_rows.append)
+    monkeypatch.setattr(market_context, 'load', lambda: {'indices': indices})
+    monkeypatch.setattr(premarket, 'load', lambda *args, **kwargs: None)
+    at = AppTest.from_function(_market).run()
+    assert not at.exception
+    assert chart_rows == [[('2026-11-18', 100)]] * len(indices)
 
 
 def test_market_shows_summary_and_indicators_together_without_selection():

@@ -629,3 +629,16 @@ def test_the_judged_quote_reaches_the_ledger():
         kept = trading_ledger.sanitize({**base, 'event': event, **quote})
         assert {k: kept[k] for k in quote} == quote
     assert 'bid' not in trading_ledger.sanitize({**base, 'event': 'holding_quote', 'bid': -1, 'quote_time': 'x'})
+
+
+def test_revision_audit_keeps_verified_numbers_and_reason():
+    from trading_ledger import sanitize
+
+    now = '2026-12-01T11:00:00+09:00'
+    blocked = sanitize({'time': now, 'event': 'order_revision_blocked', 'symbol': '005930',
+                        'original_number': 42, 'reason': 'above_buy_ask', 'account': 'not-stored'})
+    submitted = sanitize({'time': now, 'event': 'order_revision_submitted', 'symbol': '005930',
+                          'original_number': 42, 'order_number': 44, 'limit': 122800, 'qty': 1})
+    assert blocked['reason'] == 'above_buy_ask' and blocked['original_number'] == 42
+    assert 'account' not in blocked
+    assert (submitted['original_number'], submitted['order_number'], submitted['qty']) == (42, 44, 1)

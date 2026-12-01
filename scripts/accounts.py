@@ -15,7 +15,9 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-FILE = Path.home() / '.vibe-trading/nhplug/accounts.json'
+from src.config.paths import get_runtime_root
+
+FILE = get_runtime_root() / 'nhplug/accounts.json'
 # How an account trades (user 2026-11-17): Jev trading (the shared paper runner; live accounts mirror its fills) or the
 # long-term engine (vibe_longterm; live accounts only, executed by scripts/longterm_live.py). The paper account is Jev.
 ENGINES = ('jev', 'longterm')
@@ -174,7 +176,7 @@ def live_price_cap(number, path=FILE):
     return DEFAULT_BUDGET['live']['order_price_max_krw']
 
 
-def load(path=FILE):
+def load(path=FILE, *, include_archived=False):
     """All accounts with validated settings; an invalid record falls back to its kind's safe defaults (auto OFF), and so
     does the paper account of a file that is there but cannot be read (2026-11-24: it used to read as a new install, ON)."""
     stored, readable = _file(path)
@@ -182,7 +184,7 @@ def load(path=FILE):
     if not readable:
         accounts['paper-shared'].update(auto=False, invalid=True)
     for key, record in (stored if isinstance(stored, dict) else {}).items():
-        if not isinstance(record, dict):
+        if not isinstance(record, dict) or (record.get('archived_at') and not include_archived):
             continue
         if problems(record):
             kind = 'paper' if key == 'paper-shared' else record.get('kind') if record.get('kind') in BUDGET_LIMITS else 'live'
@@ -222,6 +224,7 @@ def _settings_lock(path):
     location.parent.mkdir(parents=True, exist_ok=True)
     with location.with_name(location.name + '.lock').open('a', encoding='utf-8') as lock:
         file_lock.lock(lock)
+        _recover_live_change(location)
         yield
 
 
@@ -236,6 +239,10 @@ def save_one(key, changes, path=FILE, required=False, who='dashboard'):
 def _save_one(key, changes, path, required, who):
     accounts = stored(path)
     base = accounts.get(key) or (load(path).get(key) or {})
+    if {'connected_at', 'archived_at', 'connection_periods'} & changes.keys():
+        raise ValueError('계좌 연결 상태는 계좌 관리에서만 바꿀 수 있습니다.')
+    if base.get('archived_at') or (base.get('hash') and changes.get('hash', base['hash']) != base['hash']):
+        raise ValueError('연결 해제된 실계좌의 설정 또는 계좌 식별자는 변경할 수 없습니다.')
     record = {**{k: v for k, v in base.items() if k not in ('invalid', 'mode')}, **changes}
     match = record.get('match_live') if isinstance(record.get('match_live'), dict) else None
     if key == 'paper-shared' and match and 'match_live' not in changes:
@@ -341,6 +348,66 @@ def _set_match(account, positions, on, path, who, manual):
     }}, path, False, who)
 
 
+def _finish_live_change(db, uid, state):
+    if state == 'applied':
+        db.execute("CREATE TABLE IF NOT EXISTS changes (time TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, "
+                   "old TEXT, new TEXT, who TEXT NOT NULL)")
+        row = db.execute("SELECT time,action,accounts FROM live_account_changes WHERE id=? AND state='prepared'", (uid,)).fetchone()
+        if row:
+            stamp, action, raw = row
+            body = json.loads(raw)
+            keys, who = (body['keys'], body['who']) if isinstance(body, dict) else (body, 'dashboard')
+            db.execute('INSERT INTO changes VALUES (?,?,?,?,?,?)',
+                       (stamp, 'accounts', 'live_account.' + action, None, json.dumps(keys), who))
+    db.execute('UPDATE live_account_changes SET state=? WHERE id=?', (state, uid))
+
+
+def _recover_live_change(path):
+    """Resolve interrupted lifecycle writes before any newer configuration can replace their marker."""
+    import sqlite3
+    from contextlib import closing
+    import config_store
+
+    audit = config_store.history_path(saved=path)
+    if not audit.exists():
+        return
+    with closing(sqlite3.connect(audit, timeout=5)) as db, db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='live_account_changes'").fetchone():
+            return
+        pending = db.execute("SELECT id FROM live_account_changes WHERE registry=? AND state='prepared'",
+                             (str(Path(path).resolve()),)).fetchall()
+        if pending:
+            marker = json.loads(Path(path).read_text(encoding='utf-8')).get('live_change') if Path(path).exists() else None
+            for uid, in pending:
+                _finish_live_change(db, uid, 'applied' if uid == marker else 'aborted')
+
+
+def _write_live_change(records, path, action, who):
+    import sqlite3
+    from contextlib import closing
+    from uuid import uuid4
+    import config_store
+
+    if not _file(path)[1]:
+        raise ValueError('계좌 설정 파일을 읽을 수 없어 저장할 수 없습니다.')
+    uid = uuid4().hex
+    previous = stored(path)
+    keys = sorted(key for key, record in records.items() if previous.get(key) != record)
+    audit = config_store.history_path(saved=path)
+    audit.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stamp = datetime.now(ZoneInfo('Asia/Seoul')).isoformat()
+    with closing(sqlite3.connect(audit, timeout=5)) as db:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS live_account_changes (id TEXT PRIMARY KEY, registry TEXT NOT NULL, "
+                       "time TEXT NOT NULL, action TEXT NOT NULL, accounts TEXT NOT NULL, state TEXT NOT NULL)")
+            db.execute("INSERT INTO live_account_changes VALUES (?,?,?,?,?,'prepared')",
+                       (uid, str(Path(path).resolve()), stamp, action, json.dumps({'keys': keys, 'who': who})))
+        audit.chmod(0o600)
+        config_store.write_json(path, {'version': 1, 'updated': stamp, 'accounts': records, 'live_change': uid})
+        with db:
+            _finish_live_change(db, uid, 'applied')
+
+
 def _write(accounts, path, required=False, who='dashboard'):
     """Write accounts.json (config_store) and record what changed in the settings history; `required`: the history
     must be written (the live-order switch audit), else a history failure does not block the save."""
@@ -362,6 +429,17 @@ def save(accounts, path=FILE):
         if issues:
             raise ValueError(f'{record.get("label", key)}: ' + ' '.join(issues))
     with _settings_lock(path):
+        previous = stored(path)
+        for key, target in accounts.items():
+            record = previous.get(key) or {}
+            if any(target.get(field) != record.get(field) for field in ('connected_at', 'archived_at', 'connection_periods')):
+                raise ValueError('계좌 연결 상태는 계좌 관리에서만 바꿀 수 있습니다.')
+        for key, record in previous.items():
+            target = accounts.get(key) or {}
+            if record.get('archived_at') and record != target:
+                raise ValueError('일괄 저장에서 연결 해제 기록을 변경할 수 없습니다.')
+            if record.get('kind') == 'live' and record.get('hash') and target.get('hash') != record['hash']:
+                raise ValueError('실계좌 식별자는 일괄 저장에서 변경할 수 없습니다.')
         _write(accounts, path)
 
 
@@ -407,3 +485,176 @@ def set_live_orders(key, on, path=FILE, log_root=None, who='dashboard'):
     config_store.import_jsonl(Path(log_root or Path(path).parent) / LIVE_ORDER_LOG, 'accounts',
                               lambda e: (e['time'], f"{e['account']}.live_orders", None, bool(e['live_orders'])), saved=path)
     return save_one(key, {'live_orders': bool(on)}, path, required=True, who=who)
+
+
+def discover_live(linked):
+    """Return only account fingerprints and masked labels to the dashboard."""
+    return {digest(row['acct_no']): mask(row['acct_no']) for row in linked
+            if isinstance(row, dict) and row.get('acct_type') in ('01', '02')
+            and isinstance(row.get('acct_no'), str) and len(row['acct_no']) == 11
+            and row['acct_no'].isascii() and row['acct_no'].isdigit()}
+
+
+
+def available_live_accounts(linked, records):
+    active = {record.get('hash') for record in records.values()
+              if record.get('kind') == 'live' and not record.get('archived_at')}
+    return {fingerprint: masked for fingerprint, masked in discover_live(linked).items()
+            if fingerprint not in active}
+
+def live_label(label):
+    if not isinstance(label, str) or not 0 < len(label.strip()) <= 40 or not label.isprintable():
+        raise ValueError('계좌 이름을 1~40자로 입력하세요.')
+    if sum(c.isdigit() for c in label) >= 11:
+        raise ValueError('계좌 이름에서 계좌번호를 지워 주세요.')
+    return label.strip()
+
+
+def _register_live(records, linked, fingerprint, label, *, require_available=False):
+    discovery = discover_live(linked)
+    if fingerprint not in discovery:
+        raise ValueError('NH에서 연결 계좌를 확인하지 못했습니다.')
+    label = live_label(label)
+    matches = [key for key, rec in records.items() if rec.get('kind') == 'live' and rec.get('hash') == fingerprint]
+    if len(matches) > 1:
+        raise ValueError('중복된 계좌 설정을 먼저 확인해 주세요.')
+    if matches:
+        key = matches[0]
+        if not records[key].get('archived_at'):
+            if require_available:
+                raise ValueError('이미 Omni에 연결된 계좌입니다. 목록을 새로 확인해 주세요.')
+            return key
+        record = records[key].copy()
+        if not record.get('connection_periods'):
+            record['connection_periods'] = [[record.get('connected_at'), record['archived_at']]]
+        record.pop('archived_at')
+    else:
+        sequence = [int(key[5:]) for key in records if key.startswith('live-') and key[5:].isascii() and key[5:].isdigit()]
+        key = f'live-{max(sequence, default=0) + 1}'
+        record = {'kind': 'live', 'engine': 'jev', 'budget': dict(DEFAULT_BUDGET['live']), 'hash': fingerprint}
+    records[key] = {**record, 'label': label, 'masked': discovery[fingerprint], 'auto': False, 'live_orders': False,
+                    'connected_at': datetime.now(ZoneInfo('Asia/Seoul')).isoformat()}
+    return key
+
+
+def register_live(linked, fingerprint, label, path=FILE, *, who='dashboard', require_available=False):
+    with _settings_lock(path):
+        records = stored(path)
+        before = records.copy()
+        key = _register_live(records, linked, fingerprint, label, require_available=require_available)
+        if (before.get(key) or {}).get('archived_at'):
+            _check_queued_requests(path, key)
+        if records != before:
+            _write_live_change(records, path, 'register', who)
+        return key
+
+
+def _active_live(records, key, expected=None):
+    record = records.get(key)
+    if not record or record.get('kind') != 'live' or record.get('archived_at') or problems(record):
+        raise ValueError('활성 실계좌를 찾을 수 없습니다.')
+    if expected is not None and record != expected:
+        raise ValueError('다른 화면에서 설정이 바뀌었습니다. 다시 확인해 주세요.')
+    return record
+
+
+def rename_live(key, label, path=FILE, *, expected=None, who='dashboard'):
+    with _settings_lock(path):
+        records = stored(path)
+        record = _active_live(records, key, expected)
+        renamed = {**record, 'label': live_label(label)}
+        if renamed != record:
+            records[key] = renamed
+            _write_live_change(records, path, 'rename', who)
+        return renamed
+
+
+def check_live_disconnect(records, key, expected=None):
+    record = _active_live(records, key, expected)
+    match = (records.get('paper-shared') or {}).get('match_live') or {}
+    if record.get('auto') is True or record.get('live_orders') is True:
+        raise ValueError('자동매매·실주문이 모두 꺼진 계좌만 연결을 해제할 수 있습니다. 보유·주문 상태를 먼저 확인해 주세요.')
+    if match.get('account') == key:
+        raise ValueError('공유 모의 운용금 맞춤 대상입니다. 계좌·자동매매에서 맞춤 설정을 먼저 확인해 주세요.')
+    return record
+
+
+def _archive_live(records, key, expected):
+    record = check_live_disconnect(records, key, expected)
+    archived_at = datetime.now(ZoneInfo('Asia/Seoul')).isoformat()
+    periods = [*record.get('connection_periods', ()), [record.get('connected_at'), archived_at]]
+    records[key] = {**record, 'archived_at': archived_at, 'connection_periods': periods}
+
+
+@contextmanager
+def order_lock(path, fingerprint, *, blocking=True):
+    from src import file_lock
+    parent = Path(path).parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    safe_hash = hashlib.sha256(fingerprint.encode()).hexdigest()
+    with (parent / f'live-account-{safe_hash}.lock').open('a', encoding='utf-8') as lock:
+        file_lock.lock(lock, blocking=blocking)
+        yield
+
+
+def order_allowed(number, path, op, *, binding=None):
+    """Check registered accounts at the transport boundary, including archived identities."""
+    current, readable = _file(path)
+    if not readable:
+        return False
+    matches = [r for r in (current or {}).values() if isinstance(r, dict)
+               and r.get('kind') == 'live' and r.get('hash') == digest(number)]
+    if binding is not None:
+        key, connected_at = binding
+        record = (current or {}).get(key)
+        if not matches or record != matches[0] or record.get('connected_at') != connected_at:
+            return False
+    if not matches:
+        return True  # legacy guarded tool for individually authorized accounts
+    if len(matches) != 1 or matches[0].get('archived_at') or problems(matches[0]):
+        return False
+    record = matches[0]
+    return op == 'krstockOrderCancel' or (record.get('auto') is True and record.get('live_orders') is True)
+
+
+def _check_queued_requests(path, key):
+    for prefix in ('live-exit-requests', 'live-manual-buys'):
+        request = Path(path).parent / f'{prefix}-{key}.json'
+        if request.with_name(request.name + '.claim').exists():
+            raise ValueError('처리 중인 매매 요청을 먼저 확인해 주세요.')
+        if request.exists() and json.loads(request.read_text(encoding='utf-8')):
+            raise ValueError('저장된 매매 요청을 먼저 확인해 주세요.')
+
+
+def _disconnect(key, verify, path, expected, who, replacement=None):
+    record = _active_live(stored(path), key, expected)
+    fingerprint = record.get('hash')
+    if not fingerprint:
+        raise ValueError('계좌 식별 정보를 확인할 수 없습니다.')
+    with order_lock(path, fingerprint, blocking=False):
+        # Run the broker check while excluding order submission, but outside the settings lock.
+        checked = stored(path)
+        _archive_live(checked, key, record)
+        _check_queued_requests(path, key)
+        verify(record)
+        with _settings_lock(path):
+            records = stored(path)
+            _archive_live(records, key, record)
+            _check_queued_requests(path, key)
+            result = None
+            if replacement is not None:
+                linked, target, label = replacement
+                if any(r.get('hash') == target and (k == key or not r.get('archived_at')) for k, r in records.items()):
+                    raise ValueError('이미 연결된 실계좌입니다.')
+                result = _register_live(records, linked, target, label)
+                _check_queued_requests(path, result)
+            _write_live_change(records, path, 'replace' if replacement else 'disconnect', who)
+            return result
+
+
+def disconnect_live(key, path=FILE, *, verify, expected=None, who='dashboard'):
+    return _disconnect(key, verify, path, expected, who)
+
+
+def replace_live(key, linked, fingerprint, label, path=FILE, *, verify, expected=None, who='dashboard'):
+    return _disconnect(key, verify, path, expected, who, (linked, fingerprint, label))

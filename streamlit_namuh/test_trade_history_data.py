@@ -540,3 +540,47 @@ def test_simultaneous_different_account_queries_share_cold_ledger_read(tmp_path,
     for lease in leases:
         lease.release()
     assert len(counts) == 1
+
+
+def test_registry_exposes_a_third_account_and_its_fill(tmp_path):
+    import accounts
+    import live_fills
+    import trade_history_data
+    accounts.save_one('live-3', {'label': '세 번째', 'kind': 'live', 'engine': 'jev', 'auto': False,
+                                'budget': accounts.DEFAULT_BUDGET['live']}, tmp_path / 'accounts.json')
+    live_fills.record(tmp_path, 'live-3', {'_day': '20261201', 'Output_0': [
+        {'itg_orr_no': 1, 'iem_cd': '005930', 'tot_cns_qty': 1, 'cns_avg_uit_pr': 100, 'sby_dit_cd_nm': '매수'}]})
+    assert [row['account'] for row in trade_history_data.load(tmp_path)] == ['live-3']
+    assert trade_history_data.balances(tmp_path, 'live-3') == ()
+
+
+def test_archived_account_does_not_disappear_from_history(tmp_path):
+    import accounts
+    import live_fills
+    import trade_history_data
+
+    linked = [{'acct_no': '00000000001', 'acct_type': '01'}]
+    path = tmp_path / 'accounts.json'
+    key = accounts.register_live(linked, accounts.digest(linked[0]['acct_no']), '기록용', path)
+    live_fills.record(tmp_path, key, {'_day': '20261201', 'Output_0': [
+        {'itg_orr_no': 1, 'iem_cd': '005930', 'tot_cns_qty': 1, 'cns_avg_uit_pr': 100, 'sby_dit_cd_nm': '매수'}]})
+    accounts.disconnect_live(key, path, verify=lambda _: None)
+    assert key not in trade_history_data.account_labels(tmp_path)
+    assert key in trade_history_data.account_labels(tmp_path, include_archived=True)
+    assert [r['account'] for r in trade_history_data.load(tmp_path)] == [key]
+
+
+def test_empty_sync_checkpoint_does_not_invalidate_trade_rows(tmp_path):
+    from datetime import date
+    import live_fills
+    import trade_history_data as history
+
+    day = date(2026, 12, 1)
+    empty = {'Output_0': [], '_pagination_complete': True}
+    live_fills.record_complete(tmp_path, 'live-1', day, empty)
+    before = history.freshness_revision(tmp_path)
+    live_fills.record_complete(tmp_path, 'live-2', day, empty)
+    assert history.freshness_revision(tmp_path) == before
+    live_fills.record_complete(tmp_path, 'live-2', day, {**empty, 'Output_0': [
+        {'itg_orr_no': 1, 'iem_cd': '005930', 'tot_cns_qty': 1, 'cns_avg_uit_pr': 100, 'sby_dit_cd_nm': '매수'}]})
+    assert history.freshness_revision(tmp_path) != before

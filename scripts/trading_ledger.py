@@ -32,6 +32,8 @@ REASONS = frozenset(('careful_reentry_chase', 'careful_reentry_weak', 'careful_r
     'losing_streak_history_unavailable', 'oversold_limit', 'ipo_limit', 'direction_switch'))  # every code the runner journals (test: runner_codes)
 
 
+ENTRY_SOURCES = frozenset(('decision', 'jev', 'consensus', 'watchlist_strength', 'new_listing', 'split', 'vibe-trading', 'oversold', 'oversold_v2', 'oversold_v2_add', 'oversold_v2_reentry', 'manual'))
+
 STRENGTH_WHYS = {'no_strength_candidate', 'strength_weak_tape', 'strength_change_out_of_range', 'trend_not_rising', 'reentry_below_last_exit',
                  'one_share_over_buy', 'pick_cooldown', 'strength_recheck_wait_new_bar', 'not_in_movers', 'held', 'jev_below_min', 'bars_missing', 'picked'}
 
@@ -40,7 +42,8 @@ EVENT_TYPES.update(('split_review', 'strength_entry_review_trial', 'entry_market
                     'ipo_open_observation', 'strength_priority_review', 'blocked_entry_quote',
                     'strength_volume_observation', 'strength_volume_outcome',
                     'early_trim_decision', 'post_stop_reentry_check', 'post_stop_reentry_pre_submit',
-                    'profit_ladder_evidence', 'early_pullback_check'))
+                    'profit_ladder_evidence', 'early_pullback_check', 'pullback_split_observation', 'pullback_entry_observation',
+                    'order_revision_blocked', 'order_revision_submitted'))
 REASONS |= frozenset(('strength_recheck_wait_new_bar', 'strength_recheck_bars_unavailable', 'add_data_invalid', 'add_rebound_missing', 'add_history_unavailable', 'add_interval',
                       'add_price_not_reached', 'add_trend_eligible', 'add_dip_eligible', 'add_take_profit_priority',
                       'add_profile_blocked', 'add_step_disabled', 'add_queued', 'add_other_holding_queued',
@@ -75,7 +78,7 @@ def sanitize(event):
         result['error_type'] = event['error_type']
     if event['event'] == 'v2_holding_decision_error' and event.get('error_type') in ('SignalOrSessionInvalid', 'StaleModelDecision', 'ValueError', 'TimeoutError', 'OSError', 'KeyError', 'TypeError'):
         result['error_type'] = event['error_type']
-    if event.get('source') in ('decision', 'jev', 'consensus', 'watchlist_strength', 'new_listing', 'split', 'vibe-trading', 'oversold', 'oversold_v2', 'oversold_v2_add', 'oversold_v2_reentry', 'manual'):
+    if isinstance(event.get('source'), str) and event['source'] in ENTRY_SOURCES:
         result['source'] = event['source']
     for key in ('choice', 'openai_choice'):
         if ((event.get(key) in CHOICES or (key == 'choice' and isinstance(event.get(key), str) and re.fullmatch(CODE_PATTERN, event[key]))) and
@@ -86,6 +89,15 @@ def sanitize(event):
     if event.get('side') in ('Buy', 'Sell'): result['side'] = event['side']
     if event.get('reason') in REASONS:
         result['reason'] = event['reason']
+    if event['event'] in ('order_revision_blocked', 'order_revision_submitted'):
+        for key in ('original_number', 'order_number'):
+            number = event.get(key)
+            if type(number) is int and 0 < number <= 2**63 - 1:
+                result[key] = number
+        if event['event'] == 'order_revision_blocked' and event.get('reason') in (
+                'buy_limit', 'sell_limit', 'sellable_unverified', 'above_buy_ask', 'below_sell_bid',
+                'quote_expired', 'session_or_quote_expired', 'guard_refused'):
+            result['reason'] = event['reason']
     if event['event'] in ('ipo_open_observation', 'strength_priority_review'):
         from market_tone import valid_observation
         if end := valid_observation(event.get('bar_end'), timestamp):
@@ -122,7 +134,7 @@ def sanitize(event):
                 result[key] = event[key]
         if type(event.get('quote_offset_seconds')) in (int, float) and abs(event['quote_offset_seconds']) < 86400:
             result['quote_offset_seconds'] = event['quote_offset_seconds']
-        if event.get('quote_status') in ('observed', 'outside_window', 'unavailable'):
+        if event.get('quote_status') in ('observed', 'outside_window', 'unavailable', 'budget_deferred', 'provider_limited'):
             result['quote_status'] = event['quote_status']
         if event.get('market') == 'KRX':
             result['market'] = 'KRX'
@@ -156,9 +168,15 @@ def sanitize(event):
         result['observation_only_symbols'] = ['114800']
         if event.get('inverse_market_reason') is None or event['inverse_market_reason'] in REASONS:
             result['inverse_market_reason'] = event.get('inverse_market_reason')
-    if 'market_tone_v1' in event and event['event'] in ('market_context', 'decision', 'entry_market_check'):
+    if 'market_tone_v1' in event and event['event'] in (
+            'market_context', 'decision', 'entry_market_check', 'pullback_entry_observation'):
         from market_tone import ledger_snapshot
-        if (tone := ledger_snapshot(event['market_tone_v1'], timestamp)) is not None:
+        tone = event['market_tone_v1']
+        if event['event'] == 'pullback_entry_observation' and isinstance(tone, dict):
+            candidates, code = tone.get('candidates'), result.get('symbol')
+            candidate = candidates.get(code) if isinstance(candidates, dict) else None
+            tone = {**tone, 'candidates': {code: candidate} if candidate is not None else {}}
+        if (tone := ledger_snapshot(tone, timestamp)) is not None:
             result['market_tone_v1'] = tone
     if event['event'] == 'entry_market_check':
         if event.get('market_index') in ('코스피', '코스닥'):
@@ -169,6 +187,78 @@ def sanitize(event):
             result['market_status'] = event['market_status']
         if type(event.get('market_short')) is bool:
             result['market_short'] = event['market_short']
+    if event['event'] == 'pullback_entry_observation':
+        from pullback_entry_report import observation_fields
+        result.update(observation_fields(event, timestamp))
+    if event['event'] == 'pullback_split_observation':
+        position_qty = event.get('position_qty')
+        if type(position_qty) is int and 0 < position_qty < 10**9:
+            result['position_qty'] = position_qty
+        if event.get('exit_reason') == 'fade_exit':
+            result['exit_reason'] = 'fade_exit'
+        if type(event.get('hard_exit')) is bool:
+            result['hard_exit'] = event['hard_exit']
+        support = event.get('fade_support')
+        if isinstance(support, dict):
+            allowed = {'status': support.get('status') if support.get('status') in ('confirmed', 'unknown', 'weak') else 'unknown'}
+            reason = support.get('reason')
+            if isinstance(reason, str) and re.fullmatch(r'[a-z0-9_]{1,72}', reason):
+                allowed['reason'] = reason
+            for key in ('market_relative_pp', 'sector_relative_pp', 'turnover_ratio', 'support_price'):
+                value = support.get(key)
+                if type(value) in (int, float) and -1e9 < value < 1e9:
+                    allowed[key] = value
+            for key in ('bar_at', 'market_at', 'ranking_at', 'quote_at'):
+                try:
+                    stamp = datetime.fromisoformat(support[key])
+                    if stamp.utcoffset() is not None and stamp <= timestamp:
+                        allowed[key] = stamp.isoformat()
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    pass
+            required = ('market_relative_pp', 'sector_relative_pp', 'turnover_ratio', 'support_price',
+                        'bar_at', 'market_at', 'ranking_at', 'quote_at')
+            if allowed['status'] == 'confirmed' and not all(key in allowed for key in required):
+                allowed.update(status='unknown', reason='evidence_invalid')
+            result['fade_support'] = allowed
+        exit_fraction = event.get('exit_fraction_pct')
+        if type(exit_fraction) in (int, float) and 0 < exit_fraction <= 100:
+            result['exit_fraction_pct'] = exit_fraction
+        exit_qty, exit_base = event.get('exit_qty'), event.get('exit_base_qty')
+        if type(exit_qty) is int and type(exit_base) is int and 0 < exit_qty <= exit_base < 10**9:
+            result.update(exit_qty=exit_qty, exit_base_qty=exit_base)
+        for key in ('bid', 'ask', 'ask_qty', 'stop_price'):
+            value = event.get(key)
+            if type(value) in (int, float) and 0 <= value < 1e9:
+                result[key] = value
+        bid_qty = event.get('bid_qty')
+        if type(bid_qty) is int and 0 < bid_qty < 10**9:
+            result['bid_qty'] = bid_qty
+        for key in ('holding_ok', 'market_ok', 'add_window_open', 'exit_required'):
+            if type(event.get(key)) is bool:
+                result[key] = event[key]
+        if isinstance(event.get('quote_time'), str) and re.fullmatch(r'[0-2]\d:[0-5]\d:[0-5]\d', event['quote_time']):
+            result['quote_time'] = event['quote_time']
+        try:
+            opened = datetime.fromisoformat(event.get('position_opened'))
+            if opened.tzinfo is not None and opened <= timestamp:
+                result['position_opened'] = opened.isoformat()
+        except (ValueError, TypeError):
+            pass
+        fields = ('open', 'high', 'low', 'close')
+        result['bars'] = []
+        rows = event.get('bars')
+        for row in rows[-4:] if isinstance(rows, list) else ():
+            try:
+                at = datetime.fromisoformat(row['time'])
+                prices = {key: row[key] for key in fields}
+                if (at.tzinfo is not None and at <= timestamp
+                        and all(type(price) is int and 0 < price < 1e9 for price in prices.values())):
+                    volume = row.get('volume')
+                    if type(volume) is int and 0 <= volume < 10**12:
+                        prices['volume'] = volume
+                    result['bars'].append({'time': at.isoformat(), **prices})
+            except (TypeError, KeyError, ValueError):
+                continue
     if event['event'] == 'split_review':
         if event.get('stage') in ('selection', 'execution'):
             result['stage'] = event['stage']
@@ -283,6 +373,10 @@ def sanitize(event):
             value = timing.get(key)
             if isinstance(value, str) and re.fullmatch(pattern, value):
                 kept[key] = value
+        quantity = timing.get('ask_qty')
+        if ('order_ask' in kept and 'quote_time_kst' in kept
+                and type(quantity) is int and 0 <= quantity <= 2**63 - 1):
+            kept['ask_qty'] = quantity
         if isinstance(timing.get('gate_time'), str):
             try:
                 gate = datetime.fromisoformat(timing['gate_time'])

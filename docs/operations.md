@@ -145,6 +145,8 @@ chmod 600 ~/.vibe-trading/nhplug/shared-etf-paper/exit-requests.json
 
 ## 매일 확인할 것
 
+**운영 → 운영 상태 → 자세히 · 서비스 상태**에서 실행 중·종료·미등록·확인 불가를 확인합니다. **통합 현황 새로고침**은 현재 서비스 상태를 다시 읽습니다. 모의 실행기 하루 요약은 표시된 날짜의 원장 기준이며, 오늘 활동이 없으면 최근 기록일을 표시합니다. 체결 원장을 읽지 못하면 **원장 미확인**이 표시됩니다.
+
 | 언제 | 어디서 | 무엇을 |
 | --- | --- | --- |
 | 08:20\~09:00 | Discord 실시간 채널, `preflight/<날짜>.jsonl` | 장전 사전 점검 실패가 없는지([자동 작업](automation.md#장전-사전-점검)) |
@@ -180,6 +182,16 @@ chmod 600 ~/.vibe-trading/nhplug/shared-etf-paper/exit-requests.json
 전체 백업·복원·다른 기기로 옮기기는 [이식](portability.md)을 보세요. 대시보드 **운영 → 백업·이식**에서도 합니다.
 
 ## 자주 쓰는 명령
+
+### 종가·스윙 수동 재현
+
+아래 명령으로 저장된 시장·모의·NXT 기록을 읽습니다. `--save`를 덧붙이면 연구 DB에 저장되고 전략 구조의 종가 검증 기록에서 조회할 수 있습니다. `--version`으로 기존 기록과 별도 결과를 보존합니다. 같은 버전의 기록은 불변입니다.
+
+```sh
+PYTHONPATH=agent:scripts .venv/bin/python scripts/closing_swing_replay.py --day YYYY-MM-DD
+```
+
+이 경로는 별도 예약 서비스 없이 수동으로 재현합니다. 호가·비용·다음 정규 거래일의 확인 여부는 [전략 가이드](strategy.md#종가스윙-검증)를 참고하세요.
 
 ```bash
 PYTHONPATH=agent:scripts .venv/bin/python scripts/vibe_market_brief.py                   # 시세·서비스·오늘 체결 요약

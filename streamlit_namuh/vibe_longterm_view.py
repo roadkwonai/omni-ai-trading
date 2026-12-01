@@ -121,13 +121,14 @@ def render(root=None, chart=None):
     history = settings_history()
     st.caption('KRX 상장 미국 지수·테마 ETF를 장기·스윙으로 운용하는 별도 가상 계좌입니다. Jev와 독립이며 Jev 자료는 하루 요약만 참고합니다. '
                '설계 docs/vibe-longterm-plan.md · 화면 docs/vibe-ui-redesign.md')
-    status_line(settings, plan, regime, regime_state, datetime.now(L.KST))
+    now = datetime.now(L.KST)
+    status_line(settings, plan, regime, regime_state, now)
     import longterm_inputs_guide as IG
     IG.button('lt_inputs_top', label='판단 근거 보기 · 장기 엔진은 무엇을 보고 사나')
     if plan.get('why'):
-        today_sentence(plan, settings, state)
+        today_sentence(plan, settings, state, today=now.date())
     else:
-        st.info('첫 판단은 평일 08:45입니다. 그 전에는 "시황·국면" 탭에서 국면 기준을, "전략 설정"에서 모드와 거장 모듈을 정할 수 있습니다.',
+        st.info('첫 판단은 평일 08:45입니다. 시장 → 시황·국면에서 국면 기준을, 전략 → 거장 모듈·비중에서 모드와 거장 모듈을 확인할 수 있습니다.',
                 icon=':material/schedule:')
     kpis(nav, contributed)
 
@@ -177,7 +178,7 @@ def status_line(settings, plan, regime, regime_state, now):
     ], ask='longterm')
 
 
-def today_sentence(plan, settings, state):
+def today_sentence(plan, settings, state, *, today=None):
     regime = plan['regime']
     recommended, active = set(plan.get('recommended') or []), set(plan.get('active') or [])
     names = lambda keys: ', '.join(L.MODULES[m][0] for m in sorted(keys))  # noqa: E731
@@ -186,13 +187,18 @@ def today_sentence(plan, settings, state):
         [f'{names(recommended - active)} 추천'] * bool(recommended - active) + [f'{names(active - recommended)} 추천 밖'] * bool(active - recommended)
         + ['자동 실제 적용 중' if applied else f"{L.MODES[settings['mode']]} 모드라 미적용"])
     last = state.get('last_plan') or {}
+    current = plan['day'] == (today or datetime.now(L.KST).date()).isoformat()
     plan_text = ''
     if last.get('day') == plan['day']:
         orders = last.get('orders') or []
-        plan_text = f" · 오늘 계획: {L.why_label(last.get('why'))}" + (f", 주문 {len(orders)}건" if orders else ', 주문 없음')
+        label = '오늘 계획' if current else '해당 날짜 계획'
+        plan_text = f" · {label}: {L.why_label(last.get('why'))}" + (f", 주문 {len(orders)}건" if orders else ', 주문 없음')
     ind = plan.get('indicators') or {}
-    st.info(f"**{plan['day']}** {L.REGIMES[regime][0]} 국면(나스닥100 낙폭 {pct(ind.get('dd'))} · 200일선 대비 {pct(ind.get('gap'), True)} · "
-            f"VIX {ind.get('vix', 0):.1f}) — {rec}{plan_text}", icon=':material/lightbulb:')
+    vix = ind.get('vix')
+    vix_text = f'{vix:.1f}' if isinstance(vix, (int, float)) else '미확인'
+    label = '오늘 판단' if current else '최근 판단 기록'
+    st.info(f"**{label} · {plan['day']}** {L.REGIMES[regime][0]} 국면(나스닥100 낙폭 {pct(ind.get('dd'))} · 200일선 대비 {pct(ind.get('gap'), True)} · "
+            f"VIX {vix_text}) — {rec}{plan_text}", icon=':material/lightbulb:')
 
 
 def drawdowns(nav, contributed):
@@ -207,21 +213,29 @@ def drawdowns(nav, contributed):
 def kpis(nav, contributed):
     if not nav:
         return
-    frame = pd.DataFrame(nav, columns=['day', 'book', 'value'])
-    latest = frame.groupby('book')['value'].last().to_dict()
-    paid = contributed[max(contributed)] if contributed else 0  # written with the books at each close
-    items = [{'label': f'순자산 · {L.BOOK_LABELS[b]}', 'value': f"{latest[b]:,.0f}원", 'icon': icon, 'tone': 'up' if L.profit(latest[b], paid) >= 0 else 'down',
-              'sub': f"{L.profit(latest[b], paid) / (L.CAPITAL + paid) * 100:+.2f}%"}
-             for b, icon in (('actual', 'account_balance_wallet'), ('base', 'shield'), ('auto', 'auto_mode')) if b in latest]
+    latest = {book: (day, value) for day, book, value in sorted(nav)}
+    items = []
+    for book, icon in (('actual', 'account_balance_wallet'), ('base', 'shield'), ('auto', 'auto_mode')):
+        if book not in latest:
+            continue
+        day, value = latest[book]
+        paid = contributed.get(day, 0)  # the engine stores cumulative contributions with each close
+        gain = L.profit(value, paid)
+        items.append({'label': f'순자산 · {L.BOOK_LABELS[book]}', 'value': f'{value:,.0f}원', 'icon': icon,
+                      'tone': 'up' if gain >= 0 else 'down', 'sub': f'{day} 마감 · {gain / (L.CAPITAL + paid) * 100:+.2f}%'})
+    paid = contributed[max(contributed)] if contributed else 0
     if paid:
         items.append({'label': '적립 누계', 'value': f'{paid:,.0f}원', 'icon': 'savings', 'tone': 'off', 'sub': '적립식으로 넣은 돈 · 손익에서 뺌'})
-    if 'actual' in latest and 'base' in latest:
-        gap = latest['actual'] / latest['base'] - 1
-        items.append({'label': '기본 비교 전략 대비', 'value': f'{gap * 100:+.2f}%p', 'tone': 'up' if gap >= 0 else 'down', 'icon': 'compare_arrows',
-                      'sub': '실제가 기본보다 나으면 + · 수수료 같고 세금 제외 · 실제는 호가 체결, 비교 전략은 종가+0.05%'})
+    actual, base = latest.get('actual'), latest.get('base')
+    if actual and base and actual[0] == base[0] and base[1] > 0:
+        gap = actual[1] / base[1] - 1
+        items.append({'label': '기본 비교 전략 대비 순자산', 'value': f'{gap * 100:+.2f}%', 'tone': 'up' if gap >= 0 else 'down',
+                      'icon': 'compare_arrows', 'sub': f'{actual[0]} 마감 · 가상 계좌 순자산 ÷ 기본 비교 전략 순자산 − 1'})
     if 'actual' in latest:
         items.append({'label': '최대 낙폭 · 실제', 'value': pct(drawdowns(nav, contributed)['actual']), 'tone': 'off', 'icon': 'trending_down'})
     sc.row(items, ask='longterm_kpi')
+    if actual and base and actual[0] != base[0]:
+        st.caption('두 장부의 같은 마감일 기록이 확인되면 순자산 차이를 표시합니다.')
 
 
 # ---------- 개요 ----------
@@ -292,11 +306,13 @@ def overview(state, decisions, nav, contributed, settings=None):
                 x='현재:Q', y=y, text=alt.Text('label:N'))
             st.altair_chart((zone + bars + ticks + labels.transform_calculate(label="datum['현재'] + '% · 밴드 ' + datum['밴드']"))
                             .properties(height=250), width='stretch')
-            st.caption('파란 막대 = 현재 · 주황 눈금 = 목표 · 회색 띠 = 리밸런싱 밴드(목표 ± 밴드). 띠 밖이면 다음 월 밴드 리밸런싱 대상입니다.')
+            plan_day = (state.get('last_plan') or {}).get('day') or '미확인'
+            st.caption(f'계획일 {plan_day} · 파란 막대는 계획에 기록된 보유 비중입니다. '
+                       '주황 눈금은 목표, 회색 띠는 리밸런싱 밴드(목표 ± 밴드)입니다.')
             with st.expander('표로 보기'):
                 st.dataframe(frame, hide_index=True, width='stretch')
     with right:
-        st.markdown('**순자산 비교** (같은 1억 원 · 같은 적립 · 비용·세금 포함)')
+        st.markdown('**순자산 비교** (같은 초기 원금 · 같은 적립 · 수수료 반영 · 세금 제외)')
         if not nav:
             st.caption('비교 전략 기록은 장 마감(15:40) 기록부터 쌓입니다.')
         else:
@@ -752,7 +768,7 @@ def portfolio(root, state, decisions):
                                         '가격': o['price'], '금액': o['qty'] * o['price'], '결과': o.get('status') or 'dry-run'}
                                        for o in last['orders']]), hide_index=True, width='stretch')
         else:
-            st.caption('오늘 주문 없음')
+            st.caption('이 계획의 주문은 0건입니다.')
     sold = (state.get('book:actual') or {}).get('sold') or {}
     if sold and last.get('nav'):
         limit = (state.get('plan') or {}).get('tuning', {}).get('monthly_sell_share', L.MONTHLY_SELL_SHARE)

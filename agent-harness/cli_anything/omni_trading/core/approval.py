@@ -243,6 +243,8 @@ def apply(nh, pid, code=None, agent='cli', during_market=False, phrase=None, sen
         created, body, status, _ = get(db, pid)
     usable(created, status, body)
     if body['type'] != 'settings':
+        if body['action'] in ('account_replace', 'account_disconnect') and in_market(now()) and not during_market:
+            raise Refused('장중에 연결을 변경하려면 --during-market을 붙이세요.', data={'plan': pid})
         return act(nh, pid, body, code, phrase, sender)
     if body['group'] not in ('prefs',) and in_market(now()) and not during_market:
         raise Refused('장중(08:55~15:20)에는 진행 중인 판단에 바로 반영됩니다. 그래도 적용하려면 --during-market을 붙이세요.', data={'plan': pid})

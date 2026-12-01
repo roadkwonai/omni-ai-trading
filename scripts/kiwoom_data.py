@@ -44,6 +44,10 @@ class KiwoomError(RuntimeError):
     pass
 
 
+class KiwoomMinuteIdentityError(KiwoomError):
+    pass
+
+
 def configured():
     return all(_keys())
 
@@ -184,16 +188,19 @@ def foreign_net(code, day):
 
 
 def krx_minute_rows(code, prior=False, now=None):
-    """Up to 30 KRX regular-session 1-minute rows (ka10080, the plain KRX code), newest first, in the shape of NH's
-    krstockQuotePeriod Output_1: today's only, or with `prior` the sessions before it too. NH stamps a bar with the minute
-    it ends and Kiwoom with the minute it starts, so a minute is added (11-24, six codes: highs and lows then agree, closes
-    within a tick or two, volume within a few percent; the two cut the minute about a second apart)."""
+    """Convert up to 30 Kiwoom KRX minute bars to the NH chart format, using the existing one-minute offset."""
     now = now or datetime.now(KST)
+    today = now.astimezone(KST).strftime('%Y%m%d')
+    page = call('ka10080', {'stk_cd': code, 'tic_scope': '1', 'upd_stkpc_tp': '0'}, None, max_pages=1)
+    reported_code = page.get('stk_cd')
+    if not reported_code or reported_code != code:
+        raise KiwoomMinuteIdentityError('Kiwoom minute chart symbol could not be verified')
     out = []
-    for r in call('ka10080', {'stk_cd': code, 'tic_scope': '1', 'upd_stkpc_tp': '0'}, 'stk_min_pole_chart_qry', max_pages=1):
+    for r in page.get('stk_min_pole_chart_qry') or []:
         t = str(r.get('cntr_tm') or '')
         values = [abs(num(r.get(f)) or 0) for f in ('open_pric', 'high_pric', 'low_pric', 'cur_prc')]
-        if not '090000' <= t[8:] <= '153000' or not all(values) or (t[:8] != f'{now:%Y%m%d}' and not prior):
+        if (not '090000' <= t[8:] <= '153000' or not all(values)
+                or t[:8] > today or (t[:8] != today and not prior)):
             continue  # NXT pre/after-market rows come in the same answer
         ends = min(f'{datetime.strptime(t, "%Y%m%d%H%M%S") + timedelta(minutes=1):%H%M%S}', '153000')
         out.append({'bsop_date': t[:8], 'bsop_time': ends,

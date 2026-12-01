@@ -2,7 +2,7 @@
 definitions to register, and one way to ask for their state and to start one.
 
 A manager that cannot be asked raises Unknown. It never reads as "not running": callers refuse, or show 확인 불가.
-Nothing here registers, stops or replaces a service; the definitions are files a person registers (docs/automation.md).
+Trading-service definitions are files an operator registers. The macOS display loader only accepts the dashboard and read-only collector.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import re
 import shlex
 import subprocess
 import sys
+from time import sleep as wait_for_launchd
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -137,6 +138,38 @@ def start(name, run=subprocess.run, timeout=15, system=None):
         return False
 
 
+
+def load_macos_display_agent(name, definition, run=subprocess.run, timeout=15, sleep=wait_for_launchd):
+    """Reload a display LaunchAgent, or unload it when its definition is None."""
+    if SYSTEM != 'macos' and run is subprocess.run:
+        raise ValueError('이 작업은 macOS 대시보드에만 적용됩니다.')
+    if name not in ('shared-etf-dashboard', 'live-account-sync'):
+        raise ValueError('읽기 전용 대시보드 서비스만 다시 불러올 수 있습니다.')
+    if run is subprocess.run and 'PYTEST_CURRENT_TEST' in os.environ:
+        raise RuntimeError('a test may not replace a real service')
+    if definition is not None:
+        spec = plistlib.loads(Path(definition).read_bytes())
+        expected = L.render(name)
+        if (any(spec.get(key) != expected[key] for key in ('Label', 'ProgramArguments', 'WorkingDirectory'))
+                or 'Program' in spec):
+            raise ValueError('서비스 정의의 실행 경로가 예상과 다릅니다.')
+    domain = f'gui/{os.getuid()}'
+    if state(name, run=run, timeout=timeout, system='macos')['registered']:
+        _text(run, ['launchctl', 'bootout', f'{domain}/{LABEL}{name}'], timeout)
+    if definition is None:
+        return
+    command = ['launchctl', 'bootstrap', domain, str(definition)]
+    for retry in range(4):
+        try:
+            _text(run, command, timeout)
+            return
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 5 or retry == 3:
+                raise
+            sleep(1)
+
+
+
 def split_arguments(line):
     """A Windows command line's arguments (ours hold quotes only around a whole argument)."""
     return [a or b for a, b in re.findall(r'"([^"]*)"|(\S+)', line or '')]
@@ -218,7 +251,7 @@ def _units(name, repo, home):
     env = {**plist['EnvironmentVariables'], 'PATH': f'{home}/.local/bin:/usr/local/bin:/usr/bin:/bin', 'PYTHONUTF8': '1'}
     lines = ['[Unit]', f'Description=Omni AI Trading {name}', '', '[Service]', 'Type=exec', f'WorkingDirectory={repo}',
              *(f'Environment={quote(f"{k}={v}")}' for k, v in env.items()), 'ExecStart=' + ' '.join(map(quote, plist['ProgramArguments'])),
-             f"StandardOutput=append:{plist['StandardOutPath']}", f"StandardError=append:{plist['StandardErrorPath']}", 'Restart=no']
+             f"StandardOutput=append:{plist['StandardOutPath']}", f"StandardError=append:{plist['StandardErrorPath']}", 'Restart=on-failure' if plist['KeepAlive'] else 'Restart=no']
     if plist['RunAtLoad']:
         lines += ['', '[Install]', 'WantedBy=default.target']
     out = {f'{LABEL}{name}.service': '\n'.join(lines) + '\n'}

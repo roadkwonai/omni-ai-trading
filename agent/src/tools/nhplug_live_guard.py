@@ -159,6 +159,13 @@ class LiveOrderGuard:
         shows the same count in its plan)."""
         return {row[0] for row in db.execute("SELECT DISTINCT symbol FROM live_intents WHERE scope=? AND day=? AND operation='krstockOrderCashBuy' AND fingerprint NOT IN (SELECT fingerprint FROM live_pre_send_aborts)", (self.scope, day))}
 
+    def cancel_target_quantity(self, history, day, symbol, number):
+        rows = _rows(history, self.account, day)
+        targets = [r for r in rows if r.get('itg_orr_no') == number and r.get('iem_cd') == symbol]
+        if len(targets) != 1 or targets[0]['ny_cns_qty'] < 1 or targets[0]['can_qty'] != 0:
+            raise LiveOrderBlocked('pending original order not verified')
+        return targets[0]['orr_qty']
+
     def _symbol(self, code):
         if not isinstance(code, str) or code not in self.symbols:
             raise LiveOrderBlocked('account or symbol mismatch')
@@ -245,7 +252,7 @@ class LiveOrderGuard:
                        (fingerprint,self.scope,day,'krstockOrderCashBuy',row['iem_cd'],1,order_number,'acknowledged',0))
         return fingerprint
 
-    def reserve(self, op, fields, *, now, accounts, history, pnl, previous_quote, quote, balance=None, sellable=None, buyable=None, replacement_of=None,
+    def reserve(self, op, fields, *, now, accounts, history, pnl, previous_quote, quote, balance=None, sellable=None, buyable=None, replacement_of=None, revision_of=None,
                 capital=DEFAULT_CAPITAL, order_max=DEFAULT_CAPITAL, new_symbols=DAILY_NEW_SYMBOLS, loss_limit=LIMIT,
                 realized_only=False):
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
@@ -267,7 +274,6 @@ class LiveOrderGuard:
             raise LiveOrderBlocked('live account identity not proven')
         if op == 'krstockOrderCashBuy' and self.observe_loss(pnl, now, loss_limit, realized_only)['halted']:
             raise LiveOrderBlocked('daily loss latch active')
-        rows = _rows(history, self.account, day)
         cancel = op == 'krstockOrderCancel'
         if cancel:
             if set(fields) != {'act_no', 'iem_cd', 'org_mkt_orr_no', 'all_pat_dit_cd'}:
@@ -275,12 +281,9 @@ class LiveOrderGuard:
             number = fields.get('org_mkt_orr_no')
             if type(number) is not int or number <= 0 or fields.get('all_pat_dit_cd') != '1':
                 raise LiveOrderBlocked('only whole-order cancellation supported')
-            targets = [r for r in rows if r.get('itg_orr_no') == number and r.get('iem_cd') == symbol]
-            if (len(targets) != 1 or targets[0].get('ny_cns_qty', 0) < 1 or targets[0].get('can_qty') != 0
-                    or targets[0].get('orr_qty') != targets[0].get('tot_cns_qty', -1) + targets[0]['ny_cns_qty']):
-                raise LiveOrderBlocked('pending original order not verified')  # a partly filled order may still be cancelled
-            qty = targets[0]['orr_qty']  # reconcile compares the cancel intent with the original order's quantity
+            qty = self.cancel_target_quantity(history, day, symbol, number)
         else:
+            rows = _rows(history, self.account, day)
             if set(fields) != {'act_no', 'iem_cd', 'orr_qty', 'orr_pr', 'nmn_pr_tp_cd', 'rmt_mkt_cd',
                                'sor_mkt_sli_yn', 'orr_cnd_dit_cd', 'ssl_nmn_pr_dit_cd'}:
                 raise LiveOrderBlocked('unsupported order fields')
@@ -328,8 +331,26 @@ class LiveOrderGuard:
             if halt_flag_set('nhplug'):
                 raise LiveOrderBlocked('live kill switch active')
             halted = db.execute('SELECT 1 FROM live_halts WHERE scope=? AND day=?', (self.scope, day)).fetchone() is not None
-            if halted and op == 'krstockOrderCashBuy':
+            if halted and (op == 'krstockOrderCashBuy' or revision_of is not None):
                 raise LiveOrderBlocked('daily loss latch active')
+            if revision_of is not None:
+                if cancel or not isinstance(revision_of, str):
+                    raise LiveOrderBlocked('invalid revision identity')
+                try:
+                    revision = db.execute(
+                        "SELECT r.quantity,r.price,r.state,r.child,i.qty,i.filled "
+                        "FROM order_revisions r JOIN live_intents i ON i.fingerprint=r.original "
+                        "WHERE r.original=? AND i.scope=? AND i.day=? AND i.operation=? AND i.symbol=? "
+                        "AND i.state='terminal' AND i.order_number>0 AND NOT EXISTS ("
+                        "SELECT 1 FROM live_intents newer WHERE newer.scope=i.scope AND newer.symbol=i.symbol "
+                        "AND newer.rowid>i.rowid AND newer.operation IN ('krstockOrderCashBuy','krstockOrderCashSell'))",
+                        (revision_of, self.scope, day, op, symbol),
+                    ).fetchone()
+                except sqlite3.Error as exc:
+                    raise LiveOrderBlocked('revision ledger unavailable') from exc
+                if (not revision or revision[2] != 'attempted' or revision[3] is not None
+                        or price != revision[1] or qty > min(revision[0], revision[4] - revision[5])):
+                    raise LiveOrderBlocked('revision does not match verified original remainder')
             if op == 'krstockOrderCashSell':
                 latest = db.execute("SELECT fingerprint FROM live_intents WHERE scope=? AND symbol=? AND operation='krstockOrderCashSell' AND fingerprint NOT IN (SELECT fingerprint FROM live_pre_send_aborts) ORDER BY rowid DESC LIMIT 1", (self.scope, symbol)).fetchone()
                 if latest and db.execute('SELECT 1 FROM sell_cancellations WHERE fingerprint=?', (latest[0],)).fetchone() and replacement_of != latest[0]:
@@ -344,12 +365,12 @@ class LiveOrderGuard:
             while row := db.execute('SELECT state FROM live_intents WHERE fingerprint=?', (fingerprint,)).fetchone():
                 # A finished (filled or cancelled) order with the same fields is not a duplicate: the same quantity at the
                 # same price later in the day is a new order (4th review). An unresolved one is still blocked below, and so
-                # is a buy proven never sent (a pre-send abort is not a finished order; only a sell may follow one).
+                # is a buy proven never sent. Sells and cancellations can follow a proven pre-send abort.
                 aborted = db.execute('SELECT 1 FROM live_pre_send_aborts WHERE fingerprint=? AND scope=?', (fingerprint, self.scope)).fetchone()
                 if row[0] == 'terminal' and not aborted:
                     fingerprint = hashlib.sha256((fingerprint + ':after-terminal').encode()).hexdigest()
                     continue
-                if op != 'krstockOrderCashSell' or not aborted:
+                if op not in ('krstockOrderCashSell', 'krstockOrderCancel') or not aborted:
                     raise LiveOrderBlocked('duplicate intent')
                 fingerprint = hashlib.sha256((fingerprint + ':after-pre-send-abort').encode()).hexdigest()
             pending = db.execute("SELECT operation,order_number,symbol FROM live_intents WHERE scope=? AND state!='terminal'", (self.scope,)).fetchall()
@@ -384,6 +405,12 @@ class LiveOrderGuard:
             db.execute('INSERT INTO live_intents VALUES (?,?,?,?,?,?,?,?,?)', (fingerprint, self.scope, day, op, symbol, qty, number, 'uncertain', 0))
             if replacement_of is not None:
                 db.execute('INSERT INTO sell_replacements VALUES (?,?)', (replacement_of, fingerprint))
+            if revision_of is not None:
+                changed = db.execute("UPDATE order_revisions SET child=? WHERE original=? AND state='attempted' AND child IS NULL",
+                                     (fingerprint, revision_of))
+                if changed.rowcount != 1:
+                    raise LiveOrderBlocked('revision already linked')
+
         self._pre_send_reservations.add(fingerprint)
         return fingerprint
 
@@ -393,8 +420,9 @@ class LiveOrderGuard:
             raise LiveOrderBlocked('pre-send reservation is not owned by this process')
         with closing(self._db()) as db, db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute("SELECT operation FROM live_intents WHERE fingerprint=? AND scope=? AND state='uncertain' AND order_number IS NULL", (fingerprint, self.scope)).fetchone()
-            if row is None or row[0] not in ('krstockOrderCashBuy', 'krstockOrderCashSell'):
+            row = db.execute("SELECT operation,order_number FROM live_intents WHERE fingerprint=? AND scope=? AND state='uncertain'", (fingerprint, self.scope)).fetchone()
+            if (row is None or not ((row[0] in ('krstockOrderCashBuy', 'krstockOrderCashSell') and row[1] is None)
+                                    or (row[0] == 'krstockOrderCancel' and type(row[1]) is int and row[1] > 0))):
                 raise LiveOrderBlocked('pre-send abort intent identity unavailable')
             db.execute('INSERT INTO live_pre_send_aborts VALUES (?,?,?)', (fingerprint, self.scope, datetime.now(ZoneInfo('Asia/Seoul')).isoformat()))
             db.execute("UPDATE live_intents SET state='terminal',filled=0 WHERE fingerprint=? AND scope=?", (fingerprint, self.scope))
@@ -446,5 +474,7 @@ class LiveOrderGuard:
             if op == 'krstockOrderCashSell' and row['tot_cns_qty'] == 0 and row['can_qty'] == qty:
                 db.execute('INSERT OR IGNORE INTO sell_cancellations VALUES (?)', (fingerprint,))
             # A terminal original order also resolves its known cancellation request.
-            db.execute("UPDATE live_intents SET state='terminal' WHERE scope=? AND day=? AND operation='krstockOrderCancel' AND order_number=? AND state IN ('acknowledged','uncertain')", (self.scope, day, number))
+            db.execute("UPDATE live_intents SET state='terminal' WHERE scope=? AND day=? AND operation='krstockOrderCancel' "
+                       "AND order_number=? AND symbol=? AND state IN ('acknowledged','uncertain')",
+                       (self.scope, day, number, symbol))
             return {'filled': row['tot_cns_qty'], 'cancelled': row['can_qty']}

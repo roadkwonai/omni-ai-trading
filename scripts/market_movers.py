@@ -405,10 +405,10 @@ def preopen_round(read, universe=None):
     rows = kiwoom_scan({c: universe[c] for c in picked}, '_NX',
                        lambda s: str(s.get('dt')) == today and '080000' <= str(s.get('cntr_tm')).zfill(6) < '085100')
     _, candidates, _ = rank(rows)
-    record = watchlist.select(read, candidates, datetime.now(KST), preopen=True)
+    record = {**watchlist.select(read, candidates, datetime.now(KST), preopen=True), 'preopen': True}
     if datetime.now(KST).strftime('%H:%M') >= '09:00':
         raise ValueError('too late for the open')
-    watchlist.write({**record, 'preopen': True})
+    watchlist.write(record)
     research_store.record('watchlist', record)
     return record['selected']
 
@@ -465,7 +465,7 @@ def main():
     from src.config.loader import load_agent_config
     from src.tools.mcp import MCPServerAdapter
     read = MCPServerAdapter('nhplug_readonly', load_agent_config().mcp_servers['nhplug_readonly'])
-    universe, universe_day = None, None
+    universe, universe_day, older_scan = None, None, None
     if not args.once:
         wait_for_open(datetime.now(KST), prepare=lambda: prepare_open(read))  # the service starts at 08:50; without this the loop below exited at once
     stop = threading.Event()
@@ -484,7 +484,7 @@ def main():
             quoted, source = targets(universe, lambda line: print(line, flush=True))
             rows, quote_source = quote_rows(read, quoted, lambda line: print(line, flush=True))
             rankings, candidates, by_code = rank(rows)
-            from early_candidate_scan import discover
+            from early_candidate_scan import discover, discover_accelerating
             from market_context import load_cached
             from strategy_settings import read_settings
 
@@ -493,7 +493,9 @@ def main():
             scan_rows = {row['code']: {**{key: row.get(key) for key in ('price', 'change_pct', 'volume', 'value_mil', 'index')},
                                        'source': quote_source} for row in rows}
             scan_payload = {'time': scan_at.isoformat(), 'quote_source': quote_source, 'early_scan_rows': scan_rows}
-            early = discover(previous, scan_payload, load_cached(ROOT / 'market-context.json'))
+            market = load_cached(ROOT / 'market-context.json')
+            early = discover(previous, scan_payload, market)
+            momentum = discover_accelerating(older_scan, previous, scan_payload, market)
             if quote_source == 'kiwoom':
                 nh_candidates(read, universe, candidates, by_code)
             picks = theme_round(read, universe, candidates, datetime.now(KST), lambda line: print(line, flush=True))
@@ -514,10 +516,13 @@ def main():
                        'seconds': round(time.time() - started, 1), 'rankings': rankings,
                        'candidates': candidates, 'theme_picks': [{'code': p['code'], 'group': p['theme_group']} for p in picks],
                        'rows': {c: by_code[c] for c in [*(c for r in rankings.values() for c in r),
-                                                        *(p['code'] for p in picks), *early]},
-                       'early_scan_time': scan_at.isoformat(), 'early_scan_rows': scan_rows, 'early_candidates': early}
+                                                        *(p['code'] for p in picks), *early, *momentum]},
+                       'early_scan_time': scan_at.isoformat(), 'early_scan_rows': scan_rows, 'early_candidates': early,
+                       'momentum_candidates': momentum}
             write(ROOT / 'movers.json', payload)
-            research_store.record('movers', {key: value for key, value in payload.items() if key != 'early_scan_rows'})
+            older_scan = previous
+            archived = sorted(scan_rows, key=lambda code: (-(scan_rows[code]['value_mil'] or 0), code))[:4 * PRESELECT]
+            research_store.record('movers', {**payload, 'early_scan_rows': {code: scan_rows[code] for code in archived}})
             print(json.dumps({'time': now.isoformat(timespec='seconds'), 'scanned': len(rows),
                               'candidates': list(candidates)}, ensure_ascii=False), flush=True)
             import watchlist

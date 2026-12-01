@@ -22,7 +22,7 @@ def _number(value):
     return type(value) in (int, float) and abs(value) < 1e15 and isfinite(value)
 
 
-def discover(previous, current, market=None):
+def discover(previous, current, market=None, *, limit=MAX_CANDIDATES):
     """Return early candidates with same-session anchors and no external data access."""
     if not isinstance(previous, dict) or not isinstance(current, dict):
         return {}
@@ -104,4 +104,45 @@ def discover(previous, current, market=None):
     ordered = sorted(candidates, key=lambda code: (-candidates[code]['change_acceleration_pp'],
                                                    -candidates[code]['relative_value_rate_pct'],
                                                    candidates[code]['change_pct'], code))
-    return {code: candidates[code] for code in ordered[:MAX_CANDIDATES]}
+    return {code: candidates[code] for code in ordered[:limit]}
+
+
+def discover_accelerating(oldest, previous, current, market=None):
+    """Rank current turnover acceleration against the preceding interval of the same feed."""
+    if not all(isinstance(snapshot, dict) for snapshot in (oldest, previous, current)):
+        return {}
+    first = _time(oldest.get('early_scan_time') or oldest.get('time'))
+    middle = _time(previous.get('early_scan_time') or previous.get('time'))
+    if not first or not middle or first.date() != middle.date() or not timedelta(0) < middle - first <= MAX_GAP:
+        return {}
+    def scan_rows(snapshot):
+        raw = snapshot.get('early_scan_rows')
+        if isinstance(raw, dict):
+            return raw
+        rows = snapshot.get('rows')
+        return {code: row for code, row in rows.items()
+                if isinstance(row, dict) and row.get('source') in ('nh', 'kiwoom')} if isinstance(rows, dict) else {}
+
+    old, prior, latest = map(scan_rows, (oldest, previous, current))
+    candidates = discover({**previous, 'rows': {}, 'early_scan_rows': prior, 'early_candidates': {}},
+                          {**current, 'rows': {}, 'early_scan_rows': latest}, market, limit=None)
+    result = {}
+    for code, item in candidates.items():
+        earlier, later = old.get(code), prior.get(code)
+        if not isinstance(earlier, dict) or not isinstance(later, dict):
+            continue
+        source = earlier.get('source') or oldest.get('quote_source')
+        values = (earlier.get('value_mil'), later.get('value_mil'), earlier.get('volume'), later.get('volume'))
+        if source != item['source'] or not all(_number(v) and v >= 0 for v in values):
+            continue
+        old_value, value, old_volume, volume = values
+        if value <= old_value or volume <= old_volume:
+            continue
+        prior_rate = (value - old_value) / ((middle - first).total_seconds() / 60)
+        rate = item['value_per_min_mil']
+        if rate > prior_rate:
+            result[code] = {**item, 'previous_value_per_min_mil': round(prior_rate, 2),
+                            'value_acceleration_ratio': round(rate / prior_rate, 4)}
+    ranked = sorted(result, key=lambda code: (-result[code]['value_acceleration_ratio'],
+                                               -result[code]['change_acceleration_pp'], code))
+    return {code: result[code] for code in ranked[:MAX_CANDIDATES]}

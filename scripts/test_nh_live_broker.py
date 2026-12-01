@@ -439,3 +439,18 @@ def test_cash_flow_verified_empty_response_is_not_a_request_failure(monkeypatch)
         'rsp_cd': '13578', 'rsp_msg': '조회할 내역이 없습니다.', 'Output_0': [],
         '_nh_pagination': {'complete': True}}})
     assert read_cash_flow(reader, A, date(2026, 11, 30), date(2026, 11, 30)) == ([], [])
+
+
+def test_longterm_account_snapshot_reads_only_history_and_balance():
+    from nh_live_broker import read_trading_account
+
+    reader = FakeReader()
+    snapshot = read_trading_account(reader, A, NOW)
+    assert snapshot['history']['_account'] == A
+    assert snapshot['history']['_day'] == NOW.strftime('%Y%m%d')
+    assert snapshot['history']['_pagination_complete'] is True
+    assert snapshot['balance']['_account'] == A
+    assert snapshot['balance']['_pagination_complete'] is True
+    assert [args.get('operationId', tool) for tool, args in reader.calls] == [
+        'krstockInquiryDailyOrderExecution', 'krstockInquiryBalance',
+    ]

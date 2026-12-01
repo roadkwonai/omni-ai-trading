@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+import re
 
 import click
 
 from .core import approval, reads
 from .core.output import KST, OmniError, Refused, clean, command
 from .more_commands import ai, backup
-from .omni_trading_cli import (cli, code_of, day_of, group, jev, journal, live, lt, nh, ops, report, research, run_script, settings_apply, settings_approve, settings_plans,
+from .omni_trading_cli import (account, cli, code_of, day_of, group, jev, journal, live, lt, nh, ops, report, research, run_script, settings_apply, settings_approve, settings_plans,
                                settings_show_plan)
 
 trade = group('trade', '매매 요청 계획(승인 코드 필요, 실행기·미러가 가드를 거쳐 처리)')
@@ -29,6 +30,51 @@ reason = click.option('--reason', required=True, help='요청 이유(기록에 �
 
 def make(action, reason, **args):
     return approval.plan_action(nh(), action, reason, **args)
+
+
+
+def _account_reason(value):
+    return re.sub(r'(?<![0-9])[0-9]{3}[ -]?[0-9]{2}[ -]?[0-9]{6}(?![0-9])', '***', clean(value))
+
+
+@account.command('add')
+@click.argument('nh_account')
+@click.option('--name', required=True, help='화면에 표시할 이름')
+@reason
+@command
+def account_add(nh_account, name, reason):
+    """가린 번호로 실계좌 추가·재연결 계획(승인 코드)"""
+    return make('account_add', _account_reason(reason), nh_account=nh_account, name=name)
+
+
+@account.command('rename')
+@click.argument('account')
+@click.option('--name', required=True, help='새 표시 이름')
+@reason
+@command
+def account_rename(account, name, reason):
+    """실계좌 이름 변경 계획(승인 코드)"""
+    return make('account_rename', _account_reason(reason), account=account, name=name)
+
+
+@account.command('replace')
+@click.argument('account')
+@click.argument('nh_account')
+@click.option('--name', required=True, help='새 계좌의 표시 이름')
+@reason
+@command
+def account_replace(account, nh_account, name, reason):
+    """기존 실계좌를 가린 번호의 다른 NH 계좌로 교체하는 계획"""
+    return make('account_replace', _account_reason(reason), account=account, nh_account=nh_account, name=name)
+
+
+@account.command('disconnect')
+@click.argument('account')
+@reason
+@command
+def account_disconnect(account, reason):
+    """실계좌 연결 해제 계획(거래 기록 보관)"""
+    return make('account_disconnect', _account_reason(reason), account=account)
 
 
 def sized(qty, everything, amount):

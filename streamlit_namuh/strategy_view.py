@@ -47,7 +47,7 @@ def regime_card(row, current=False, last=False):
     """One 국면×오늘 흐름 cell as a card: exit style colour, add-buy chips, exit and close rules."""
     kind, rest = exit_kind(row['청산'])
     color, icon = EXITS[kind]
-    tone = lambda value: ON if value == '허용' else MAYBE if value == '조건부' else OFF  # noqa: E731
+    tone = lambda value: ON if value == '허용' else MAYBE if value == '조건부' else '#64748b' if value == '제한 꺼짐' else OFF  # noqa: E731
     chips = [(f"{kind} 청산", color), (f"롱 추가 {row['추가 매수(롱)']}", tone(row['추가 매수(롱)'])),
              (f"인버스 추가 {row['추가 매수(인버스)']}", tone(row['추가 매수(인버스)']))]
     badge = '현재 시황 기준' if current else '이전 시황 · 참고' if last else None
@@ -66,19 +66,76 @@ def checklist_html(items, color='#22c55e'):
 
 
 def route_order(rules):
-    """The order the runner checks the entry routes in a cycle (nh_paper_isolated: v2 → rebound → slot_entry → Jev pick)."""
+    """Final candidate priority. Jev's model call can precede this selection."""
     slots = ['신규주 슬롯'] * bool(rules.get('ipo_slot_on')) + ['관심종목 강도 슬롯'] * bool(rules.get('strength_slot_on'))
     return ' → '.join(['낙폭과대 선별 v2', '반등', *slots, 'Jev', '관심종목 강도', '신규주'])
 
 
-def route_cards(rules):
+def applied_rows(settings, status, event, stored_keys=None, *, keys=None, saved_at=None):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from session_times import hhmm
+    from strategy_settings import LABELS, LIMITS
+
+    recorded_at = None
+    effective = {}
+    if isinstance(event, dict) and isinstance(event.get('settings'), dict):
+        try:
+            stamp = datetime.fromisoformat(event.get('time'))
+            if stamp.tzinfo is not None:
+                recorded_at = stamp.astimezone(ZoneInfo('Asia/Seoul')).isoformat()
+                effective = event['settings']
+        except (TypeError, ValueError):
+            pass
+    fields = (
+        ('early_pullback_on', '조기 후보 첫 눌림', lambda v: '켜짐' if v else '꺼짐'),
+        ('strength_review_trial_on', '강도 추가 검토 · 주문 없는 검증', lambda v: '켜짐' if v else '꺼짐'),
+        ('entry_cutoff_hhmm', '일반 신규 매수 마감', hhmm),
+        ('flatten_hhmm', '장 마감 정리 시각', hhmm),
+        ('overnight_max_manwon', '장 마감 보유 한도', lambda v: f'{v:g}만 원'),
+        ('swing_max_days', '스윙 최대 보유일', lambda v: f'{v:g}거래일'),
+    )
+    if keys is not None:
+        formats = {key: (name, display) for key, name, display in fields}
+        fields = tuple((key, *formats.get(
+            key, (LABELS.get(key, key), hhmm if key.endswith('_hhmm') else lambda v: f'{v:g}')))
+            for key in keys)
+    newer_save = False
+    try:
+        saved = datetime.fromisoformat(saved_at)
+        newer_save = bool(saved.tzinfo is not None and recorded_at and saved > datetime.fromisoformat(recorded_at))
+    except (TypeError, ValueError):
+        pass
+    rows = []
+    for key, name, display in fields:
+        if key not in settings:
+            continue
+        if status == 'invalid':
+            source = '설정 읽기 실패 · 기본값'
+        elif status == 'default' or (stored_keys is not None and key not in stored_keys):
+            source = '기본값'
+        else:
+            source = '사용자 저장값' if stored_keys is not None else '설정 파일·기본값 병합'
+        value = effective.get(key)
+        low, high = LIMITS[key]
+        valid = type(value) in (int, float) and low <= value <= high
+        if valid and display is hhmm:
+            valid = value == int(value) and int(value) % 100 < 60
+        aligned = valid and not newer_save and value == settings[key] and event.get('status', status) == status
+        rows.append({'항목': name, '설정 읽기': source, '현재 설정값': display(settings[key]),
+                     '마지막 적용값': display(value) if valid else '미확인',
+                     '적용 기록 시각': recorded_at if valid else '미확인',
+                     '현재 설정 적용': '기록 일치' if aligned else '미확인'})
+    return rows
+
+
+def route_cards(rules, *, modes=None):
     """Jev's entry routes, from saved settings rather than execution status (the intraday vibe routes ended 2026-11-17)."""
     strength = bool(rules['strength_top_n'])
     ipo = bool(rules['ipo_days'])
-    # strategy slots (user 2026-11-17): checked every cycle before Jev's pick, each with its own limits
-    strength_when = (f"Jev 판단보다 먼저 (전략 슬롯 · 동시 {int(rules.get('strength_slot_max', 2))} · 하루 {int(rules.get('strength_slot_daily', 3))}종목)"
+    strength_when = (f"유효한 Jev 후보가 있으면 슬롯 우선 검토 (동시 {int(rules.get('strength_slot_max', 2))} · 하루 {int(rules.get('strength_slot_daily', 3))}종목)"
                      if rules.get('strength_slot_on') else 'Jev가 대기할 때')
-    ipo_when = ('Jev 판단보다 먼저 (전략 슬롯 · 인버스 보유 중에도)' if rules.get('ipo_slot_on') else '위 두 경로에 후보가 없을 때')
+    ipo_when = ('유효한 Jev 후보가 있으면 슬롯 우선 검토 (인버스 보유 중에도)' if rules.get('ipo_slot_on') else '위 두 경로에 후보가 없을 때')
     time_stop = int(rules.get('ipo_time_stop_min', 0))
     oversold = bool(rules.get('oversold_on'))
     v2 = bool(rules.get('oversold_v2_on'))
@@ -101,7 +158,7 @@ def route_cards(rules):
                           ('청산', f"+{rules['oversold_tp_pct']:g}% 또는 낙폭 {rules['oversold_recover_pct']:g}% 회복 · 저가 −{rules['oversold_stop_pct']:g}% · "
                                   f"{int(rules['oversold_hold_days'])}거래일")], '#ec4899', 'south_east', oversold),
         ('1 · Jev 판단', [('언제', 'Jev가 한 종목을 고를 때'), ('조건', f"신뢰도 ≥ {rules['entry_confidence']:.2f} + 지수 방향·거래량 확인"),
-                         ('크기', '분할 1회 매수 금액'), ('청산', '국면별 방식(위 카드)')], '#a855f7', 'psychology', True),
+                         ('크기', '분할 1회 매수 금액'), ('청산', '국면별 방식(위 카드)')], '#a855f7', 'psychology', modes.get('jev') if modes else None),
         ('2 · 관심종목 강도', [('언제', strength_when),
                            ('조건', f"Jev 선정 상위 {int(rules['strength_top_n'])}위 · 확률 ≥ {rules['strength_min_prob']:g} · "
                                    f"+{rules['strength_change_min']:g}~{rules['strength_change_max']:g}% · 분봉·거래량" if strength else '꺼짐'),

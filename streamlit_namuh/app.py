@@ -8,10 +8,11 @@ import math
 import json
 import hashlib
 import re
+import os
 import sqlite3
 import statistics
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, time as clock_time, timedelta
 from pathlib import Path
 from threading import Lock
 from zoneinfo import ZoneInfo
@@ -27,7 +28,7 @@ from automation_status import processes, learning, recent_events, stop_shared_pa
 import dialogs
 import prefs as PREFS
 import theme as THEME
-from guides import help_row, guide_dialog, LIVE_LIMITS, live_dot, values as guide_values
+from guides import help_row, sidebar_guide, LIVE_LIMITS, live_dot
 import status_cards as sc
 import live_labels as LL
 from settings_view import FOLLOW_HELP, LIVE_STOP_GUIDE, SIZING_HELP, TRANCHE_HELP, krw_words
@@ -36,8 +37,9 @@ from nh_paper_isolated import paper_pages
 from etf_universe import SYMBOLS as ETF_CODES, NAMES as ETF_NAMES
 from paper_ai_modes import read_modes, read_pending_modes, write_modes
 from paper_balance_display import MAX_AGE_SECONDS as SNAPSHOT_MAX_AGE, balance_observed_at
+from pending_order_view import pending_orders_view
 from engine_compare import apply_fill, read_events, signed
-from strategy_settings import read_settings, write_settings, DEFAULTS as STRATEGY_DEFAULTS, LIMITS as STRATEGY_LIMITS, LABELS as STRATEGY_LABELS
+from strategy_settings import read_settings, read_settings_snapshot, write_settings, DEFAULTS as STRATEGY_DEFAULTS, LIMITS as STRATEGY_LIMITS, LABELS as STRATEGY_LABELS
 from nh_live_broker import BALANCE_FIELDS as BALANCE
 from nh_live_broker import _pages as read_live_pages, orderable_cash, read_balance
 from src.live.halt import halt_flag_set
@@ -463,14 +465,30 @@ def open_account_trade_history(key):
     st.session_state['main_tab'] = '매매내역'
 
 
+def account_trade_history_button(key, label):
+    if st.button(label, key=f'trade_history_from_{key}', on_click=open_account_trade_history, args=(key,)):
+        st.rerun()  # The main tab is outside the trading desk's fragment.
+
+
+def broker_order_clock(value):
+    digits = str(value or '').replace(':', '')
+    if len(digits) != 6 or not digits.isascii() or not digits.isdigit() or digits == '000000':
+        return None
+    try:
+        return clock_time.fromisoformat(digits)
+    except ValueError:
+        return None
+
+
 def order_fills(orders, day):
     """Filled broker orders as chart/overview fills (order time, average fill price); unparsable rows are skipped."""
     fills = []
     for row in orders:
-        qty, price, raw = row.get('체결수량'), row.get('평균체결가'), str(row.get('주문 시각') or '').replace(':', '')
-        if type(qty) not in (int, float) or qty <= 0 or not raw[:6].isdigit():
+        qty, price = row.get('체결수량'), row.get('평균체결가')
+        clock = broker_order_clock(row.get('주문 시각'))
+        if type(qty) not in (int, float) or qty <= 0 or clock is None:
             continue
-        at = datetime.combine(day, datetime.strptime(raw[:6], '%H%M%S').time(), KST)
+        at = datetime.combine(day, clock, KST)
         fills.append({'시각': at.isoformat(), '종목': row.get('종목코드'), '구분': 'BUY' if '매수' in str(row.get('구분')) else 'SELL',
                       '수량': int(qty), '체결가': price})
     return fills
@@ -479,7 +497,7 @@ def order_fills(orders, day):
 def broker_orders(history):
     order_fields = [('iem_cd', '종목코드'), ('iem_nm', '종목'), ('sby_dit_cd_nm', '구분'),
                     ('orr_qty', '주문수량'), ('tot_cns_qty', '체결수량'), ('ny_cns_qty', '미체결수량'),
-                    ('can_qty', '취소수량'), ('cns_avg_uit_pr', '평균체결가'),
+                    ('can_qty', '취소수량'), ('orr_pr', '주문가'), ('cns_avg_uit_pr', '평균체결가'),
                     ('orr_rjt_rsn_cd_nm', '거부 사유'), ('orr_tmd', '주문 시각'), ('itg_orr_no', '주문번호')]
     orders = history.get('Output_0')
     if orders is not None and (not isinstance(orders, list) or any(not isinstance(row, dict) for row in orders)):
@@ -690,8 +708,10 @@ def mirror_gap_view(key):
         return
     st.caption('비용 전 손익입니다. 가격 차이는 같은 종목·방향의 직전 모의 체결가와 비교하며 +면 실계좌가 유리했습니다. 지연은 모의 체결부터 실계좌 주문까지의 중앙값이고, '
                '비용은 추정값입니다. 매입 수량이 다르면 손익 차이와 가격 차이의 합이 맞지 않을 수 있습니다.')
-    won = lambda v: f'{v:+,}원'
-    seconds = lambda v: '—' if v is None else f'{v}초'
+    def won(v):
+        return f'{v:+,}원'
+    def seconds(v):
+        return '—' if v is None else f'{v}초'
     st.dataframe([{'거래일': d['day'], '모의 손익': won(d['paper_pnl']), '실계좌 손익': won(d['live_pnl']), '매수 가격 차이': won(d['buy_slip']),
                    '매도 가격 차이': won(d['sell_slip']), '따라가지 않은 모의 손익': won(d['not_followed_pnl']), '실계좌 비용(추정)': won(-d['live_cost']),
                    '매수 지연': seconds(d['buy_delay_s']), '매도 지연': seconds(d['sell_delay_s']), '미체결 취소': d['cancelled'],
@@ -708,7 +728,8 @@ def realized_card(books, today):
     if books is None:
         return {'label': '실현손익', 'value': '확인 불가', 'tone': 'alert', 'icon': 'error',
                 'help': '로컬 체결 원장을 읽지 못해 실현손익을 계산하지 못했습니다.'}
-    total = lambda prefix: round(sum(realized_in(book, prefix)[0] for book in books.values()))
+    def total(prefix):
+        return round(sum(realized_in(book, prefix)[0] for book in books.values()))
     day, month, all_ = total(today.isoformat()), total(today.isoformat()[:7]), total(None)
     costs = round(sum(book.get('cost_today', 0) for book in books.values()))
     return {'label': '실현손익', 'value': f'{day:+,}원', 'tone': sc.signed(day),
@@ -1304,17 +1325,18 @@ def holding_stop_display(symbol, average, settings, engine=None, live_stop_pct=N
 
 
 def account_switcher(records, picked):
-    """Accounts as one row of buttons on the trading desk, in step with the sidebar choice (same session key)."""
+    """Keep the trading desk's account buttons in step with the sidebar choice."""
     def follow():
         if st.session_state.get('trading_account_tab'):
             st.session_state.trading_account = st.session_state.trading_account_tab
     st.session_state.trading_account_tab = picked
     from accounts import ENGINE_LABELS
-    engine = lambda r: ENGINE_LABELS.get(r.get('engine'), r.get('engine'))
+    def engine(r):
+        return ENGINE_LABELS.get(r.get('engine'), r.get('engine'))
     st.segmented_control(
         '계좌', list(records), key='trading_account_tab', on_change=follow,
         format_func=lambda k: f"{records[k].get('label', k)} · {engine(records[k])}",
-        help='모의계좌와 실계좌를 여기서 바로 바꿉니다(왼쪽 사이드바 계좌 선택과 같습니다). 실계좌 화면은 조회 전용입니다.')
+        help='모의계좌와 실계좌를 전환합니다. 상단과 왼쪽 사이드바에서 같은 계좌를 선택할 수 있습니다.')
 
 
 def compare_panel():
@@ -1364,17 +1386,27 @@ def strategy_panel():
     head, toggle = st.columns([3, 1], vertical_alignment='center')
     head.subheader('전략 구조')
     auto = auto_on()  # the header's one switch (user 2026-11-17); this page keeps its 60 s pace
-    toggle.caption('자동 갱신 켜짐 · 60초' if auto else '자동 갱신 꺼짐 · 상단에서 켭니다')
     engine = st.segmented_control('엔진', ['Jev 트레이딩', '장기투자'], default='Jev 트레이딩', key='strategy_engine',
                                   help='두 엔진은 판단 주기(1분 · 하루 1회)와 대상(국내 ETF·개별주 · 미국 지수·테마 ETF)이 달라 따로 봅니다.')
     if engine == '장기투자':
+        st.caption('장기 엔진의 계획과 가상 장부는 장기투자 → 계좌·실행에서 봅니다. 실계좌 계획과 증권사 체결은 실계좌 → 계좌 이름 → 주문·체결에서 확인합니다.')
         longterm_algorithm_view()
         return
 
+    view = st.segmented_control('Jev 전략 보기', ['실행 흐름', '전체 전략 목록'], default='실행 흐름',
+                                key='strategy_jev_view')
+    root = get_runtime_root() / 'nhplug' / 'shared-etf-paper'
+    if view == '전체 전략 목록':
+        toggle.caption('저장 원장 조회')
+        from strategy_catalog_view import render
+        render(root)
+        return
+    toggle.caption('자동 갱신 켜짐 · 60초' if auto else '자동 갱신 꺼짐 · 상단에서 켭니다')
+
     @st.fragment(run_every=60 if auto else None)
     def body():
-        root = get_runtime_root() / 'nhplug' / 'shared-etf-paper'
-        current = smap.state(root)
+        from automation_status import processes
+        current = smap.state(root, services=processes())
         route, description = smap.active_route(current)
         kospi, kosdaq = current['indices'].get('코스피'), current['indices'].get('코스닥')
         phase_key, phase_text = current['phase']
@@ -1387,22 +1419,28 @@ def strategy_panel():
         def index_card(name, item):
             if not item:
                 return {'label': name, 'value': '미확인', 'tone': 'off', 'icon': 'help'}
-            tone, icon = sc.regime(item['regime'])
+            current_quote = item['current']
+            tone, icon = sc.regime(item['regime']) if current_quote else ('off', 'history')
             change = item.get('change_pct')
             return {'label': name, 'value': item['regime'], 'tone': tone, 'icon': icon,
-                    'sub': f"오늘 {item['tone']}" + (f" {change:+.2f}%" if type(change) in (int, float) else ''),
+                    'sub': (f"오늘 {item['tone']}" + (f" {change:+.2f}%" if type(change) in (int, float) else '')
+                            if current_quote else '마지막 관측 · 오늘 흐름 미확인'),
                     'help': '국면은 20·60일선과 20일 수익률 규칙으로, 오늘 흐름은 등락과 투자자 순매수로 정합니다. 국면이 청산 방식과 진입 확인을 바꿉니다.'}
         sc.row([{'label': '시간대', 'value': phase_text, 'tone': phase_look[0], 'icon': phase_look[1], 'pulse': phase_look[2],
-                 'help': f"09:10~{current['clock']['cutoff']} 신규 매수 · {current['clock']['flatten']}부터 당일 정리 · {current['clock']['close']} 이후 장 종료. 시각은 제한 규칙 탭에서 정합니다."},
+                 'help': f"{current['clock']['start']}~{current['clock']['cutoff']} 일반 신규 매수 · {current['clock']['flatten']}부터 당일 정리 · {current['clock']['close']} 이후 실행기 종료. 선별 v2는 별도 매수 창을 따릅니다."},
                 {'label': '메인 엔진', 'value': 'Jev' if current['engine'] == 'jev' else 'vibe-trading', 'tone': 'ai', 'icon': 'smart_toy',
-                 'help': '모의계좌의 매수·매도 판단을 맡는 엔진입니다. 2026-11-17부터 모든 계좌가 Jev로 고정이고, 장기투자는 "장기투자" 탭의 별도 가상 계좌입니다.'},
+                 'help': '공유 모의의 매수·매도 판단입니다. 실계좌 1은 확정 체결을 미러하고 실계좌 2는 독립 장기투자 계획을 사용합니다.'},
                 {'label': '자동매매', 'value': auto_look[2], 'tone': auto_look[0], 'icon': auto_look[1], 'pulse': auto_look[0] == 'ok',
-                 'help': 'ON이면 실행기가 1분마다 판단해 주문합니다. 중단 요청은 STOP 파일이 있다는 뜻입니다.'}])
+                 'help': 'ON은 저장된 자동매매 설정입니다. 실행 상태와 주문은 별도 기록에서 확인합니다.'}])
+        runner_state = current['services'].get('공유 모의 ETF 실행기', '미확인')
+        st.caption(f"공유 모의 실행기 {runner_state} · 오늘 마지막 판단 기록 {current['decision_at'] or '미확인'} (한국시간)")
+        add_value, add_tone, add_icon = {
+            'blocked': ('중단', 'down', 'block'), 'allowed': ('이 제한 통과', 'ok', 'add_circle'),
+            'unknown': ('미확인', 'off', 'help'), 'disabled': ('제한 꺼짐', 'off', 'toggle_off'),
+        }[averaging]
         sc.row([index_card('코스피', kospi), index_card('코스닥', kosdaq),
-                {'label': '추가 매수(롱)', 'value': {'blocked': '중단', 'allowed': '허용', 'unknown': '미확인'}[averaging],
-                 'tone': {'blocked': 'down', 'allowed': 'ok', 'unknown': 'off'}[averaging],
-                 'icon': {'blocked': 'block', 'allowed': 'add_circle', 'unknown': 'help'}[averaging],
-                 'help': '하락장이면서 오늘 약세면 롱 종목의 하락 후 추가 매수를 제한합니다(물타기 방지).'}])
+                {'label': '하락 후 추가 매수(롱)', 'value': add_value, 'tone': add_tone, 'icon': add_icon,
+                 'help': '하락 후 추가 매수의 국면 제한입니다. 실제 주문에는 별도 분할 조건과 한도가 적용됩니다.'}])
         import dialogs as dlg
         dlg.buttons([('자세히 · 매매 기준 전체', 'stg_d_rules', dlg.rules_dialog, (current['settings'], {k: v for k, v in STRATEGY_LABELS.items() if k not in RETIRED_SETTINGS}, STRATEGY_HELP)),
                      ('자세히 · 시황별 대응', 'stg_d_regime', dlg.table_dialog,
@@ -1411,28 +1449,29 @@ def strategy_panel():
                      ('자세히 · 참고 데이터', 'stg_d_sources', dlg.table_dialog,
                       ('전략이 읽는 데이터', [{'데이터': src['name'], '쓰임': src['used_for'], '마지막 갱신': (src['time'] or '')[:16].replace('T', ' ') or '없음',
                                            '경과(분)': src['age_min'], '기준(분)': src['limit_min'], '상태': '정상' if src['fresh'] else phase_text if src.get('idle') and src['time'] else '오래됨·없음'}
-                                          for src in current['sources']], '기준보다 오래된 데이터는 그 데이터를 쓰는 규칙이 판단을 보류합니다.'))],
+                                          for src in current['sources']], '이 표의 기준은 자료 상태를 표시하는 데 씁니다. 실제 판단의 신선도 조건과 보류 사유는 판단 기록에서 확인합니다.'))],
                     columns=3)
         st.info(f'설정·시간 기준 예상 경로 · {description} · 실행 및 실제 판단 여부는 별도 확인', icon=':material/route:')
         if not current['market_fresh']:
-            st.warning('시장 상황 요약이 20분보다 오래돼 국면별 규칙(추가 매수 중단)이 판단되지 않습니다. 실행기도 같은 기준을 씁니다.')
+            st.warning('당일 지수 관측이 없거나 오래돼 현재 국면 대응을 표시할 수 없습니다.')
         diagram = smap.spec(current)
         try:
             html = smap.render(diagram, root / 'strategy-map')
             import guide_ui as GU
             GU.archify_frame(html, '전략 구조 도식')
-            st.caption('Archify 도식 · 초록 굵은 경로는 설정·시간 기준 예상 흐름이며 실제 실행이나 주문을 뜻하지 않습니다. 주문은 09:00 개장부터 냅니다(장전 준비는 그 전에 끝남).')
             st.caption('데이터 갱신 · ' + ' · '.join(f"{src['name']} {src['age_min']}분 전" if src['age_min'] is not None
                                                   else f"{src['name']} 기록 없음" for src in current['sources']))
         except Exception as exc:
             THEME.graphviz(smap.dot(diagram), width='stretch')
-            st.caption(f'Archify를 쓸 수 없어 기본 도식으로 표시합니다 ({type(exc).__name__}). 초록 경로는 설정·시간 기준 예상 흐름입니다.')
+            st.caption(f'Archify를 쓸 수 없어 기본 도식으로 표시합니다 ({type(exc).__name__}).')
+        clock_note = phase_text if phase_key in ('closed_day', 'calendar_unknown') else f"주문 시작 기준 {current['clock']['start']}"
+        st.caption(f'{clock_note} · 초록 경로는 설정·시간 기준 예상 흐름입니다. 실제 실행과 주문은 원장에서 확인할 수 있습니다.')
 
         import settings_view as sv
         import strategy_view as sview
         sv.inject()
         st.markdown(sview.CSS, unsafe_allow_html=True)
-        rules = strategy_settings()[0]
+        rules = current['settings']
         rows = smap.regime_rows(current)
         now_row = next((i for i, r in enumerate(rows) if r['현재']), None)
         last_row = None if now_row is not None else sview.matching(rows, (kospi or {}).get('regime'), (kospi or {}).get('tone'))
@@ -1462,17 +1501,22 @@ def strategy_panel():
                     if r['국면'] == regime:
                         col.markdown(sview.regime_card(r, i == now_row, i == last_row), unsafe_allow_html=True)
         st.markdown('##### 엔진별 진입 경로')
-        st.caption(f'켜짐은 해당 규칙의 설정 상태이며 현재 판단·주문이 실행 중이라는 뜻은 아닙니다. {sview.route_order(rules)} 순으로 확인합니다.')
-        routes = sview.route_cards(rules)
+        st.caption(f'최종 주문 후보 우선순위 · {sview.route_order(rules)}. Jev 판단 호출과 후보 선택은 별도 단계입니다. 슬롯은 유효한 Jev 후보가 있을 때 우선 검토합니다.')
+        routes = sview.route_cards(rules, modes=current['modes'])
         cols = st.columns([1, 0.06] * (len(routes) - 1) + [1])
         for i, (title, items, color, icon, on) in enumerate(routes):
-            cols[i * 2].markdown(sv.card_html(title, items, color if on else '#64748b', icon, '켜짐' if on else '꺼짐', on, wide=True),
+            cols[i * 2].markdown(sv.card_html(title, items, color if on else '#64748b', icon, '미확인' if on is None else '켜짐' if on else '꺼짐', bool(on), wide=True),
                                  unsafe_allow_html=True)
             if i < len(routes) - 1:
                 cols[i * 2 + 1].markdown('<div class="sv-arrow" aria-hidden="true">arrow_forward</div>', unsafe_allow_html=True)
-        oversold_algorithm_view(root, rules)
-        oversold_watch_view(root)
-        st.caption(f"주문 가드(회당·하루 한도)는 각 경로에 적용됩니다. 일반 신규 매수는 {current['clock']['cutoff']} 이후 제한되며, 선별 v2는 별도 매수 창을 따르고 반대 방향 보유 차단을 적용하지 않습니다. "
+        oversold_detail = st.expander('낙폭과대 FLOW와 감시 종목', on_change='rerun')
+        if oversold_detail.open:
+            with oversold_detail:
+                oversold_algorithm_view(root, rules)
+                oversold_watch_view(root)
+        st.caption(f"주문 가드(회당·하루 한도)는 각 경로에 적용됩니다. 일반 신규 매수는 {current['clock']['cutoff']} 이후 제한되며, "
+                   f"선별 v2의 오늘 기준 창은 {current['clock']['v2_from']}~{current['clock']['v2_until']}입니다. "
+                   '선별 v2에는 반대 방향 보유 차단을 적용하지 않습니다. '
                    + ('Jev가 반대 방향을 고르고 보유 종목이 손실 중이며 약세장이면 그 보유를 먼저 정리합니다(방향 전환). ' if rules['direction_switch'] else '')
                    + '도식은 오른쪽 위 "가이드 센터" → 매수 전략 · 관심종목 진입 · 신규주 진입.')
 
@@ -1488,65 +1532,101 @@ def strategy_panel():
             st.caption('첫날 밤은 종가매매 조건을 모두 통과해야 하고, 이틀째부터는 강세장이 이어지고 종목 추세가 살아 있으면 이 조건만으로 계속 보유합니다. '
                        '하나라도 빠지면 그날 장 마감 정리 때 팝니다. 보유 중 손절·추적 손절은 매분 그대로 작동합니다.')
 
+        st.caption('공유 모의 이월·스윙은 운영 보유 규칙입니다. NXT 종가매매는 별도 가상 전략입니다. 종가 검증은 저장된 기록으로 수동 재현합니다.')
+        if st.toggle('종가 검증 기록 보기', key='strategy_closing_study'):
+            from closing_swing_view import render as render_closing_study
+            render_closing_study(root)
+
+        details = st.expander('상세 FLOW와 연구·관찰', on_change='rerun')
+        if details.open:
+            with details:
+                import guides
+                choices = ('opening', 'entry', 'exit', 'closing', 'live', 'data', 'research')
+                selected = st.selectbox('확인할 흐름', choices, format_func=guides.TOPICS.__getitem__, key='strategy_detail_topic')
+                values = {**guides.values(), 'order_start': current['clock']['start'], 'cutoff': current['clock']['cutoff']}
+                guides.topic_view(selected, values)
+                guides.diagram(selected, values)
+
+        settings_detail = st.expander('설정값과 실행기 적용 기록', on_change='rerun')
+        if settings_detail.open:
+            with settings_detail:
+                st.caption(f"설정 저장 시각 {current['settings_saved_at'] or '미확인'} · 당일 공유 모의 실행기 적용 기록")
+                st.dataframe(sview.applied_rows(rules, current['settings_status'], current['applied_settings'], current['stored_keys'],
+                                             saved_at=current['settings_saved_at']),
+                             hide_index=True, width='stretch')
+                st.caption('이월·스윙과 진입 조건은 공유 모의 매매 기준, 매수 마감·정리 시각은 제한 규칙에서 편집합니다.')
+                if current['settings_status'] == 'invalid':
+                    st.warning('설정 읽기에 실패하면 실행기는 기본값으로 돌아가고 일부 추가 매수를 끕니다.')
+                from urllib.parse import quote
+                st.link_button('계좌·자동매매 열기', f'?tab={quote("계좌·자동매매")}')
+
         st.markdown('##### 참고 데이터')
         sc.row([{'label': src['name'], 'icon': 'database',
                  'value': '정상' if src['fresh'] else '없음' if src['time'] is None else phase_text if src.get('idle')
                  else f"오래됨 · {src['age_min']}분",
                  'tone': 'ok' if src['fresh'] else 'off' if src['time'] is None or src.get('idle') else 'warn',
                  'sub': f"{(src['time'] or '')[11:16] or '—'} 갱신 · 기준 {src['limit_min']}분",
-                 'help': f"쓰임: {src['used_for']}. 기준보다 오래되면 이 데이터를 쓰는 규칙이 판단을 보류합니다."
-                         + (' 장 밖에서는 장중 작업(09:00~)이 갱신하지 않아 마지막 값을 그대로 보여 줍니다.' if src.get('idle') else '')}
+                 'help': f"쓰임: {src['used_for']}. 표시 기준은 참고 데이터의 상태를 확인하는 데 씁니다."
+                         + (' 장외에는 마지막 관측값을 표시합니다.' if src.get('idle') else '')}
                 for src in current['sources']])
         settings = current['settings']
-        with st.expander('알고리즘 상세'):
-            st.markdown(
-                f"- **진입**: Jev 후보 신뢰도 {settings['entry_confidence']:.2f} 이상 + 최근 분봉 상승. "
-                f"보유 종목 추가 진입은 실행기 분할 정책을 따르고, 반대 방향(롱↔인버스)은 차단합니다. 손절 폭이 호가 차이 2배보다 좁으면 거부, {current['clock']['cutoff']} 이후 신규 매수 없음.\n"
-                f"- **분할 추가 매수**: {split_policy_summary()}\n"
-                "- **청산(방어형: 하락·횡보장)**: 종목별 목표에서 **전량** 익절. 목표 = 최근 20일 장중 상승폭 중앙값×국면 계수(하락 0.4·횡보 0.5·그 외 0.6, 0.8~3%). "
-                f"데이터가 없으면 +{settings['take_profit_half_pct']:g}% 절반·+{settings['take_profit_all_pct']:g}% 나머지. "
-                f"−{settings['stop_loss_pct']:g}% 손절, Jev 매도 신뢰도 {settings['sell_confidence']:.2f} 이상 전량.\n"
-                f"- **청산(추세형: 상승장이거나 지수 강세일)**: +{settings['trend_half_pct']:g}% 절반, 나머지는 그 가격에 닿은 뒤 고점 대비 "
-                f"−{settings['trend_trail_pct']:g}% 추적 손절(2배 ETF는 ×1.5), 손절·본전 규칙은 같음. 보유 중 강세로 바뀌면 추세형으로 전환(되돌리지 않음).\n"
-                f"- **장 마감**: 기본은 {current['clock']['flatten']}부터 당일 정리. 위 종가매매 조건을 모두 충족한 종목만 "
-                f"{settings['overnight_max_manwon']:g}만원 한도 안에서 다음 날까지 보유. 익절·손절 비율은 매수 시점에 고정되고, "
-                "보유 중에는 추세형으로의 전환만 일어납니다. 종가매매 조건과 한도는 그날의 데이터와 설정으로 판단합니다.\n"
-                f"- **보호 장치**: {guard_text()}(공유 모의계좌 주문 가드), 미확인 주문이 있으면 정지.\n"
-                "- **기록**: 원장(events·events_v2), AI 입력(model_inputs), 포지션 경로·판단 정산(position_paths·decision_outcomes).\n"
-                "- **실계좌**: 실계좌 1은 미러 실행기가 Jev 모의 체결을 계좌 한도로 따라가며, 실계좌별 실주문 스위치가 꺼져 있으면 계획만 기록합니다. 장기투자 실계좌는 장기투자 실행기가 그날 장기 엔진 계획을 같은 보호 경로로 따릅니다.")
-        from research_store import history
-        replay = next(iter(history('exit_replay', 1, Path.home() / '.vibe-trading/nhplug/shared-etf-paper/market-research.sqlite3')), None)
-        with st.expander('청산 규칙 재현 평가 (지난 60일 5분봉)'):
-            if not replay:
-                st.caption('아직 평가 기록이 없습니다. scripts/exit_replay.py를 실행하면 생깁니다.')
-            else:
-                names = {'split': '1%·2% 분할', 'target': '데이터 목표 전량', 'trend': '추세형(+2% 절반·추적)'}
-                st.dataframe(pd.DataFrame([{'국면': r['regime'], '규칙': names.get(r['rule'], r['rule']), '건수': r['trades'],
-                                            '평균 %': r['avg_return_pct'], '승률': f"{r['win_rate']:.0%}", '중앙 %': r['median_pct'],
-                                            '최악 %': r['worst_pct']} for r in replay['table']]), hide_index=True, width='stretch')
-                st.caption(f"평가 {replay['time'][:16]} · 매일 10·11·13시에 국면 방향과 맞는 ETF를 샀다고 가정하고 14:40까지 규칙대로 청산. "
-                           'Yahoo Finance 5분봉, 비용 미반영, 손절과 목표가 한 봉에 같이 닿으면 손절로 계산. 실제 진입(Jev 선택)과 다르므로 규칙 비교용입니다.')
-        reports = (sorted([*(root / 'reviews').glob('improvement-*.md'), *(root / 'reviews').glob('oversold-weekly-*.md')],
-                          key=lambda f: (f.stem.rsplit('-', 3)[-3:], f.stem), reverse=True) if (root / 'reviews').is_dir() else [])
-        with st.expander(f"장 마감 개선안 · 저장된 연구 및 감사 보고서 ({len(reports)}건)", icon=':material/lightbulb:', expanded=bool(reports)):
-            if not reports:
-                st.caption('아직 저장된 보고서가 없습니다. 개선안·주간 감사의 Codex 자동 작성 예약은 현재 없습니다. '
-                           '보고서는 제안만 하고 설정은 바꾸지 않습니다.')
-            else:
-                pick = st.selectbox('보고서', reports, key='improvement_report',
-                                    format_func=lambda f: (f"{f.stem.removeprefix('oversold-weekly-')} · 낙폭과대 주간 감사" if f.stem.startswith('oversold-weekly-')
-                                                           else f"{f.stem.removeprefix('improvement-')} · 장 마감 개선안"))
-                st.markdown(for_streamlit(pick.read_text(encoding='utf-8')))
-                st.caption(f'원본: {pick.name} · 데이터는 scripts/daily_improvement.py가 모읍니다. 제안을 적용하려면 대화에서 승인해 주세요.')
-        reviews = history('daily_review', 3, root / 'market-research.sqlite3')
-        with st.expander(f"장 마감 복기 · 최근 {len(reviews)}일 (Jev에 다음 날 전달)"):
-            if not reviews:
-                st.caption('아직 복기 기록이 없습니다. 장 마감 뒤(15:10) 학습 관찰기가 만듭니다.')
-            for review in reviews:
-                facts = review.get('facts') or {}
-                st.markdown(f"**{review.get('day')}** · {review.get('regime') or '국면 미확인'} · 청산 {facts.get('closed', 0)}건 "
-                            f"(이익 {facts.get('wins', 0)}) · 실현 {facts.get('realized_krw', 0):+,}원")
-                st.markdown('\n'.join(f'- {lesson}' for lesson in review.get('lessons') or []))
+        algorithm_detail = st.expander('알고리즘 상세', on_change='rerun')
+        if algorithm_detail.open:
+            with algorithm_detail:
+                st.markdown(
+                    f"- **진입**: Jev 후보 신뢰도 {settings['entry_confidence']:.2f} 이상 + 최근 분봉 상승. "
+                    f"보유 종목 추가 진입은 실행기 분할 정책을 따릅니다. 손절 폭이 호가 차이 2배보다 좁으면 거부합니다. 일반 신규 매수는 {current['clock']['cutoff']} 이후 제한되고 선별 v2는 별도 창을 적용합니다.\n"
+                    f"- **분할 추가 매수**: {split_policy_summary()}\n"
+                    "- **청산(방어형: 하락·횡보장)**: 종목별 목표에서 **전량** 익절. 목표 = 최근 20일 장중 상승폭 중앙값×국면 계수(하락 0.4·횡보 0.5·그 외 0.6, 0.8~3%). "
+                    f"데이터가 없으면 +{settings['take_profit_half_pct']:g}% 절반·+{settings['take_profit_all_pct']:g}% 나머지. "
+                    f"−{settings['stop_loss_pct']:g}% 손절, Jev 매도 신뢰도 {settings['sell_confidence']:.2f} 이상 전량.\n"
+                    f"- **청산(추세형: 상승장이거나 지수 강세일)**: +{settings['trend_half_pct']:g}% 절반, 나머지는 그 가격에 닿은 뒤 고점 대비 "
+                    f"−{settings['trend_trail_pct']:g}% 추적 손절(2배 ETF는 ×1.5), 손절·본전 규칙은 같음. 보유 중 강세로 바뀌면 추세형으로 전환(되돌리지 않음).\n"
+                    f"- **장 마감**: 기본은 {current['clock']['flatten']}부터 당일 정리. 일반 추세형은 첫 이월 조건을 모두 충족한 종목만 "
+                    f"{settings['overnight_max_manwon']:g}만원 한도 안에서 다음 날까지 보유. 익절·손절 비율은 매수 시점에 고정되고, "
+                    "보유 중에는 추세형으로의 전환만 일어납니다. 종가매매 조건과 한도는 그날의 데이터와 설정으로 판단합니다.\n"
+                    f"- **보호 장치**: {guard_text()}(공유 모의계좌 주문 가드), 미확인 주문이 있으면 정지.\n"
+                    "- **기록**: 원장(events·events_v2), AI 입력(model_inputs), 포지션 경로·판단 정산(position_paths·decision_outcomes).\n"
+                    "- **실계좌**: 실계좌 1은 미러 실행기가 Jev 모의 체결을 계좌 한도로 따라가며, 실계좌별 실주문 스위치가 꺼져 있으면 계획만 기록합니다. 장기투자 실계좌는 장기투자 실행기가 그날 장기 엔진 계획을 같은 보호 경로로 따릅니다.")
+        replay_detail = st.expander('청산 규칙 재현 평가 (지난 60일 5분봉)', on_change='rerun')
+        if replay_detail.open:
+            with replay_detail:
+                from research_store import history
+                replay = next(iter(history('exit_replay', 1, root / 'market-research.sqlite3')), None)
+                if not replay:
+                    st.caption('아직 평가 기록이 없습니다. scripts/exit_replay.py를 실행하면 생깁니다.')
+                else:
+                    names = {'split': '1%·2% 분할', 'target': '데이터 목표 전량', 'trend': '추세형(+2% 절반·추적)'}
+                    st.dataframe(pd.DataFrame([{'국면': r['regime'], '규칙': names.get(r['rule'], r['rule']), '건수': r['trades'],
+                                                '평균 %': r['avg_return_pct'], '승률': f"{r['win_rate']:.0%}", '중앙 %': r['median_pct'],
+                                                '최악 %': r['worst_pct']} for r in replay['table']]), hide_index=True, width='stretch')
+                    st.caption(f"평가 {replay['time'][:16]} · 매일 10·11·13시에 국면 방향과 맞는 ETF를 샀다고 가정하고 14:40까지 규칙대로 청산. "
+                               'Yahoo Finance 5분봉, 비용 미반영, 손절과 목표가 한 봉에 같이 닿으면 손절로 계산. 실제 진입(Jev 선택)과 다르므로 규칙 비교용입니다.')
+        improvements = st.expander('장 마감 개선안과 감사 보고서', icon=':material/lightbulb:', on_change='rerun')
+        if improvements.open:
+            with improvements:
+                reports = (sorted([*(root / 'reviews').glob('improvement-*.md'), *(root / 'reviews').glob('oversold-weekly-*.md')],
+                                  key=lambda f: (f.stem.rsplit('-', 3)[-3:], f.stem), reverse=True) if (root / 'reviews').is_dir() else [])
+                if not reports:
+                    st.caption('저장된 보고서가 없습니다. 예약 실행 여부는 운영 → 자동 작업에서 확인합니다.')
+                else:
+                    pick = st.selectbox('보고서', reports, key='improvement_report',
+                                        format_func=lambda f: (f"{f.stem.removeprefix('oversold-weekly-')} · 낙폭과대 주간 감사" if f.stem.startswith('oversold-weekly-')
+                                                               else f"{f.stem.removeprefix('improvement-')} · 장 마감 개선안"))
+                    st.markdown(for_streamlit(pick.read_text(encoding='utf-8')))
+                    st.caption(f'원본: {pick.name} · 데이터는 scripts/daily_improvement.py가 모읍니다. 제안을 적용하려면 대화에서 승인해 주세요.')
+        daily_review = st.expander('장 마감 복기 · 최근 3일', on_change='rerun')
+        if daily_review.open:
+            with daily_review:
+                from research_store import history
+                reviews = history('daily_review', 3, root / 'market-research.sqlite3')
+                if not reviews:
+                    st.caption('아직 복기 기록이 없습니다. 장 마감 뒤(15:10) 학습 관찰기가 만듭니다.')
+                for review in reviews:
+                    facts = review.get('facts') or {}
+                    st.markdown(f"**{review.get('day')}** · {review.get('regime') or '국면 미확인'} · 청산 {facts.get('closed', 0)}건 "
+                                f"(이익 {facts.get('wins', 0)}) · 실현 {facts.get('realized_krw', 0):+,}원")
+                    st.markdown('\n'.join(f'- {lesson}' for lesson in review.get('lessons') or []))
         st.caption(f"상태 읽은 시각 {current['time'][11:19]} · 휴장일은 실행기가 따로 확인합니다.")
 
     body()
@@ -1561,7 +1641,7 @@ def market_panel():
     head.subheader('시장 상황')
     data = market_context.load()
     if button.button('시장 자료 갱신', width='stretch', icon=':material/refresh:',
-                     help='네이버 금융과 Yahoo Finance의 시장 자료를 다시 조회합니다.'):
+                     help='시황과 해외 자료를 다시 조회하고, 필요한 경우 대체 출처도 확인합니다.'):
         with st.spinner('시장 자료를 조회하는 중'):
             data = market_context.collect()
             market_context.write(data)
@@ -1628,24 +1708,35 @@ def market_indicators(data):
 
 
 def market_index_panel(item):
-    from market_view import breadth, index_display, number
+    from market_view import breadth, index_display, number, timestamp
 
     regime = item.get('regime') or {}
     day, close, delta = index_display(item)
+    observed = timestamp(item.get('traded_at'))
+    preopen = observed and day != observed.date().isoformat()
+    fallback = item.get('fallback')
     st.markdown(f"### {item['name']} {number(close, ',.2f')} {change_text(delta)}")
     flow = f" · 오늘 흐름 {item['flow']}" if day == datetime.now(KST).date().isoformat() and item.get('flow') else ''
     st.caption(f"기준일 {day or '미확인'} · 일봉 국면 {regime.get('label', '미확인')}{flow}")
     if item.get('reused_from'):
-        st.caption(f"마지막 정상 조회 {item['reused_from']}")
-    if isinstance(item.get('fallback'), dict):
-        st.caption(f"대체 출처 · {item['fallback'].get('source')} · {item['fallback'].get('note', '')}")
+        reused_at = timestamp(item['reused_from'])
+        st.caption(f"이전 자료 · 마지막 정상 조회 {reused_at:%Y-%m-%d %H:%M} KST" if reused_at else '이전 자료 · 마지막 정상 조회 시각 미확인')
+    if isinstance(fallback, dict):
+        st.caption(f"대체 출처 · {fallback.get('source')} · {fallback.get('note', '')}")
     if regime.get('reasons'):
         st.caption(' · '.join(regime['reasons']))
-    if item.get('history'):
-        index_chart(item['history'])
-    if day and day < str(item.get('traded_at') or '')[:10]:
-        st.caption('장전 · 당일 거래대금·등락 종목 수·수급 집계 대기')
+    history = item.get('history') or []
+    if preopen:
+        history = [(on, price) for on, price in history if str(on)[:10] <= day]
+    if history:
+        index_chart(history)
+    if preopen:
+        st.caption('장전 · 전 거래일 종가 기준 · 당일 거래대금·등락 종목 수·수급 집계 대기' if day
+                   else '장전 · 전 거래일 종가 미확인 · 당일 수급 집계 대기')
     else:
+        if observed:
+            basis = '대체 자료 기준 시각' if isinstance(fallback, dict) else '시세 기준 시각'
+            st.caption(f'{basis} {observed:%Y-%m-%d %H:%M} KST')
         up, down = breadth(item) or (None, None)
         for col, label, value in zip(st.columns(3), ('거래대금 (억 원)', '상승 종목', '하락 종목'),
                                      (item.get('value_100m'), up, down)):
@@ -1686,13 +1777,42 @@ def confidence_chart(decisions, settings):
     st.caption('점선은 지금 적용 중인 매수·매도 기준입니다. 점선 위로 올라온 판단만 매매로 이어질 수 있습니다.')
 
 
-def accounts_panel(read):
+def live_account_controls(read, prefix, paper_number):
+    # Management requires the dashboard and the order executors to run the same account-lock protocol.
+    if os.environ.get('VIBE_LIVE_ACCOUNT_MANAGEMENT') != '1':
+        return
+    from live_account_management import render
+
+    def linked():
+        payload = shared_snapshot('account-discovery', 'nhplug_readonly', lambda: call(read, 'list_accounts', {}), max_age=5)
+        rows = payload.get('Output_0')
+        if not isinstance(rows, list):
+            raise ValueError('NH 연결 계좌를 확인하지 못했습니다.')
+        return rows
+
+    render(get_runtime_root() / 'nhplug', read, linked, prefix=prefix, paper_number=paper_number)
+
+
+def live_runner_service(key, record):
+    if record.get('engine') == 'longterm':
+        return f'longterm-{key}'
+    return f"live-follow-{key.removeprefix('live-')}"
+
+
+def live_runner_state(key, record, states):
+    from automation_status import NAMES
+
+    service = live_runner_service(key, record)
+    return states.get(NAMES.get(service, service), '확인 불가')
+
+
+def accounts_panel(read, states):
     """Per-account main engine, auto switch and budget; live accounts are observation-only with their results."""
     from accounts import load
     records = load()
     st.subheader('계좌·자동매매')
-    st.caption('계좌마다 자동매매와 금액을 정합니다. 공유 모의계좌는 Jev 트레이딩이고, 실계좌는 계좌마다 운용 방식(Jev 트레이딩 미러 · 장기투자)을 고릅니다. '
-               '실계좌는 각 계좌 탭 맨 위 "실주문 스위치"(확인 문구 필요)를 켠 계좌만 실제 주문을 내고, 꺼진 계좌는 메인 엔진 체결을 그 계좌 한도로 계획만 기록합니다.')
+    st.caption('공유 모의계좌는 Jev 트레이딩입니다. 각 실계좌에서 Jev 미러 또는 장기투자를 선택합니다. '
+               '자동매매와 실주문 스위치는 계좌별 설정입니다. 실주문 등록 여부, 실행기와 HALT 상태는 계좌 탭 상단에서 확인합니다.')
     import engine_view  # 운영 엔진: Jev only, vibe-trading only, both or neither (2026-11-17)
     engine_view.render(get_runtime_root() / 'nhplug', records)
     events = []
@@ -1701,9 +1821,10 @@ def accounts_panel(read):
     except (OSError, ValueError):
         pass
     import settings_view as sv
-    from engine_compare import _follow_mode
+    from engine_compare import latest_follow
     import longterm_account_view as LTV  # a long-term account runs no Jev mirror: its mode is its own (2026-11-18)
-    modes = {k: LTV.mode_of(r) if r.get('engine') == 'longterm' else _follow_mode(get_runtime_root() / 'nhplug', k)
+    events_by_account = latest_follow(get_runtime_root() / 'nhplug')
+    modes = {k: LTV.settings_mode(r) if r.get('engine') == 'longterm' else LL.recorded_mode(events_by_account.get(k))
              for k, r in records.items() if r.get('kind') == 'live'}
     sv.inject()
     tabs = st.tabs(['한눈에 보기', *[account_settings_label(k, r) for k, r in records.items()]],
@@ -1721,7 +1842,7 @@ def accounts_panel(read):
             from guides import engines_view, values as guide_values
             engines_view(guide_values())
             st.caption('두 엔진은 서로 주문에 관여하지 않습니다. 장기투자는 Jev 자료를 하루 요약으로만 참고합니다. 기간 성과 비교는 "성과 비교" 탭, 장기투자 설정은 "장기투자" 탭에서 봅니다.')
-        with st.expander('모의계좌와 실계좌 설정 비교', icon=':material/compare_arrows:'):
+        with st.expander('모의계좌와 Jev 미러 설정 비교', icon=':material/compare_arrows:'):
             paper_live_table(records)
     for tab, (key, record) in zip(tabs[1:], records.items()):
         if not tab.open:
@@ -1736,7 +1857,7 @@ def accounts_panel(read):
                 sv.flow(record, strategy_settings()[0], modes.get(key))
             longterm = live and record.get('engine') == 'longterm'
             if live:
-                live_order_switch(key, record)
+                live_order_switch(key, record, service_state=live_runner_state(key, record, states))
                 set_tab, run_tab, limit_tab = st.tabs(['금액·포트폴리오·보호 한도', '오늘 주문 계획', '보호 한도 요약'] if longterm else
                                                       ['금액·한도·미러 규칙', '오늘 가상 실행', '제한 규칙'])
             else:
@@ -1781,30 +1902,30 @@ def restrictions_tab(key, record, events):
               paper_limits(record), record.get('budget'), prefix=f'{key}_')
 
 
-def live_order_switch(key, record):
+def live_order_switch(key, record, *, service_state):
     """실주문 스위치: real orders only when the mirror service is armed (--execute), automation is on and this is on.
     Turning on needs the typed phrase; turning off is one click. Every change is audited (accounts.set_live_orders)."""
     from accounts import set_live_orders
     label = record.get('label', key)
-    longterm = record.get('engine') == 'longterm'
-    if longterm:  # 2026-11-18: the long-term executor is armed by --execute in its launchd registration (not the mirror state)
-        import longterm_account_view as LTV
-        armed = '--execute' in (LTV.registered_args(f'longterm-{key}') or [])
-    else:
-        armed = bool((follow_state(key) or {}).get('armed'))
+    from longterm_account_view import registered_args
+    from settings_view import live_execution_label
+
+    args = registered_args(live_runner_service(key, record))
+    armed = '--execute' in args if isinstance(args, list) else None
     on, halted = record.get('live_orders') is True, halt_flag_set('nhplug')
-    live = armed and on and record.get('auto') and not halted
-    service = '장기투자 실행기' if longterm else '미러 서비스'
+    execution = live_execution_label(record, service_state, armed, halted)
+    ready = execution == '실주문 기본 조건 충족'
+    registration = '실주문 등록(--execute)' if armed else '관찰 모드 등록' if armed is False else '등록 확인 불가'
     with st.container(border=True):
         sc.row([{'label': '실주문 스위치', 'value': '켜짐' if on else '꺼짐', 'icon': 'bolt' if on else 'power_settings_new',
-                 'tone': 'up' if on else 'off', 'pulse': on, 'help': '켜면 이 계좌에 실제 주문이 실행됩니다. 끄면 다음 회차(약 1분)부터 계획만 기록합니다.'},
-                {'label': service, 'value': '실주문 대기(--execute)' if armed else '계획만 등록' if longterm else '관찰 전용', 'icon': 'dns',
-                 'tone': 'ok' if armed else 'warn', 'help': '서비스가 실주문 가능 상태로 등록돼 있어야 스위치가 효과를 냅니다.'},
+                 'tone': 'up' if on else 'off', 'help': '계좌에 저장된 실주문 설정입니다. 실제 주문에는 실행기와 주문 보호 확인이 필요합니다.'},
+                {'label': '실행기', 'value': service_state, 'sub': registration, 'icon': 'dns',
+                 'tone': 'ok' if service_state == '실행 중' else 'warn'},
                 {'label': '주문 보호(HALT)', 'value': '켜짐 · 주문 막힘' if halted else '꺼짐', 'icon': 'gpp_bad' if halted else 'verified_user',
                  'tone': 'alert' if halted else 'ok'},
-                {'label': '지금 상태', 'value': '실주문 중' if live else '계획만 기록', 'icon': 'radio_button_checked' if live else 'visibility',
-                 'tone': 'up' if live else 'warn', 'pulse': live,
-                 'help': '실주문은 서비스 실주문 대기 + 자동매매 ON + 실주문 스위치 켜짐 + HALT 꺼짐일 때만 실행됩니다.'}])
+                {'label': '실행 상태', 'value': execution, 'icon': 'radio_button_checked' if ready else 'visibility',
+                 'tone': 'ok' if ready else 'warn',
+                 'help': '기본 조건을 충족해도 실제 주문은 회차별 매매 조건과 주문 보호 검사를 통과해야 합니다.'}])
         if on:
             st.warning(f'{label}은 실주문 스위치가 켜져 있습니다. 운용금·하루 손실·1주 가격 상한·회당 한도·새 종목 수·미체결 차단은 그대로 적용됩니다.',
                        icon=':material/warning:')
@@ -1823,13 +1944,13 @@ def live_order_switch(key, record):
                 st.session_state.pop(f'live_orders_phrase_{key}', None)
                 st.toast(f'{label} 실주문을 켰습니다. 다음 회차(약 1분)부터 적용됩니다.', icon=':material/bolt:')
                 st.rerun()
-        if not armed:
-            st.caption('장기투자 실행기가 아직 계획만(--execute 없이) 등록돼 있어 스위치를 켜도 실주문은 실행되지 않습니다(재등록은 별도 승인).'
-                       if longterm else '미러 서비스가 아직 관찰 전용으로 돌고 있어 스위치를 켜도 실주문은 실행되지 않습니다(서비스 재등록 필요).')
-
 
 def paper_live_table(records):
-    """How the shared paper account and the live accounts differ, with today's saved numbers."""
+    """How the shared paper account and Jev mirrors differ, with today's saved numbers."""
+    lives = [r for r in records.values() if r['kind'] == 'live' and r.get('engine') == 'jev']
+    if not lives:
+        st.caption('비교할 Jev 미러 계좌가 없습니다.')
+        return
     import session_times
     _clock = session_times.load(get_runtime_root() / 'nhplug' / 'shared-etf-paper')
     from accounts import live_limits, paper_limits
@@ -1839,9 +1960,8 @@ def paper_live_table(records):
     paper = next((r for r in records.values() if r['kind'] != 'live'), {'budget': {}})
     limits = paper_limits(paper)
     from tunables import setting
-    lives = [r for r in records.values() if r['kind'] == 'live']
-    each = lambda f: ' / '.join(f(r) for r in lives) or '—'
-    stop = effective_rules(lives[0])['stop_loss_pct'] if lives else 2.0
+    def each(f):
+        return ' / '.join(f(r) for r in lives)
     st.dataframe([
         {'항목': '주문 경로', '모의계좌 (공유)': '자동 실행기가 실제 모의 주문', '실계좌': '미러 실행기(nh_live_follow) · 기본은 계획만 기록 (실주문 --execute는 별도 승인)'},
         {'항목': '매수 판단', '모의계좌 (공유)': f"Jev ≥ {settings['entry_confidence']:.2f} + 지수·거래량 확인, 또는 관심종목 강도·신규주",
@@ -1859,7 +1979,8 @@ def paper_live_table(records):
          '실계좌': '모의가 분할 매수하면 같이 추가 (모의 규칙 그대로)'},
         {'항목': '익절', '모의계좌 (공유)': '방어형 데이터 목표 / 추세형 절반+추적 / 신규주형 / 약세 시장 +1%·+2%',
          '실계좌': '모의가 파는 만큼 같은 비율로 매도 (모의 청산 계획 그대로)'},
-        {'항목': '손절', '모의계좌 (공유)': f"−{settings['stop_loss_pct']:g}% 전량", '실계좌': f"계좌 설정 −{stop:g}% (최대 2%) · 일반 전략 횡보·하락장 시 최대 1% · 낙폭과대 전용 계획 및 계좌 보호"},
+        {'항목': '손절', '모의계좌 (공유)': f"−{settings['stop_loss_pct']:g}% 전량",
+         '실계좌': '계좌 설정 ' + each(lambda r: f"−{effective_rules(r)['stop_loss_pct']:g}%") + ' (최대 2%) · 일반 전략 횡보·하락장 시 최대 1% · 낙폭과대 전용 계획 및 계좌 보호'},
         {'항목': 'Jev 매도 의견', '모의계좌 (공유)': f"신뢰도 ≥ {settings['sell_confidence']:.2f} 전량", '실계좌': '모의가 Jev 의견으로 팔면 같이 매도'},
         {'항목': '하루 손실 한도', '모의계좌 (공유)': f"{words(limits['daily_loss_krw'])} 도달 시 신규 매수 중단",
          '실계좌': each(lambda r: words(r['budget']['daily_loss_krw'])) + ' 도달 시 전량 정리 · 그날 매수 중단'},
@@ -1934,34 +2055,29 @@ def sizing_example_view(record, budget, rules, sizing, tranche, limits=None, *, 
                '· 운용금과 하루 손실 한도는 주문할 때 가드가 한 번 더 확인합니다.')
 
 
-def follow_mode_view(key, prefix=''):
-    """Live-order mode of the paper-following runner; switching it on is a separate user approval, so the toggle stays disabled."""
+def follow_mode_view(key, record):
+    """Show the latest mirror record and its source ledger without inferring current runner state."""
     event = follow_state(key)
     stamp = event_time(event.get('time')) if event else None
-    executing = bool(event and event.get('mode') == 'execute' and stamp and (datetime.now(KST) - stamp).total_seconds() < 180)
-    # status only: the switch itself is live_order_switch at the top of the account tab (a greyed toggle here read as "cannot turn on")
-    st.caption(f"미러 실행기 최근 3분: {'실주문으로 실행 중' if executing else '계획만 기록'} · 켜고 끄기는 이 계좌 탭 맨 위 '실주문 스위치'에서 합니다.")
+    root = get_runtime_root() / 'nhplug'
     try:
-        from accounts import load as load_accounts
-        from nh_live_follow import mirror_target, paper_book, paper_source
-        engine = load_accounts().get(key, {}).get('engine')
-        source = paper_source(get_runtime_root() / 'nhplug', engine)
+        from nh_live_follow import mirror_target, paper_book, paper_source, tranche_shares
+        source = paper_source(root, record.get('engine'))
         if source is None or not source.exists():
-            st.caption('미러 목표: Jev 모의 실행기 원장이 없어 새로 사지 않습니다 (이미 산 종목은 손절·손실 한도로만 관리).')
+            st.caption('미러 목표 미확인 · 따라가는 체결 원장이 없습니다.')
         else:
-            from nh_live_follow import tranche_shares
-            book = paper_book(source, tranche_shares(load_accounts().get(key, {}), root=get_runtime_root() / 'nhplug', source=source))
+            book = paper_book(source, tranche_shares(record, root=root, source=source))
             pairs = [f"{code} 모의 {book[code]['qty']}주 → 실계좌 {shares}주" for code, shares in mirror_target(book).items()]
             st.caption('미러 목표: ' + (' · '.join(pairs) if pairs else '모의 보유 없음 → 실계좌 0주'))
     except (ImportError, OSError, ValueError, KeyError, sqlite3.Error):
         st.caption('미러 목표: 모의 체결 원장을 읽지 못했습니다.')
     if not event:
-        st.caption('추종 실행기 기록 없음 · 실주문 꺼짐')
+        st.caption('저장된 미러 실행 기록이 없습니다. 현재 설정은 계좌·자동매매에서 확인합니다.')
         return
-    mode = '실주문' if event.get('mode') == 'execute' else '계획만 기록(dry-run)'
-    detail = ' · '.join(LL.reason(event[k]) if k == 'reason' else str(event[k])
-                        for k in ('action', 'symbol', 'reason', 'execution') if event.get(k))
-    st.caption(f"추종 실행기 마지막 기록 {stamp:%m/%d %H:%M} · {mode} · {detail}" if stamp else f'추종 실행기 · {mode} · {detail}')
+    at = f'{stamp.astimezone(KST):%m/%d %H:%M} KST' if stamp else '시각 미확인'
+    details = [LL.reason(event[k]) if k == 'reason' else str(event[k])
+               for k in ('action', 'symbol', 'reason', 'execution') if event.get(k)]
+    st.caption(' · '.join((f'마지막 미러 기록 {at}', LL.recorded_mode(event), *details)))
 
 
 def shadow_position_rows(result, names):
@@ -2039,15 +2155,16 @@ def signed_pct(pnl, cost):
 def live_order_details(orders, key, day):
     """Fill missing NH order times for display without editing the shared rows."""
     missing = [(index, row['주문번호']) for index, row in enumerate(orders)
-               if not row.get('주문 시각') and type(row.get('주문번호')) is int]
+               if broker_order_clock(row.get('주문 시각')) is None and type(row.get('주문번호')) is int]
     if not missing:
         return orders
     from live_fills import order_times
     times = order_times(get_runtime_root() / 'nhplug', key, day)
     rows = list(orders)
     for index, number in missing:
-        if stamp := times.get(number):
-            rows[index] = {**rows[index], '주문 시각': stamp[11:19]}
+        stamp = times.get(number)
+        if stamp and broker_order_clock(stamp[11:19]) is not None:
+            rows[index] = {**rows[index], '주문 시각': stamp[11:19], '시각 기준': '제출 기록'}
     return rows
 
 
@@ -2064,8 +2181,8 @@ def with_broker_fills(recorded, snapshot, day):
         n, price, number = o.get('체결수량'), o.get('평균체결가'), o.get('주문번호')
         if side and type(number) is int and type(n) in (int, float) and n > 0 and type(price) in (int, float) and o.get('종목코드'):
             old = rows.get((day, number))
-            raw_time = str(o.get('주문 시각') or '').replace(':', '')
-            when = f'{raw_time[:2]}:{raw_time[2:4]}:{raw_time[4:6]}' if len(raw_time) >= 6 and raw_time[:6].isdigit() else '00:00:00'
+            clock = broker_order_clock(o.get('주문 시각'))
+            when = clock.isoformat() if clock is not None else '00:00:00'
             rows[(day, number)] = {'time': old['time'] if old else f'{day}T{when}+09:00', 'symbol': o['종목코드'],
                                    'side': side, 'qty': int(n), 'price': float(price), 'order_no': number}
     return sorted(rows.values(), key=lambda r: (r['time'], r.get('order_no') or 0))
@@ -2108,8 +2225,10 @@ def sell_results(filled, books=None, day=None):
     each symbol's sales of `day` follow its sells in order-number order (NH's live list has no time); without them the
     day's own buys give a running average (a sale of carried shares beyond them stays unknown)."""
     out = {}
-    order_key = lambda o: (str(o.get('주문 시각') or '').replace(':', ''), o.get('주문번호') or 0)
-    ident = lambda o: o.get('주문번호') or id(o)
+    def order_key(o):
+        return (str(o.get('주문 시각') or '').replace(':', ''), o.get('주문번호') or 0)
+    def ident(o):
+        return o.get('주문번호') or id(o)
     for code in {o.get('종목코드') for o in filled}:
         rows = sorted((o for o in filled if o.get('종목코드') == code), key=order_key)
         sells = [o for o in rows if '매도' in str(o.get('구분'))]
@@ -2140,22 +2259,31 @@ def orders_view(snapshot, books=None, day=None):
     if orders is None:
         st.info('증권사 주문 내역을 확인하지 못했습니다. 보유 종목은 위 잔고에서 확인할 수 있습니다.')
         return
+    stamp = snapshot.get('orders_confirmed_at') or snapshot.get('confirmed_at') or snapshot.get('time')
+    if isinstance(stamp, datetime) and stamp.utcoffset() is not None:
+        st.caption(f'증권사 주문 확인 {stamp.astimezone(KST):%Y-%m-%d %H:%M:%S} KST')
+    else:
+        st.caption('증권사 주문 확인 시각 미확인')
     filled = [o for o in orders if type(o.get('체결수량')) in (int, float) and o['체결수량'] > 0
               and type(o.get('평균체결가')) in (int, float)]
-    amount = lambda word: sum(o['체결수량'] * o['평균체결가'] for o in filled if word in str(o.get('구분')))
+    def amount(word):
+        return sum(o['체결수량'] * o['평균체결가'] for o in filled if word in str(o.get('구분')))
     bought, sold = amount('매수'), amount('매도')
+    buy_count, sell_count = (sum(side in str(o.get('구분')) for o in filled) for side in ('매수', '매도'))
     cards = [{'label': '오늘 매매', 'value': f'{len(filled)}건', 'tone': 'ai' if filled else 'off', 'icon': 'receipt_long',
-              'sub': f"매수 {sum('매수' in str(o.get('구분')) for o in filled)} · 매도 {sum('매도' in str(o.get('구분')) for o in filled)}"
-                     f" · 주문 {len(orders)}건", 'help': '증권사에 조회된 오늘 주문 중 체결된 건수입니다(부분 체결 포함).'},
+              'sub': f'매수 {buy_count} · 매도 {sell_count} · 주문 {len(orders)}건',
+              'help': '증권사에 조회된 오늘 주문 중 체결된 건수입니다(부분 체결 포함).'},
              {'label': '매수 · 매도 금액', 'value': f'{bought:,.0f}원', 'tone': 'up' if bought else 'off', 'icon': 'swap_vert',
               'sub': f'매도 {sold:,.0f}원', 'help': '체결 수량 × 평균 체결가의 합입니다. 수수료·세금은 빠져 있습니다.'}]
     if books is not None and day:
         realized = sum(b['today'] for b in books.values())
         cost = sum(c for b in books.values() for t, _, c in b['sales'] if t.startswith(day))
         pct = signed_pct(realized, cost)
-        cards.append({'label': '오늘 실현손익', 'value': f'{realized:+,.0f}원', 'tone': sc.signed(realized),
-                      'icon': 'trending_up' if realized > 0 else 'trending_down' if realized < 0 else 'trending_flat',
-                      'sub': f'매입 대비 {pct:+.2f}%' if pct is not None else '오늘 매도 없음',
+        unknown = pct is None and sell_count > 0
+        sub = f'매입 대비 {pct:+.2f}%' if pct is not None else '매도분 취득원가 미확인' if unknown else '오늘 매도 없음'
+        cards.append({'label': '오늘 실현손익', 'value': '미확인' if unknown else f'{realized:+,.0f}원',
+                      'tone': 'off' if unknown else sc.signed(realized),
+                      'icon': 'trending_up' if realized > 0 else 'trending_down' if realized < 0 else 'trending_flat', 'sub': sub,
                       'help': '실행기가 기록한 이 계좌의 증권사 체결로 계산한 오늘 판 주식의 손익입니다. 수수료·세금은 빠져 있습니다.'})
     aggregate = snapshot.get('aggregate') or {}
     pnl, rate = aggregate.get('평가손익'), aggregate.get('수익률(%)')
@@ -2171,18 +2299,20 @@ def orders_view(snapshot, books=None, day=None):
     if not orders:
         st.caption('증권사에 조회된 당일 주문이 없습니다.')
         return
-    timed = any(o.get('주문 시각') for o in orders)  # the live order query may not return a time
-    clock = lambda o: str(o.get('주문 시각') or '').replace(':', '')
-    orders = sorted(orders, key=lambda o: (clock(o), o.get('주문번호') or 0), reverse=True)  # the latest first
-    shown = lambda o: (lambda t: f'{t[:2]}:{t[2:4]}:{t[4:6]}' if len(t) >= 6 and t[:6].isdigit() else t)(clock(o))
+    st.caption('한국시간 · 행의 시각 기준에서 증권사 주문 시각과 실행기 제출 기록을 구분합니다. 체결 수량은 증권사 조회 기준입니다.')
+    timed = [(broker_order_clock(order.get('주문 시각')), order) for order in orders]
+    timed.sort(key=lambda item: (item[0] or clock_time.min, item[1].get('주문번호') or 0), reverse=True)
     results = sell_results(filled, books, day)
-    result = lambda o: results.get(o.get('주문번호') or id(o), (None, None)) if o in filled else (None, None)
-    side_table([{**({'시각': shown(o)} if timed else {}), '구분': o.get('구분'), '종목': o.get('종목') or o.get('종목코드'),
+    def result(o):
+        return results.get(o.get('주문번호') or id(o), (None, None)) if o in filled else (None, None)
+    side_table([{'시각': clock.isoformat() if clock is not None else '—',
+                 '시각 기준': (o.get('시각 기준') or '주문 시각') if clock is not None else '시각 미확인',
+                 '구분': o.get('구분'), '종목': o.get('종목') or o.get('종목코드'),
                  '주문수량': o.get('주문수량'), '체결수량': o.get('체결수량'), '미체결': o.get('미체결수량'),
                  '평균체결가': o.get('평균체결가'),
                  '체결금액': (o['체결수량'] * o['평균체결가']) if o in filled else None,
                  '수익률': result(o)[1], '실현손익': result(o)[0],
-                 '취소': o.get('취소수량'), '거부 사유': o.get('거부 사유')} for o in orders],
+                 '취소': o.get('취소수량'), '거부 사유': o.get('거부 사유')} for clock, o in timed],
                {'주문수량': '{:,.0f}', '체결수량': '{:,.0f}', '미체결': '{:,.0f}', '취소': '{:,.0f}',
                 '평균체결가': '{:,.0f}', '체결금액': '{:,.0f}', '수익률': '{:+.2f}%', '실현손익': '{:+,.0f}원'})
 
@@ -2303,9 +2433,10 @@ def live_levels(record):
 
 def live_rules_card(record):
     """The live account's limits and how it follows its engine's ledger (the live mirror), in one glance."""
-    from accounts import live_rules
+    from accounts import live_limits, live_rules
     from nh_live_shadow import effective_rules
     budget, stop, rules = record['budget'], effective_rules(record)['stop_loss_pct'], live_rules(record)
+    limits = live_limits(record=record)
     from accounts import ENGINE_LABELS
     engine = ENGINE_LABELS.get(record['engine'], record['engine'])
     size = ('**모의 분할 1회 = 1주**, 1회 최대 ' + f"{rules['max_order_qty']:,}주" if rules['sizing'] == 'share' else
@@ -2314,12 +2445,12 @@ def live_rules_card(record):
     with st.container(border=True):
         buy, sell = st.columns(2)
         buy.markdown(f"**매수** ({engine} 원장 미러)  \n엔진 원장이 산 날 {chase} → {size}  \n"
-                     f"1주 가격 **{budget['order_price_max_krw']:,}원 이하** · 운용금 **{budget['capital_krw']:,}원** 이내 · 하루 신규 5종목")
+                     f"1주 가격 **{budget['order_price_max_krw']:,}원 이하** · 운용금 **{budget['capital_krw']:,}원** 이내 · "
+                     f"회당 매수 **{limits['order_max_krw']:,}원** · 하루 새 종목 **{limits['daily_new_symbols']}개**")
         sell.markdown(f"**매도**  \n엔진 원장이 파는 만큼 같은 비율로 (익절·청산 계획·장 마감 정리·종가매매 이월 모두 모의 그대로)  \n"
                       f":blue[▼ 계좌 손절 설정 **−{stop:g}%**] · 계좌 하루 손실 **{budget['daily_loss_krw']:,}원** 도달 시 전량·그날 매수 중단")
         st.caption(LIVE_STOP_GUIDE)
-        st.caption('모의 전략·학습이 바뀌면 실계좌도 그대로 따라갑니다 · 손절은 하루 손실과 종목 손절 % 중 먼저 닿는 기준 · '
-                   '지금은 관찰 모드라 계획만 기록합니다 · 금액과 손절 %는 아래 "계좌 설정" 탭')
+        st.caption('한도와 손절 설정은 계좌·자동매매 → 계좌 탭 → 금액·한도·미러 규칙에서 확인합니다.')
 
 
 
@@ -2329,6 +2460,13 @@ def bind_live_snapshot_session(state, key, account, now):
     if state.get(identity_key) != identity:
         state.pop(key, None)
         state[identity_key] = identity
+
+
+def current_order_snapshot(snapshot, now):
+    stamp = (snapshot or {}).get('time')
+    if getattr(stamp, 'tzinfo', None) is not None and stamp.astimezone(KST).date() == now.astimezone(KST).date():
+        return snapshot
+    return None
 
 
 def live_account_view(read, key, record, number, configured, events):
@@ -2343,6 +2481,7 @@ def live_account_view(read, key, record, number, configured, events):
                    help='주문 진행 시 별도로 확인합니다. 화면의 마지막 조회 시각을 확인하세요.')
     if number is None:
         st.error('증권사 연결 계좌 목록에서 이 계좌를 찾지 못했습니다. 잔고와 주문을 확인할 수 없습니다.')
+        account_trade_history_button(key, '이 계좌 매매내역 보기')
         return
 
     @st.fragment(run_every=live_every())
@@ -2386,6 +2525,9 @@ def live_account_view(read, key, record, number, configured, events):
             st.error('증권사 잔고 또는 당일 주문을 확인하지 못했습니다. 빈 계좌나 주문 없음으로 간주하지 마세요.')
         elif orders is None:
             st.warning('NH 당일 주문 확인 불가. 아래 잔고는 증권사에서 확인했습니다.')
+        pending_orders_view(snapshot, datetime.now(KST),
+                            cancel_account=(get_runtime_root() / 'nhplug', 'live', number),
+                            cancel_binding=(key, (record.get('hash'), record.get('connected_at'))))
         live_rules_card(record)
         now = datetime.now(KST)
         fills = order_fills(orders, now.date()) if orders is not None else []
@@ -2439,7 +2581,7 @@ def live_account_view(read, key, record, number, configured, events):
                        for row in recorded if 'T00:00:00' not in str(row.get('time', ''))]
         paper_trade_chart(read, snapshot, refresh, auto, fills=chart_fills, key=f'live_{key}', levels=live_levels(record),
                           shadow=result, engine=record['engine'], actual_positions=actual_positions)
-        st.caption('주황 원: 가상 매수 · 자주 원: 가상 매도(실주문 아님) · 초록/빨강 화살표: 증권사 체결(주문 시각 기준) · '
+        st.caption('주황 원: 가상 매수 · 자주 원: 가상 매도 · 초록/빨강 화살표: 증권사 체결(주문 시각 또는 실행기 제출 기록 기준) · '
                    '자세한 읽는 법은 오른쪽 위 "화면 안내"')
         virtual, orders_tab, sell_tab, gap_tab, runner_tab, settings_tab = st.tabs(['메인 엔진 가상 실행', '당일 주문·체결', '즉시 매도',
                                                                                      '모의와 차이', '실행기 기록', '계좌 설정'])
@@ -2455,13 +2597,12 @@ def live_account_view(read, key, record, number, configured, events):
             else:
                 st.caption('관찰 기록이 꺼져 있습니다. "계좌 설정" 탭에서 켤 수 있습니다.')
         with orders_tab:
-            if key in ('live-1', 'live-2'):
-                st.button('이 계좌 매매내역 보기', key=f'trade_history_from_{key}',
-                          on_click=open_account_trade_history, args=(key,))
+            if record.get('kind') == 'live':
+                account_trade_history_button(key, '이 계좌 매매내역 보기')
             if orders is not None:
                 orders_view(snapshot, books, now.strftime('%Y-%m-%d'))
             else:
-                st.caption('증권사 당일 주문 확인 불가')
+                st.info('증권사 당일 주문을 확인하지 못했습니다. 계좌 현황 새로고침으로 다시 조회할 수 있습니다.')
         if krx_open():  # auto refresh on or off: nothing is asked while no order is on its way
             watch_live_order(read, number, key, snapshot, state)
         with runner_tab:
@@ -2748,10 +2889,6 @@ def account_form(key, record, records, prefix=''):
     if st.session_state.pop('open_matched_account_pending', False):
         st.rerun(scope='app')
     from accounts import BUDGET_LIMITS
-    fresh = st.session_state.get(f'{prefix}record_{key}')  # a fragment rerun keeps the page's old arguments: the saved record
-    if isinstance(fresh, dict) and (record['kind'] == 'live'
-            or (not record.get('match_live') and not fresh.get('match_live'))):
-        record = fresh
     if (done := st.session_state.pop(f'{prefix}saved_{key}', None)):
         st.success(done)
     live = record['kind'] == 'live'
@@ -2783,7 +2920,8 @@ def account_form(key, record, records, prefix=''):
             engine = 'jev'
             engine_col.markdown('**운용 방식** · Jev 트레이딩 (공유 모의계좌 고정)',
                                 help='공유 모의계좌는 Jev가 매매합니다. 장기투자는 "장기투자" 탭의 가상 계좌와 실계좌에서 운용합니다.')
-        auto = auto_col.toggle('자동매매' + ((' (장기투자 실행)' if engine == 'longterm' else ' (미러 실행)') if live else ''), value=record['auto'], key=f'{prefix}auto_{key}', help=('끄면 이 계좌의 미러 실행기가 멈추고 실주문도 실행되지 않습니다. 실제 주문 여부는 위 실주문 스위치가 정합니다.' if live else None))
+        auto = auto_col.toggle('자동매매' + ((' (장기투자 실행)' if engine == 'longterm' else ' (미러 실행)') if live else ''), value=record['auto'], key=f'{prefix}auto_{key}',
+                               help='끄면 이 계좌의 자동매매가 중지됩니다. 저장 후 실행기가 설정을 다시 읽습니다.' if live else None)
         if live and match.get('account') == key:
             if prefix:
                 st.button('계좌·자동매매에서 맞춤 설정 열기', key=f'{prefix}open_match',
@@ -2801,6 +2939,8 @@ def account_form(key, record, records, prefix=''):
         if live:  # the capital is chosen within the money in the account (user decision 2026-11-17)
             assets, account = live_assets(key, records)
             caps['capital_krw'] = assets if assets else max(int(record['budget']['capital_krw']), 10_000)
+            if assets is None:
+                st.caption('증권사 총자산을 확인하지 못했습니다. 확인될 때까지 운용금은 저장값 이하에서 조정할 수 있습니다.')
         longterm = live and engine == 'longterm'  # 2026-11-18: its price cap and loss limit sit in 보호 한도 (장기 전용) below
 
         def budget_field(col, field, label=None, help=None):  # same bounds, widget key and saved field on every layout
@@ -2878,7 +3018,7 @@ def account_form(key, record, records, prefix=''):
         elif live:
             from accounts import live_rules, LIVE_RULE_LIMITS
             current = live_rules(record)
-            follow_mode_view(key, prefix)
+            follow_mode_view(key, record)
             st.caption('실계좌는 엔진 원장을 아래 매수 크기로 미러합니다. 진입·추가 매수·익절·국면별 청산·장 마감 정리·종가매매 이월은 '
                        '모의 실행기를 그대로 따르고, 실계좌만의 규칙은 위 금액 한도와 아래 매수 크기·추격 한도·손절 %입니다.')
             st.info('매수 크기 기준·금액·1주 가격 상한을 바꾸면 **새로 생기는 모의 체결부터** 적용합니다. 이미 따라 산 몫은 고정돼 있어 '
@@ -2957,9 +3097,9 @@ def account_form(key, record, records, prefix=''):
         if st.button('저장', type='primary', key=f'{prefix}save_{key}'):
             try:
                 from accounts import save_one  # this account only, on top of what is on disk now (never a stale copy)
-                st.session_state[f'{prefix}record_{key}'] = save_one(key, {'engine': engine, 'auto': auto, **({'budget': budget} if not linked else {}), **({'rules': rules} if rules else {}),
+                save_one(key, {'engine': engine, 'auto': auto, **({'budget': budget} if not linked else {}), **({'rules': rules} if rules else {}),
                                **({'limits': {k: int(v) for k, v in limits.items()}} if limits else {})})
-                st.session_state[f'{prefix}saved_{key}'] = '저장했습니다. 모의계좌는 실행기의 다음 주기(약 1분)부터 적용됩니다.'
+                st.session_state[f'{prefix}saved_{key}'] = '저장했습니다. 계좌 카드에 저장된 설정이 표시됩니다.'
             except (OSError, ValueError) as exc:
                 text = str(exc)
                 for raw, word in {**ACCOUNT_LABELS, 'order_max_krw': '회당 매수 한도', 'daily_buy_krw': '하루 매수 한도',
@@ -2968,10 +3108,7 @@ def account_form(key, record, records, prefix=''):
                     text = text.replace(raw, word.replace('(원)', '').strip())
                 st.error(f'저장하지 못했습니다: {text}')
             else:
-                try:  # redraw the form (and the match table above it) with the saved values
-                    st.rerun(scope='fragment')
-                except st.errors.StreamlitAPIException:  # drawn outside a fragment run (a nested call, a test page)
-                    st.rerun()
+                st.rerun()  # Also redraw the account card, limits diagram and live-order status outside this fragment.
     saved = {ACCOUNT_LABELS.get(k, k).replace('(원)', '').strip(): v for k, v in record['budget'].items()}
     if record['kind'] != 'live':
         from accounts import paper_limits
@@ -3043,22 +3180,24 @@ def day_summary(events, day, fills=None):
             'buys': sum(f.get('구분') == 'BUY' for f in day_fills), 'sells': sum(f.get('구분') == 'SELL' for f in day_fills)}
 
 
-def day_kpis(summary, entry_min):
+def day_kpis(summary, entry_min, *, records_known=True, fills_known=True):
     """The day summary as one row of cards; each card says what it counts in its (?) tooltip."""
     best = summary['max_conf']
     met = best is not None and best >= entry_min
     buys, sells = summary['buys'], summary['sells']
-    sc.row([{'label': 'Jev 판단', 'value': f"{summary['judgments']:,}회", 'tone': 'ai' if summary['judgments'] else 'off', 'icon': 'psychology',
+    sc.row([{'label': 'Jev 판단', 'value': f"{summary['judgments']:,}회" if records_known else '기록 없음',
+             'tone': 'ai' if summary['judgments'] else 'off', 'icon': 'psychology',
              'sub': None if summary['avg_conf'] is None else f"평균 신뢰도 {summary['avg_conf']:.2f}",
              'help': '실행기가 Jev에게 진입 판단을 물은 횟수입니다. 장중 1분마다 한 번입니다.'},
             {'label': '최고 신뢰도', 'value': '—' if best is None else f'{best:.2f}', 'icon': 'speed',
              'tone': 'off' if best is None else 'ok' if met else 'warn',
              'sub': None if best is None else ('진입 기준 충족' if met else f'진입 기준 {entry_min:.2f} 미달'),
              'help': f'이 날 Jev 진입 판단 중 가장 높은 신뢰도입니다. 진입 기준은 {entry_min:.2f}이며 신뢰도는 수익 확률이 아닙니다.'},
-            {'label': '진입 통과 · 주문', 'value': f"{summary['permitted']}회 · {summary['orders']}건", 'icon': 'shopping_cart_checkout',
+            {'label': '진입 통과 · 주문', 'value': f"{summary['permitted']}회 · {summary['orders']}건" if records_known else '기록 없음',
+             'icon': 'shopping_cart_checkout',
              'tone': 'up' if summary['orders'] else 'ok' if summary['permitted'] else 'off', 'pulse': bool(summary['orders']),
              'help': '진입 조건을 모두 통과한 횟수와 실제로 낸 매수·매도·추가 매수 주문 수입니다.'},
-            {'label': '체결 확인 (매수 / 매도)', 'value': f'{buys} / {sells}', 'icon': 'swap_vert',
+            {'label': '체결 확인 (매수 / 매도)', 'value': f'{buys} / {sells}' if fills_known else '원장 미확인', 'icon': 'swap_vert',
              'tone': 'up' if buys > sells else 'down' if sells else 'off',
              'help': '실행기가 증권사 조회로 확인한 체결 건수입니다(최근 100건 원장 기준). 매수가 많으면 빨강, 매도가 있으면 파랑입니다.'}])
     top = summary['top_wait']
@@ -3142,14 +3281,21 @@ def operations_panel(root):
     head, refresh = st.columns([4, 1], vertical_alignment='center')
     head.subheader('운영 상태')
     if refresh.button('통합 현황 새로고침', width='stretch'):
+        from automation_status import forget_processes
+        forget_processes()
         st.rerun()
-    st.caption(f"확인 시각: {datetime.now(KST):%Y-%m-%d %H:%M:%S} · 프로세스 실행은 정상 주문이나 체결을 보증하지 않으며 장외에는 종료될 수 있습니다.")
+    now = datetime.now(KST)
+    st.caption(f'{now:%Y-%m-%d %H:%M:%S} KST 확인 · 서비스 실행 여부는 주문·체결과 별도로 확인합니다.')
     states = processes()
     halt = halt_flag_set('nhplug')
     paper = root / 'nhplug' / 'shared-etf-paper'
     events = []
     try:
         events = read_events((paper / 'events.jsonl'), 20000)
+        if not events:
+            st.info('저장된 모의 실행기 기록이 없습니다.')
+    except FileNotFoundError:
+        st.info('저장된 모의 실행기 기록이 없습니다.')
     except (OSError, ValueError):
         st.warning('공유 모의 실행기 기록을 읽을 수 없습니다.')
     try:
@@ -3157,28 +3303,33 @@ def operations_panel(root):
             fills = paper_order_records(db)[0]
     except sqlite3.Error:
         fills = None
-    day = datetime.now(KST).date()
+    today = day = now.date()
     counts, waits = activity_frames(events, day)
     if counts.empty:  # outside market hours show the last trading day that has records
-        last = max((event_time(e.get('time')) for e in events if isinstance(e, dict) and event_time(e.get('time'))), default=None)
+        last = max((stamp for e in events if isinstance(e, dict) and (stamp := event_time(e.get('time'))) and stamp <= now), default=None)
         if last:
             day = last.date()
             counts, waits = activity_frames(events, day)
     summary = day_summary(events, day, fills)
     running = sum(v == '실행 중' for v in states.values())
+    unknown = sum(v not in ('실행 중', '종료', '미등록') for v in states.values())
+    service_count = f'{running}/{len(states)} 실행 중' if len(states) > unknown else '상태 미확인'
     runner = states.get('공유 모의 ETF 실행기', '확인 불가')
     runner_tone, runner_icon, runner_pulse = sc.service(runner)
-    age = (datetime.now(KST) - summary['last']).total_seconds() / 60 if summary['last'] else None
+    last = summary['last']
+    age = (now - last).total_seconds() / 60 if last and last <= now else None
     import session_times
-    close = session_times.load(paper)['close']
-    in_session = session_times.order_start() <= datetime.now(KST).strftime('%H:%M') < close and datetime.now(KST).weekday() < 5
-    sc.row([{'label': '자동 작업', 'value': f'{running}/{len(states)} 실행 중', 'icon': 'dns',
+    from nh_paper_isolated import is_trading_day
+    start, close = session_times.order_start(today), session_times.load(paper, today)['close']
+    in_session = start <= now.strftime('%H:%M') < close and is_trading_day(today)
+    sc.row([{'label': '서비스', 'value': service_count, 'icon': 'dns',
+             'sub': f'상태 미확인 {unknown}개' if unknown and len(states) > unknown else None,
              # one-shot jobs end as 종료 by design: healthy means every service is registered and its state known
-             'tone': 'ok' if all(v in ('실행 중', '종료') for v in states.values()) else 'warn' if running else 'alert',
+             'tone': 'ok' if states and all(v in ('실행 중', '종료') for v in states.values()) else 'warn',
              'help': '아래 "서비스 상세"의 자동 작업 중 지금 돌고 있는 수입니다. 시간에 맞춰 한 번 도는 작업(시장 수집·백업 등)은 끝나면 "종료"로 보입니다. '
                      '모두 등록돼 있으면 초록입니다(장중 실행기가 멈추면 종합 현황 주의 항목에 나옵니다).'},
             {'label': '모의 실행기', 'value': runner, 'tone': runner_tone if in_session or runner == '실행 중' else 'off', 'icon': runner_icon,
-             'pulse': runner_pulse, 'sub': f'장중(09:10~{close})' if in_session else '장 시간 밖 · 종료가 정상',
+             'pulse': runner_pulse, 'sub': f'장중({start}~{close})' if in_session else '모의 주문 운영 시간 밖',
              'help': '모의계좌에 주문하는 유일한 실행기입니다. 장중에 "실행 중"이 아니면 자동 주문과 손절·익절 감시가 멈춥니다.'},
             {'label': '마지막 실행기 기록', 'value': f"{summary['last']:%H:%M}" if summary['last'] else '없음', 'icon': 'history',
              'tone': 'off' if age is None or not in_session else 'ok' if age <= 3 else 'alert',
@@ -3188,7 +3339,7 @@ def operations_panel(root):
              'tone': 'alert' if halt else 'off',
              'help': 'NH 실계좌 주문 전역 중단 표시입니다. 설정되면 실계좌 실주문 경로가 막힙니다. 모의계좌와는 관계없습니다.'}])
     import dialogs as dlg
-    dlg.buttons([('자세히 · 자동 작업', 'ops_d_services', dlg.services_dialog, (states,)),
+    dlg.buttons([('자세히 · 서비스 상태', 'ops_d_services', dlg.services_dialog, (states,)),
                  ('자세히 · 실행기 기록', 'ops_d_events', dlg.events_dialog, ('모의 실행기 최근 기록', events)),
                  ('자세히 · 주문·체결', 'ops_d_orders', dlg.events_dialog,
                   ('주문·청산 기록', events, {'submitted', 'sell_submitted', 'split_add', 'v2_risk_exit', 'split_take_profit', 'manual_exit', 'v2_execution_gate'})),
@@ -3196,17 +3347,19 @@ def operations_panel(root):
                   (f'{day:%m/%d} 매수하지 않은 이유', waits.sort_values('건수', ascending=False) if not waits.empty else [], '실행기가 진입을 보류한 회차의 사유별 건수입니다.'))])
     import vibe_longterm_view  # L2 (2026-11-17): the long-term engine runs once a day, so freshness, not activity
     st.markdown('##### 장기투자 엔진')
-    sc.row(vibe_longterm_view.freshness_cards(root / 'nhplug' / 'vibe-longterm', states.get('장기투자 실행기', '확인 불가'), datetime.now(KST)))
+    sc.row(vibe_longterm_view.freshness_cards(root / 'nhplug' / 'vibe-longterm', states.get('장기투자 실행기', '확인 불가'), now))
     st.markdown(f'##### {day:%m/%d} 모의 실행기 하루 요약')
-    day_kpis(summary, strategy_settings()[0]['entry_confidence'])
-    with st.expander(f'서비스 상세 ({running}/{len(states)} 실행 중)', icon=':material/dns:'):
+    if day != today:
+        st.caption(f'오늘 활동 기록을 확인하지 못해 최근 기록일 {day:%Y-%m-%d}의 요약을 표시합니다.')
+    day_kpis(summary, strategy_settings()[0]['entry_confidence'], records_known=last is not None, fills_known=fills is not None)
+    with st.expander(f'서비스 상세 ({service_count})', icon=':material/dns:'):
         tone = {'실행 중': 'green', '종료': 'gray', '미등록': 'orange'}
         cols = st.columns(4)
         for i, (name, state) in enumerate(states.items()):
             with cols[i % 4]:
                 st.caption(name)
                 st.badge(('● ' if state == '실행 중' else '○ ') + state, color=tone.get(state, 'red'))
-        st.caption('미등록: 시스템에 등록되지 않은 작업입니다. 재부팅 뒤 자동으로 올라오도록 운영체제의 자동 실행에 등록돼 있어야 합니다.')
+        st.caption('미등록은 운영체제에서 등록을 확인하지 못한 서비스입니다.' if states else '확인 가능한 서비스 상태가 없습니다. 통합 현황 새로고침으로 다시 확인하세요.')
     st.markdown(f'##### 모의 실행기 활동 ({day:%m/%d}, 10분 단위)')
     activity_charts(counts, waits)
 
@@ -3307,9 +3460,11 @@ def settings_files_panel():
         st.caption('아직 기록된 변경이 없습니다. 이제부터 계좌·매매 기준·제한 규칙·운영 조정값·화면 설정·AI 설정·관심종목을 바꾸면 여기에 남습니다.')
         return
     kinds = sorted({r[1] for r in rows})
-    label = lambda k: HISTORY_KINDS.get(k) or ('관심종목 편집' if k.startswith('watchlist') else k)
+    def label(k):
+        return HISTORY_KINDS.get(k) or ('관심종목 편집' if k.startswith('watchlist') else k)
     picked = st.pills('종류', kinds, selection_mode='multi', default=kinds, format_func=label, key='history_kinds') or kinds
-    show = lambda v: '—' if v is None else str(v).strip('"')
+    def show(v):
+        return '—' if v is None else str(v).strip('"')
     table_frame = __import__('dialogs').table_frame
     table_frame([{'시각': r[0][5:16].replace('T', ' '), '종류': label(r[1]), '항목': r[2], '이전': show(r[3]), '이후': show(r[4]), '출처': r[5]}
                  for r in rows if r[1] in picked][:300])
@@ -3347,7 +3502,7 @@ STRATEGY_HELP = {
                        '예: 2.0이면 평균가 +2%에서 절반. 레버리지 2배 ETF는 1.5배(+3%)로 잡습니다. 기본 1차 익절보다 낮게 저장할 수 없습니다.'),
     'trend_trail_pct': ('추세형에서는 고정 전량 익절 대신, 1차 익절 가격에 한 번이라도 닿은 뒤 최고가에서 이만큼 내려오면 남은 수량을 팝니다.',
                         '예: 최고 10,300원, 1.5%면 10,145원 이하에서 매도. 넓히면 더 길게 들고 가지만 고점에서 더 많이 돌려줍니다. 레버리지 2배는 1.5배.'),
-    'overnight_max_manwon': ('장 마감 전 정리 때 다음 날까지 들고 갈 수 있는 금액(매입가 기준, 만원)의 합계입니다. 0이면 항상 모두 정리합니다.',
+    'overnight_max_manwon': ('장 마감 정리 때 일반 추세형 포지션을 다음 날까지 들고 갈 수 있는 금액(매입가 기준, 만원)의 합계입니다. 0이면 이 경로의 이월을 허용하지 않습니다.',
                              '기본은 당일 정리입니다. 전략 구조 탭의 종가매매 조건 11개(상승장 강세일, 시장 폭, 외국인·기관·프로그램 순매수, '
                              '1차 익절 달성, 거래량, 종가 강도, 종목 추세, Jev 의견, 한도, 다음 날 거래일)를 모두 충족한 종목만 이 한도 안에서 보유합니다.'),
     'add_step_pct': ('분할 추가 매수의 가격 간격입니다.',
@@ -3449,7 +3604,8 @@ def strategy_guide():
     dialogs.wide()
     GU.style()
     settings = strategy_settings()[0]
-    pct = lambda key: settings[key] / 100
+    def pct(key):
+        return settings[key] / 100
     GU.lead('실행기는 **1분마다** 아래 순서로 판단합니다. 숫자는 지금 적용 중인 값입니다.')
     GU.steps([
         ('살지 정하기 (1차 매수)', f"Jev가 고른 종목의 신뢰도가 **{settings['entry_confidence']:.2f} 이상**이고 진입·보호 조건을 통과하면 계좌에 정한 "
@@ -3586,7 +3742,6 @@ def longterm_algorithm_view():
     """장기투자 알고리즘 · 구조 (user 2026-11-17, docs/longterm-dashboard-plan.md L1): architecture, the day's algorithm and the
     regime state machine drawn by Archify from the saved settings and today's record (longterm_flow.py), read-only."""
     import longterm_flow as LF
-    import strategy_map as smap
     import dialogs as dlg
     import settings_view as sv
     import strategy_view as sview
@@ -3626,7 +3781,8 @@ def longterm_algorithm_view():
             draw('module_map')
             st.markdown(f'**{LF.module_summary(current)}**')
             rows = pd.DataFrame(LF.modules(current))
-            on = lambda row: [('background-color: rgba(22,163,74,.12)' if row['운용'] == '켜짐' else 'color: #94a3b8')] * len(row)
+            def on(row):
+                return [('background-color: rgba(22,163,74,.12)' if row['운용'] == '켜짐' else 'color: #94a3b8')] * len(row)
             st.dataframe(rows.style.apply(on, axis=1)
                          .map(lambda v: 'color: #16a34a; font-weight: 700' if v == '켜짐' else '', subset=['운용'])
                          .map(lambda v: 'color: #d97706; font-weight: 700' if v else '', subset=['국면 추천']),
@@ -3673,58 +3829,62 @@ def oversold_algorithm_view(root, rules):
     its data, settings and code) and today's operating state, from one definition (oversold_flow.py)."""
     import oversold_flow as of
     st.markdown('##### 낙폭과대 알고리즘 · FLOW')
-    flow, parts, state = st.tabs(['FLOW 도식', '구성 요소', '오늘 운영 상태'])
-    with flow:
-        import guide_ui as GU
-        GU.flow('oversold-v2', of.flow_spec(rules), of.flow_dot(rules))
-        left, right = st.columns(2)
-        with left:
-            GU.flow('oversold-rebound', of.rebound_spec(rules), of.rebound_dot(rules))
-        with right:
-            GU.flow('oversold-loop', of.loop_spec(rules), of.loop_dot(rules))
-        st.caption('Archify 도식 · 굵은 길이 기본 흐름, 아래 줄(대기·거부)은 사지 않거나 끝내는 길입니다. 상자 안 숫자는 지금 저장된 설정이라 '
-                   '매매 기준을 바꾸면 도식도 같이 바뀝니다.')
-    with parts:
-        import settings_view as sv
-        colors = {'① 감지': ('#f59e0b', 'radar'), '② 판단': ('#22c55e', 'psychology'), '③ 진입': ('#ef4444', 'shopping_cart'),
-                  '④ 관리': ('#3b82f6', 'tune'), '⑤ 청산': ('#3b82f6', 'logout'), '⑥ 기록·학습': ('#a855f7', 'school')}
-        cols = st.columns(3)
-        for i, x in enumerate(of.stages(rules)):
-            color, icon = colors.get(x['phase'], ('#64748b', 'circle'))
-            cols[i % 3].markdown(sv.card_html(f"{x['phase']} · {x['name']}", [('하는 일', x['what']), ('데이터', x['data']),
-                                                                             ('설정', x['keys']), ('코드', x['code'])], color, icon, wide=True),
-                                 unsafe_allow_html=True)
-        st.caption('값 바꾸기: 계좌·자동매매 → 모의계좌 → 매매 기준 → "낙폭과대 선별 v2"(17개)와 "낙폭과대 반등", 감시 종목. '
-                   '근거: docs/oversold-case-study.md 2-1(선별 조건)·2-2(진입 시점·분할 매수·분할 익절·손절·보유일). '
-                   '설정을 바꾸면 다음 주기부터 새 진입에 적용되고, 이미 산 포지션은 매수 때 정한 값을 지킵니다.')
-    with state:
-        from market_view import number  # a journaled number can be null (quote unknown): '—', never a TypeError
-        from engine_compare import recent_events as journal_tail  # [] before the runner writes its first event
-        gates, signals = of.today_events(root, read=lambda path: journal_tail(path, 20000))
-        held = of.positions(root)
-        last = gates[-1] if gates else {}
-        lows = {n: (last.get(k) or {}).get('low_pct') for k, n in (('kospi', '코스피'), ('kosdaq', '코스닥'))}
-        cols = st.columns(4)
-        cols[0].metric('오늘 시장 판정', '통과' if last.get('passed') else ('통과 못 함' if last else '판정 전'),
-                       ' · '.join(f'{n} {low:+.1f}%' for n, low in lows.items() if type(low) in (int, float))  # unknown: left out
-                       or f"{of._hhmm(rules['oversold_v2_from_hhmm'])}부터 판정", delta_color='off')
-        vetoed = sum(e.get('research') == 'veto' for e in signals)
-        cols[1].metric('오늘 후보', f'{len(signals)}종목', f'리서치 거부 {vetoed}', delta_color='off')
-        cols[2].metric('보유 중 선별 v2', f'{len(held)}종목', f"2차 매수 {sum('2차' in h['stage'] for h in held)}", delta_color='off')
-        cols[3].metric('전날 밤 나스닥', f"{last['nasdaq_prev']:+.2f}%" if type(last.get('nasdaq_prev')) in (int, float) else '—')
-        if held:
-            st.dataframe([{'종목': h['code'], '1차 매수일': h['opened'], '보유 거래일': h['sessions'], '남은 거래일': h['left'], '단계': h['stage'],
-                           '절반 익절': f"+{h['half_pct']:g}%", '나머지 익절': f"+{h['all_pct']:g}%", '손절 (평균가 대비)': f"−{h['stop_pct']:g}%"}
-                          for h in held], hide_index=True, width='stretch')
-        if signals:
-            labels = {'veto': '거부', 'boost': '강한 동의', 'normal': '보통'}
-            st.dataframe([{'시각': str(e.get('time', ''))[11:16], '종목': e.get('symbol'), '낙폭': f"{number(e.get('drop_pct'), '+.2f')}%",
-                           '시장 저가': f"{number(e.get('market_low_pct'), '+.2f')}%", '리서치': labels.get(e.get('research'), '—'),
-                           '엔진 판단': (f"Jev {e.get('choice')} {number(e.get('confidence'), '.2f')}" if e.get('engine') == 'jev'
-                                     else f"vibe {e.get('score')}" if e.get('engine') == 'vibe' else '—')} for e in signals],
-                         hide_index=True, width='stretch')
-        if not held and not signals:
-            st.caption('오늘은 선별 v2 후보와 보유가 없습니다. 판정은 매수 창이 열리면 매분 하고, 통과할 때만 후보·리서치·주문으로 넘어갑니다.')
+    flow, parts, state = st.tabs(['FLOW 도식', '구성 요소', '오늘 운영 상태'], default='오늘 운영 상태',
+                                key='oversold_strategy_topic', on_change='rerun')
+    if flow.open:
+        with flow:
+            import guide_ui as GU
+            GU.flow('oversold-v2', of.flow_spec(rules), of.flow_dot(rules))
+            left, right = st.columns(2)
+            with left:
+                GU.flow('oversold-rebound', of.rebound_spec(rules), of.rebound_dot(rules))
+            with right:
+                GU.flow('oversold-loop', of.loop_spec(rules), of.loop_dot(rules))
+            st.caption('Archify 도식 · 굵은 길이 기본 흐름, 아래 줄(대기·거부)은 사지 않거나 끝내는 길입니다. 상자 안 숫자는 지금 저장된 설정이라 '
+                       '매매 기준을 바꾸면 도식도 같이 바뀝니다.')
+    if parts.open:
+        with parts:
+            import settings_view as sv
+            colors = {'① 감지': ('#f59e0b', 'radar'), '② 판단': ('#22c55e', 'psychology'), '③ 진입': ('#ef4444', 'shopping_cart'),
+                      '④ 관리': ('#3b82f6', 'tune'), '⑤ 청산': ('#3b82f6', 'logout'), '⑥ 기록·학습': ('#a855f7', 'school')}
+            cols = st.columns(3)
+            for i, x in enumerate(of.stages(rules)):
+                color, icon = colors.get(x['phase'], ('#64748b', 'circle'))
+                cols[i % 3].markdown(sv.card_html(f"{x['phase']} · {x['name']}", [('하는 일', x['what']), ('데이터', x['data']),
+                                                                                 ('설정', x['keys']), ('코드', x['code'])], color, icon, wide=True),
+                                     unsafe_allow_html=True)
+            st.caption('값 바꾸기: 계좌·자동매매 → 모의계좌 → 매매 기준 → "낙폭과대 선별 v2"(17개)와 "낙폭과대 반등", 감시 종목. '
+                       '근거: docs/oversold-case-study.md 2-1(선별 조건)·2-2(진입 시점·분할 매수·분할 익절·손절·보유일). '
+                       '설정을 바꾸면 다음 주기부터 새 진입에 적용되고, 이미 산 포지션은 매수 때 정한 값을 지킵니다.')
+    if state.open:
+        with state:
+            from market_view import number  # a journaled number can be null (quote unknown): '—', never a TypeError
+            from engine_compare import recent_events as journal_tail  # [] before the runner writes its first event
+            gates, signals = of.today_events(root, read=lambda path: journal_tail(path, 20000))
+            held = of.positions(root)
+            last = gates[-1] if gates else {}
+            lows = {n: (last.get(k) or {}).get('low_pct') for k, n in (('kospi', '코스피'), ('kosdaq', '코스닥'))}
+            cols = st.columns(4)
+            cols[0].metric('오늘 시장 판정', '통과' if last.get('passed') else ('통과 못 함' if last else '판정 전'),
+                           ' · '.join(f'{n} {low:+.1f}%' for n, low in lows.items() if type(low) in (int, float))  # unknown: left out
+                           or f"{of._hhmm(rules['oversold_v2_from_hhmm'])}부터 판정", delta_color='off')
+            vetoed = sum(e.get('research') == 'veto' for e in signals)
+            cols[1].metric('오늘 후보', f'{len(signals)}종목', f'리서치 거부 {vetoed}', delta_color='off')
+            cols[2].metric('보유 중 선별 v2', f'{len(held)}종목', f"2차 매수 {sum('2차' in h['stage'] for h in held)}", delta_color='off')
+            cols[3].metric('전날 밤 나스닥', f"{last['nasdaq_prev']:+.2f}%" if type(last.get('nasdaq_prev')) in (int, float) else '—')
+            if held:
+                st.dataframe([{'종목': h['code'], '1차 매수일': h['opened'], '보유 거래일': h['sessions'], '남은 거래일': h['left'], '단계': h['stage'],
+                               '절반 익절': f"+{h['half_pct']:g}%", '나머지 익절': f"+{h['all_pct']:g}%", '손절 (평균가 대비)': f"−{h['stop_pct']:g}%"}
+                              for h in held], hide_index=True, width='stretch')
+            if signals:
+                labels = {'veto': '거부', 'boost': '강한 동의', 'normal': '보통'}
+                st.dataframe([{'시각': str(e.get('time', ''))[11:16], '종목': e.get('symbol'), '낙폭': f"{number(e.get('drop_pct'), '+.2f')}%",
+                               '시장 저가': f"{number(e.get('market_low_pct'), '+.2f')}%", '리서치': labels.get(e.get('research'), '—'),
+                               '엔진 판단': (f"Jev {e.get('choice')} {number(e.get('confidence'), '.2f')}" if e.get('engine') == 'jev'
+                                         else f"vibe {e.get('score')}" if e.get('engine') == 'vibe' else '—')} for e in signals],
+                             hide_index=True, width='stretch')
+            if not held and not signals:
+                st.caption('오늘은 선별 v2 후보와 보유가 없습니다. 판정은 매수 창이 열리면 매분 하고, 통과할 때만 후보·리서치·주문으로 넘어갑니다.')
 
 
 def oversold_case_library(names):
@@ -3956,18 +4116,20 @@ def scale_settings_status(settings, jev_applied):
 
 def strategy_form(events, prefix=''):
     """Edit the runner's thresholds; the runner applies them from its next cycle."""
-    settings, status = strategy_settings()
+    source = get_runtime_root() / 'nhplug' / 'shared-etf-paper'
+    settings, status, stored_keys, saved_at = read_settings_snapshot(source)
     applied = [e for e in events if isinstance(e, dict) and e.get('event') == 'strategy_settings']
     head, guide = st.columns([3, 1], vertical_alignment='center')
     head.markdown('##### 매매 기준 설정')
     if guide.button('매매 기준 쉽게 보기', key=f'{prefix}strategy_guide', width='stretch'):
         strategy_guide()
-    if applied:
-        last = applied[-1]
-        st.caption(f"실행기 적용 확인: {str(last.get('time', ''))[11:19]} · "
-                   + ' · '.join(f"{STRATEGY_LABELS[k]} {v:g}" for k, v in (last.get('settings') or {}).items() if k in STRATEGY_LABELS))
-    else:
-        st.caption('실행기가 아직 설정 적용 기록을 남기지 않았습니다(다음 장중 주기에 기록).')
+    from strategy_view import applied_rows
+    last = next((e for e in reversed(applied) if event_time(e.get('time')) is not None), None)
+    st.caption(f"설정 저장 {saved_at or '미확인'} · 마지막 적용 이벤트 {(last or {}).get('time') or '미확인'}")
+    comparison = st.expander('설정값과 실행기 적용값 비교', on_change='rerun')
+    if comparison.open:
+        with comparison:
+            st.dataframe(applied_rows(settings, status, last, stored_keys), hide_index=True, width='stretch')
     strength_presets(settings, prefix)
     oversold_presets(settings, prefix)
     oversold_universe_editor(prefix)
@@ -3984,7 +4146,7 @@ def strategy_form(events, prefix=''):
              'oversold_v2_boost_pct': 10.0, 'oversold_v2_reentry_max': 1.0, 'oversold_v2_reentry_hold_min': 5.0,
              'oversold_v2_reentry_bounce_pct': 0.1}
     import settings_view as sv
-    groups = [('진입 (매수 조건)', '#a855f7', 'login', ['entry_confidence', 'entry_volume_ratio', 'direction_switch']),
+    groups = [('진입 (매수 조건)', '#a855f7', 'login', ['entry_confidence', 'entry_volume_ratio', 'direction_switch', 'early_pullback_on']),
               ('방어형 익절 · 손절', '#ef4444', 'savings', ['take_profit_half_pct', 'take_profit_all_pct', 'stop_loss_pct']),
               ('분할 추가 매수', '#f59e0b', 'stacked_line_chart', ['add_step_pct']),
               ('추세형 · 약세장', '#3b82f6', 'trending_up', ['trend_half_pct', 'trend_trail_pct', 'weak_half_pct', 'weak_all_pct', 'fade_exit_pct']),
@@ -3995,13 +4157,14 @@ def strategy_form(events, prefix=''):
                                                        'oversold_atr_mult', 'oversold_calm_min', 'oversold_rebound_pct', 'oversold_size_pct',
                                                        'oversold_tp_pct', 'oversold_recover_pct', 'oversold_stop_pct', 'oversold_hold_days', 'oversold_market_drop_pct',
                                                        'oversold_jev_min']),
-              ('낙폭과대 선별 v2 (시장 폭락일 · 5일 보유)', '#be185d', 'crisis_alert',
+              ('낙폭과대 선별 v2 (시장 폭락일)', '#be185d', 'crisis_alert',
                ['oversold_v2_on', 'oversold_v2_from_hhmm', 'oversold_v2_until_hhmm', 'oversold_v2_index_drop_pct',
                 'oversold_v2_capit_drop_pct', 'oversold_v2_prior5_pct', 'oversold_v2_rel_max_pct', 'oversold_v2_add_on',
                 'oversold_v2_half_tp_pct', 'oversold_v2_tp_pct', 'oversold_v2_hold_days', 'oversold_v2_stop_pct',
                 'oversold_v2_jev_sell_on', 'oversold_v2_trail_at_pct', 'oversold_v2_trail_pct',
                 'oversold_v2_reentry_max', 'oversold_v2_reentry_hold_min', 'oversold_v2_reentry_bounce_pct',
-                'oversold_v2_size_pct', 'oversold_v2_max_new', 'oversold_v2_veto_conf', 'oversold_v2_boost_pct'])]
+                'oversold_v2_size_pct', 'oversold_v2_max_new', 'oversold_v2_veto_conf', 'oversold_v2_boost_pct']),
+              ('주문 없는 연구 검증', '#64748b', 'science', ['strength_review_trial_on'])]
     from restrictions import EDITABLE
     scale_keys = {key for key, _, _ in SCALE_SETTINGS} | {'scale_interval_min', 'scale_max_adds', 'add_conf_sizing_on', 'add_size_pct', 'partial_sell_conf', 'partial_sell_pct'}
     scale_keys |= {key for key, _, _ in SIZING_SETTINGS} | {'size_market_flat_pct', 'size_market_against_pct'}
@@ -4173,7 +4336,8 @@ def portfolio_overview(snapshot, events, fills, now, books=None, live_stop_pct=N
     todays = [fill for fill in fills or [] if event_time(fill.get('시각')) is not None and event_time(fill.get('시각')).date() == today]
     buys = [f for f in todays if str(f.get('구분', '')).upper() == 'BUY']
     sells = [f for f in todays if str(f.get('구분', '')).upper() == 'SELL']
-    shares = lambda rows: sum(r['수량'] for r in rows if type(r.get('수량')) is int)
+    def shares(rows):
+        return sum(r['수량'] for r in rows if type(r.get('수량')) is int)
     account = snapshot.get('account') or {}
     aggregate = snapshot.get('aggregate')
     runner_balance = snapshot.get('display_source') == 'runner'
@@ -4243,8 +4407,9 @@ def portfolio_overview(snapshot, events, fills, now, books=None, live_stop_pct=N
     shown = [{k: ('—' if v is None else f'{v:+,.0f}원' if k in money else f'{v:+.2f}%' if k in rates
                   else f'{v:,.0f}원' if k in ('평균매입가', '총 매수 금액', '현재가') else v)
               for k, v in row.items()} for row in pnl_rows]
-    tone = lambda v: ('color:#ef4444' if str(v).startswith('+') and v not in ('+0원', '+0.00%')
-                      else 'color:#3b82f6' if str(v).startswith('-') else '')
+    def tone(v):
+        return ('color:#ef4444' if str(v).startswith('+') and v not in ('+0원', '+0.00%')
+                          else 'color:#3b82f6' if str(v).startswith('-') else '')
     st.dataframe(pd.DataFrame(shown).style.map(tone, subset=money + rates), hide_index=True)
     if books is not None:
         st.caption('평가수익률은 보유분 매입금액 대비, 실현수익률은 판 수량의 매입금액 대비입니다. 수수료·세금은 반영하지 않았습니다.')
@@ -4563,10 +4728,10 @@ def chart_bars(events, group, day):
                 if len(clock) != 6 or not clock.isascii() or not clock.isdigit():
                     continue
                 bar_time = datetime.strptime(day.strftime('%Y%m%d') + clock, '%Y%m%d%H%M%S').replace(tzinfo=KST)
-                o, h, l, c = (int(row[key]) for key in ('stck_oprc', 'stck_hgpr', 'stck_lwpr', 'stck_prpr'))
-                if bar_time > stamp or l <= 0 or not (l <= o <= h and l <= c <= h):
+                opening, high, low, close = (int(row[key]) for key in ('stck_oprc', 'stck_hgpr', 'stck_lwpr', 'stck_prpr'))
+                if bar_time > stamp or low <= 0 or not (low <= opening <= high and low <= close <= high):
                     continue
-                bars[int(bar_time.timestamp())] = {'time': int(bar_time.timestamp()), 'open': o, 'high': h, 'low': l, 'close': c,
+                bars[int(bar_time.timestamp())] = {'time': int(bar_time.timestamp()), 'open': opening, 'high': high, 'low': low, 'close': close,
                                                    'volume': int(row.get('vol') or 0)}
             except (TypeError, KeyError, ValueError):
                 continue
@@ -4590,18 +4755,18 @@ def bars_from_period(rows, timeframe):
             day = day[:4] + '0101' if timeframe == '년' else day[:6] + '01' if timeframe == '월' else day[:8]
             clock = str(row.get('bsop_time') or '')[:6] if intraday else '000000'
             at = datetime.strptime(day + clock, '%Y%m%d%H%M%S').replace(tzinfo=KST)
-            o, h, l, c = (float(row[k]) for k in ('stck_oprc', 'stck_hgpr', 'stck_lwpr', 'stck_prpr'))
+            opening, high, low, close = (float(row[k]) for k in ('stck_oprc', 'stck_hgpr', 'stck_lwpr', 'stck_prpr'))
             volume = int(float(row.get('vol') or 0))
         except (KeyError, TypeError, ValueError):
             continue
-        if min(o, h, l, c) <= 0 or not (l <= min(o, c) and max(o, c) <= h):
+        if min(opening, high, low, close) <= 0 or not (low <= min(opening, close) and max(opening, close) <= high):
             continue
         key = int(at.timestamp())
         if key in bars:
             bar = bars[key]
-            bar.update(high=max(bar['high'], h), low=min(bar['low'], l), close=c, volume=bar['volume'] + volume)
+            bar.update(high=max(bar['high'], high), low=min(bar['low'], low), close=close, volume=bar['volume'] + volume)
         else:
-            bars[key] = {'time': key, 'open': o, 'high': h, 'low': l, 'close': c, 'volume': volume}
+            bars[key] = {'time': key, 'open': opening, 'high': high, 'low': low, 'close': close, 'volume': volume}
     return [bars[k] for k in sorted(bars)]
 
 
@@ -4622,11 +4787,12 @@ def kiwoom_minute_bars(symbol, timeframe):
     for r in kiwoom_data.call('ka10080', {'stk_cd': symbol, 'tic_scope': str(scope), 'upd_stkpc_tp': '0'},
                               'stk_min_pole_chart_qry', max_pages=1):
         t = str(r.get('cntr_tm') or '')
-        o, h, l, c = (abs(kiwoom_data.num(r.get(f)) or 0) for f in ('open_pric', 'high_pric', 'low_pric', 'cur_prc'))
-        if len(t) != 14 or not '090000' <= t[8:] < '153100' or min(o, h, l, c) <= 0 or not (l <= min(o, c) and max(o, c) <= h):
+        opening, high, low, close = (abs(kiwoom_data.num(r.get(f)) or 0) for f in ('open_pric', 'high_pric', 'low_pric', 'cur_prc'))
+        if (len(t) != 14 or not '090000' <= t[8:] < '153100' or min(opening, high, low, close) <= 0
+                or not (low <= min(opening, close) and max(opening, close) <= high)):
             continue  # NXT pre/after-market rows come in the same answer
         at = datetime.strptime(t, '%Y%m%d%H%M%S').replace(tzinfo=KST) + timedelta(minutes=scope)
-        bars.append({'time': int(at.timestamp()), 'open': o, 'high': h, 'low': l, 'close': c,
+        bars.append({'time': int(at.timestamp()), 'open': opening, 'high': high, 'low': low, 'close': close,
                      'volume': int(abs(kiwoom_data.num(r.get('trde_qty')) or 0))})
     bars = sorted({b['time']: b for b in bars}.values(), key=lambda b: b['time'])
     _read_cache()[key] = (time.monotonic(), bars)
@@ -4767,7 +4933,8 @@ def chart_markers(rows, fills, bars, group, symbol, *, show_jev=True):
     # Every opinion gets a mark. Text goes on a changed view, an actionable one, or every 5th minute, so a steady
     # opinion still shows its confidence without labels overlapping on adjacent bars.
     last = {}
-    score = lambda value: f' {value:.2f}' if type(value) in (int, float) else ''
+    def score(value):
+        return f' {value:.2f}' if type(value) in (int, float) else ''
     for row in rows:
         stamp = row['time'].replace(second=0, microsecond=0)
         position = int(stamp.timestamp())
@@ -4881,7 +5048,8 @@ def choice_line(events, group, day, names):
             return ''
         candidate = (event.get('jev') or {}).get('candidate') or {}
         choice, probabilities = candidate.get('choice'), candidate.get('probabilities') or {}
-        score = lambda key: f' {probabilities[key]:.2f}' if type(probabilities.get(key)) in (int, float) else ''
+        def score(key):
+            return f' {probabilities[key]:.2f}' if type(probabilities.get(key)) in (int, float) else ''
         label = '대기' if choice == 'WAIT' else ETF_NAMES.get(choice) or names.get(choice, choice)
         mine = ('이 종목이 선택됨' if choice == group else f'이 종목{score(group)}' if score(group) else '이 종목은 선택지에 없음')
         return f'{stamp.astimezone(KST):%H:%M} Jev 매수 선택 {label}{score(choice)} · {mine} (기회를 하나만 고르는 매분 판단)'
@@ -5267,24 +5435,24 @@ def request_paper(name, code, qty):
         write_requests(path, {**paper_requests(name), code: qty})
 
 
-def request_live_exit(root, key, codes, qty=None):
+def request_live_exit(root, key, codes, qty=None, *, expected=None):
     """Queue full, quantity or amount sells for the selected live account."""
     from nh_live_follow import exit_request_path, exit_requests, write_request_file
-    from manual_requests import locked
+    from manual_requests import live_locked, locked
     if isinstance(qty, dict):
         qty = {**qty, 'day': datetime.now(KST).date().isoformat()}
     path = exit_request_path(root, key)
-    with locked(path):
+    with live_locked(root, key, expected=expected), locked(path):
         write_request_file(path, {**exit_requests(root, key), **{c: qty for c in codes}})
 
 
-def request_live_buy(root, key, code, size):
+def request_live_buy(root, key, code, size, *, expected=None):
     from nh_live_follow import manual_buy_path, manual_buy_requests, write_request_file
-    from manual_requests import locked
+    from manual_requests import live_locked, locked
     if isinstance(size, dict):
         size = {**size, 'day': datetime.now(KST).date().isoformat()}
     path = manual_buy_path(root, key)
-    with locked(path):
+    with live_locked(root, key, expected=expected), locked(path):
         write_request_file(path, {**manual_buy_requests(root, key), code: size})
 
 
@@ -5359,7 +5527,7 @@ def quick_sell_panel(items, pending, sell, buy, key, note, *, buy_amount_limit=N
                 action()
                 st.success('요청을 저장했습니다. 다음 회차(약 1분 안)에 처리합니다.')
                 st.rerun()
-            except OSError:
+            except (OSError, ValueError):
                 st.error('요청을 저장하지 못했습니다.')
         # visible on the row (user 2026-11-17: the controls hidden in one popover looked missing); each order still
         # asks for a confirm in its own popover
@@ -5459,7 +5627,8 @@ def live_quick_sell(number, key, record, prefix):
                **{c: f"{q['amount_krw']:,}원 매수" if isinstance(q, dict) else f'{q:,}주 매수'
                   for c, q in manual_buy_requests(nh, key).items()}}
     quick_sell_panel([(c, names.get(c, c), q) for c, q in sorted(owned.items())], pending,
-                     lambda code, qty: request_live_exit(nh, key, [code], qty), lambda code, qty: request_live_buy(nh, key, code, qty), prefix,
+                     lambda code, qty: request_live_exit(nh, key, [code], qty, expected=(record.get('hash'), record.get('connected_at'))),
+                     lambda code, qty: request_live_buy(nh, key, code, qty, expected=(record.get('hash'), record.get('connected_at'))), prefix,
                      '미러 실행기가 다음 회차(약 1분 안)에 실계좌 가드(운용금·하루 손실·1주 가격 상한·회당 한도·미체결 차단)를 거쳐 주문합니다. '
                      '전량 매도는 오늘 다시 사지 않고, 일부 매도분은 그 포지션 동안 되사지 않으며, 추가 매수분은 정리 시각(15:00)에 함께 팝니다. '
                      '미러가 산 수량만 대상입니다(직접 산 주식 제외). '
@@ -5497,7 +5666,8 @@ def paper_quick_sell(prefix):
 def account_scope(records, key, default=None):
     """Accounts for the order and record tabs (paper first), as one row of buttons; returns the chosen key."""
     from accounts import ENGINE_LABELS
-    engine = lambda r: f" · {ENGINE_LABELS.get(r['engine'], r['engine'])}" if r.get('engine') else ''
+    def engine(r):
+        return f" · {ENGINE_LABELS.get(r['engine'], r['engine'])}" if r.get('engine') else ''
     keys = list(records)
     first = default or keys[0]
     return st.segmented_control('계좌', keys, default=first, key=key,
@@ -5515,16 +5685,17 @@ def live_number(read, records, key):
 def live_order_panel(read, key, record, number):
     """A live account on the order tab: broker balance and orders, the mirror's own orders and recorded fills, and a
     sell-all request the mirror carries out through its guarded path (orders only in --execute)."""
-    from engine_compare import _follow_mode
     from live_fills import rows as live_fill_rows
-    from nh_live_follow import exit_request_path, exit_requests, ledger_owned
+    from nh_live_follow import exit_requests, ledger_owned
     root = get_runtime_root() / 'nhplug'
     head, button = st.columns([4, 1], vertical_alignment='center')
     head.subheader(f"{record.get('label', key)} 주문·정리")
     if number is None:
-        st.error('증권사 연결 계좌 목록에서 이 계좌를 찾지 못했습니다.')
+        st.error('증권사 연결 계좌를 확인하지 못했습니다. 저장된 체결은 매매내역에서 계좌를 선택해 확인할 수 있습니다.')
         return
     state = f'live_order_snapshot_{key}'
+    now = datetime.now(KST)
+    bind_live_snapshot_session(st.session_state, state, number, now)
     refresh = button.button('잔고·주문 조회', key=f'live_order_refresh_{key}', width='stretch', icon=':material/refresh:',
                             help='최근 30초 안에 확인한 잔고와 당일 주문을 재사용합니다.')
     if refresh or state not in st.session_state:
@@ -5532,33 +5703,42 @@ def live_order_panel(read, key, record, number):
             st.session_state[state] = shared_snapshot('live', number, lambda: live_broker_snapshot(read, number, datetime.now(KST), show_partial=True))
         except Exception:
             st.session_state[state] = None
-    snapshot = st.session_state[state]
+    snapshot = current_order_snapshot(st.session_state[state], now)
     orders_known = snapshot is not None and snapshot['orders'] is not None
     st.caption(broker_snapshot_stamp('live', number, snapshot))
-    mode = _follow_mode(root, key)
+    event = follow_state(key)
+    mode = LL.recorded_mode(event)
+    stamp = event_time((event or {}).get('time'))
     guard, owned = ledger_owned(number, root)
     with guard._db() as db:
         intents = db.execute('SELECT day, operation, symbol, qty, filled, state, order_number FROM live_intents WHERE scope=? '
                              'ORDER BY rowid DESC LIMIT 50', (guard.scope,)).fetchall()
-    open_orders = [r for r in (snapshot or {}).get('orders') or [] if type(r.get('미체결수량')) in (int, float) and r['미체결수량'] > 0]
+    quantities = [r.get('미체결수량') for r in (snapshot or {}).get('orders') or []]
+    known_qty = [qty for qty in quantities if type(qty) in (int, float) and math.isfinite(qty) and qty >= 0 and int(qty) == qty]
+    pending = sum(qty > 0 for qty in known_qty)
+    unknown_qty = len(quantities) - len(known_qty)
     held = (snapshot or {}).get('holdings') or []
     cash = ((snapshot or {}).get('account') or {}).get('주문가능금액')
-    sc.row([{'label': '미러 모드', 'value': '실주문' if mode == '실주문' else '관찰(dry-run)', 'icon': 'bolt' if mode == '실주문' else 'visibility',
-             'tone': 'up' if mode == '실주문' else 'warn', 'pulse': mode == '실주문',
-             'help': '실주문이면 미러 실행기가 보호 경로로 주문합니다. 관찰이면 계획만 기록하고 주문하지 않습니다.'},
+    sc.row([{'label': '최근 미러 기록 모드', 'value': mode, 'icon': 'history', 'tone': 'off',
+             'sub': f'{stamp.astimezone(KST):%m/%d %H:%M} KST' if stamp else None,
+             'help': '미러가 마지막으로 남긴 기록의 모드입니다. 현재 설정은 계좌·자동매매에서 확인합니다.'},
             {'label': '주문가능금액', 'value': won_compact(cash) if isinstance(cash, (int, float)) else '조회 불가', 'icon': 'account_balance_wallet',
              'tone': 'ok' if isinstance(cash, (int, float)) else 'alert'},
             {'label': '보유 · 미러 보유', 'value': f'{len(held)}종 · {len(owned)}종' if snapshot is not None else f'조회 불가 · {len(owned)}종', 'icon': 'inventory_2', 'tone': 'up' if held else 'off',
              'help': '증권사 잔고 종목 수 · 그중 미러 실행기가 산(정리 요청 대상) 종목 수입니다.'},
-            {'label': '미체결 주문', 'value': f'{len(open_orders)}건' if orders_known else '조회 불가', 'icon': 'pending_actions',
-             'tone': 'alert' if open_orders else 'ok' if orders_known else 'off'}])
+            {'label': '미체결 주문', 'value': f'{pending}건' if orders_known else '조회 불가', 'icon': 'pending_actions',
+             'sub': f'잔량 미확인 {unknown_qty}건' if unknown_qty else None,
+             'tone': 'alert' if pending or unknown_qty else 'ok' if orders_known else 'off'}])
     if snapshot is None:
-        st.error('증권사 잔고 또는 주문을 확인하지 못했습니다. 빈 계좌나 주문 없음으로 간주하지 마세요.')
+        st.error('증권사 잔고·주문 확인 불가. 잔고·주문 조회로 다시 확인할 수 있습니다.')
     elif not orders_known:
         st.warning('NH 당일 주문 확인 불가. 아래 잔고는 증권사에서 확인했습니다.')
+    elif not fresh_balance(snapshot, now):
+        st.warning('마지막 조회의 잔고·주문입니다. 현재 상태는 잔고·주문 조회로 확인할 수 있습니다.')
     fills = live_fill_rows(root, key)
     names = stock_names()
-    label = lambda code: f'{names.get(code, code)} ({code})'
+    def label(code):
+        return f'{names.get(code, code)} ({code})'
     holdings_tab, orders_tab, mirror_tab, fills_tab = st.tabs(
         [f'보유 종목 {len(held)}' if snapshot is not None else '보유 종목 확인 불가',
          f"오늘의 주문 {len(snapshot['orders'])}" if orders_known else '오늘의 주문 확인 불가', f'미러 주문 기록 {len(intents)}',
@@ -5576,15 +5756,17 @@ def live_order_panel(read, key, record, number):
     with orders_tab:
         rows = (snapshot or {}).get('orders') or []
         if rows:
-            st.dataframe([{'주문 시각': str(r.get('주문 시각') or '')[:2] + ':' + str(r.get('주문 시각') or '')[2:4],
+            st.dataframe([{'주문 시각(KST)': (clock.isoformat() if (clock := broker_order_clock(r.get('주문 시각'))) is not None else '미확인'),
                            '종목': r.get('종목') or names.get(r.get('종목코드'), r.get('종목코드')), '구분': r.get('구분'),
-                           '주문': f"{r.get('주문수량') or 0}주", '체결': f"{r.get('체결수량') or 0}주", '미체결': f"{r.get('미체결수량') or 0}주",
+                           '주문': f"{r['주문수량']}주" if r.get('주문수량') is not None else '미확인',
+                           '체결': f"{r['체결수량']}주" if r.get('체결수량') is not None else '미확인',
+                           '미체결': f"{r['미체결수량']}주" if r.get('미체결수량') is not None else '미확인',
                            '평균 체결가': won_compact(r.get('평균체결가')) if r.get('평균체결가') else '—', '거부 사유': r.get('거부 사유') or ''}
                           for r in rows], hide_index=True, width='stretch')
         elif not orders_known:
             st.caption('증권사 당일 주문을 확인하지 못했습니다.')
         else:
-            st.caption('오늘 주문이 없습니다.')
+            st.caption('마지막 증권사 조회에서 당일 주문이 없었습니다.')
     with mirror_tab:
         if intents:
             st.dataframe([{'날짜': LL.day(d), '구분': LL.OPERATIONS.get(o, o), '종목': names.get(sym, sym), '주문 수량': f'{q}주',
@@ -5592,7 +5774,7 @@ def live_order_panel(read, key, record, number):
                           for d, o, sym, q, f, st_, n in intents], hide_index=True, width='stretch')
             st.caption('미러 실행기(예전 인버스 실행기 포함)가 보호 경로로 낸 주문입니다. 완료 = 체결 또는 취소까지 증권사에서 확인함.')
         else:
-            st.caption('미러 실행기가 이 계좌에 낸 주문이 없습니다' + (' (관찰 모드).' if mode != '실주문' else '.'))
+            st.caption('미러 주문 원장에 기록된 이 계좌의 주문이 없습니다.')
     with fills_tab:
         if fills:
             st.dataframe([{'시각': f['time'][:16].replace('T', ' '), '종목': names.get(f['symbol'], f['symbol']),
@@ -5605,7 +5787,7 @@ def live_order_panel(read, key, record, number):
         st.markdown('**보유 종목 정리 요청 (실계좌)**')
         st.caption('선택한 종목을 미러 실행기가 다음 주기(약 1분 안)에 보호 경로로 전량 매도하고 오늘은 다시 사지 않습니다. 미러 실행기가 산 '
                    '수량만 팔며(직접 산 주식은 대상 아님), 매도호가 하한·미체결 차단 등 가드는 그대로입니다. '
-                   + ('지금은 실주문 모드라 실제로 매도합니다.' if mode == '실주문' else '지금은 관찰 모드라 매도 계획만 기록하고 주문하지 않습니다.'))
+                   '처리 결과는 미러 주문 기록과 실체결 기록에서 확인합니다.')
         pending_exits = exit_requests(root, key)
         requested = sorted(pending_exits)
         if requested:
@@ -5624,11 +5806,11 @@ def live_order_panel(read, key, record, number):
         sure = st.checkbox('선택 종목을 시장 상황과 관계없이 전량 매도하는 데 동의합니다', key=f'live_exit_confirm_{key}')
         if st.button('정리 요청 보내기', type='primary', disabled=not (choice and sure), icon=':material/sell:', key=f'live_exit_send_{key}'):
             try:
-                request_live_exit(root, key, choice)
+                request_live_exit(root, key, choice, expected=(record.get('hash'), record.get('connected_at')))
                 st.success('정리 요청을 저장했습니다. 미러 실행기 기록과 체결을 확인하세요.')
                 st.rerun()
-            except OSError:
-                st.error('정리 요청을 저장하지 못했습니다.')
+            except (OSError, ValueError):
+                st.error('정리 요청을 저장하지 못했습니다. 계좌 연결과 처리 중인 주문을 확인해 주세요.')
 
 
 def live_record_panel(key, record):
@@ -5647,7 +5829,8 @@ def live_record_panel(key, record):
         return
     day = st.selectbox('기록 날짜 (한국시간)', days, key=f'live_record_day_{key}')
     today = [e for e in events if e.get('time', '').startswith(day)]
-    count = lambda pred: sum(1 for e in today if pred(e))
+    def count(pred):
+        return sum(1 for e in today if pred(e))
     executed = count(lambda e: str(e.get('execution', '')).startswith(('ACKNOWLEDGED', 'CANCEL')))
     planned = count(lambda e: e.get('action') in ('BUY', 'SELL'))
     blocked = count(lambda e: e.get('action') == 'BLOCK' or e.get('execution') == 'BLOCKED')
@@ -5793,7 +5976,7 @@ def live_mirror_row(key, record, states, events):
         role = '메인 · 공유 모의 원장' if main_engine(get_runtime_root() / 'nhplug') == record['engine'] else '보조 · 가상 원장'
         source = paper_source(get_runtime_root() / 'nhplug', record['engine'])
         target = (mirror_target(paper_book(source, tranche_shares(record, root=get_runtime_root() / 'nhplug', source=source)))
-                  if source and source.exists() else {})
+                  if source and source.exists() else None)
     except (ImportError, OSError, ValueError, KeyError, sqlite3.Error):
         role, target = '확인 불가', None
     try:
@@ -5801,8 +5984,8 @@ def live_mirror_row(key, record, states, events):
     except Exception:  # an unreadable ledger leaves the virtual run empty, never the other accounts
         result = {'trades': [], 'realized': 0, 'open': {}}
     budget = record['budget']
-    return {'key': key, 'label': label, 'engine': engine, 'role': role, 'state': states.get(f'{label} 미러 실행기', '확인 불가'),
-            'mode': '실주문' if event.get('mode') == 'execute' else '계획만 기록', 'event': event, 'stamp': stamp,
+    return {'key': key, 'label': label, 'engine': engine, 'role': role, 'state': live_runner_state(key, record, states),
+            'mode': LL.recorded_mode(event), 'event': event, 'stamp': stamp,
             'target': target, 'result': result, 'stop': effective_rules(record)['stop_loss_pct'], 'budget': budget,
             'rules': live_rules(record)}
 
@@ -5810,6 +5993,10 @@ def live_mirror_row(key, record, states, events):
 def live_balances_view(read, rows, numbers, scope):
     """Broker balance and today's orders of the given live accounts (read-only), one table each with an account column."""
     names = ', '.join(r['label'] for r in rows)
+    state = f'live_balance_{scope}_data'
+    now = datetime.now(KST)
+    binding = '\n'.join(f"{row['key']}:{numbers.get(row['key']) or ''}" for row in rows)
+    bind_live_snapshot_session(st.session_state, state, binding, now)
     if st.button(f'{names} 잔고·주문 조회', type='primary', key=f'live_balance_{scope}',
                  help='최근 30초 안에 확인한 잔고와 당일 주문을 재사용합니다.'):
         snapshot = {'cash': {}, 'holdings': [], 'orders': [], 'errors': [], 'stamps': {}, 'balance_unknown': False}
@@ -5821,11 +6008,12 @@ def live_balances_view(read, rows, numbers, scope):
                 snapshot['balance_unknown'] = True
                 continue
             try:
-                got = shared_snapshot('live', number, lambda: live_broker_snapshot(read, number, datetime.now(KST), show_partial=True))
+                got = current_order_snapshot(shared_snapshot('live', number, lambda: live_broker_snapshot(read, number, datetime.now(KST), show_partial=True)), now)
             except Exception:
+                got = None
+            if got is None:
                 snapshot['errors'].append(f'{label} 잔고 또는 당일 주문 확인 불가. 비었다고 간주하지 마세요.')
                 snapshot['balance_unknown'] = True
-                got = None
             snapshot['stamps'][label] = broker_snapshot_stamp('live', number, got)
             if got is not None:
                 snapshot['cash'][label] = got['account'].get('예수금')
@@ -5834,10 +6022,10 @@ def live_balances_view(read, rows, numbers, scope):
                     snapshot['errors'].append(f'{label} NH 당일 주문 확인 불가. 잔고는 확인했습니다.')
                 else:
                     snapshot['orders'] += [{'계좌': label, **r} for r in got['orders']]
-        st.session_state[f'live_balance_{scope}_data'] = snapshot
-    snapshot = st.session_state.get(f'live_balance_{scope}_data')
+        st.session_state[state] = snapshot
+    snapshot = st.session_state.get(state)
     if not snapshot:
-        st.caption('위 버튼으로 조회해 주세요. 조회 전에는 아무것도 표시하지 않습니다.')
+        st.caption('이 계좌의 오늘 잔고·주문을 아직 조회하지 않았습니다. 위 잔고·주문 조회 버튼을 눌러 확인하세요.')
         return
     for label, stamp in snapshot.get('stamps', {}).items():
         st.caption(f'{label} · {stamp}')
@@ -5878,16 +6066,20 @@ def live_buy_controls(root, *, mirror=True):
         st.caption('Jev·Decision 확인과 AI 관찰기가 모두 확인돼야 실계좌 시작을 허용합니다. 모의 주문·체결 검증 후 설정을 연결합니다.')
 
 
-def live_tab_panel(root, read, configs, all_records):
+def live_tab_panel(root, read, configs, all_records, paper_number):
     """Live accounts: a combined view of every live account, every account's orders (the old 주문·정리 tab, 2026-11-19)
     and one view per account (executor, mirror, virtual run, limits, orders, balance), then the shared controls and the
     paper-to-live review."""
     st.subheader('실계좌')
+    live_account_controls(read, 'live', paper_number)
     records = {k: r for k, r in all_records.items() if r['kind'] == 'live'}
     if not records:  # the controls below (buy pause) stay available even then
-        st.info('등록된 실계좌가 없습니다. "계좌·자동매매" 탭에서 추가합니다.')
-    views = ['전체 합산', PREFS.LIVE_ORDERS, *[r.get('label', k) for k, r in records.items()]]
+        st.info('등록된 실계좌가 없습니다.')
+    views = ['전체 합산', PREFS.LIVE_ORDERS, *records]
+    if st.session_state.get('live_view') not in views:
+        st.session_state.pop('live_view', None)
     pick = st.segmented_control('보기', views, default=views[0], key='live_view',
+                                format_func=lambda k: records[k].get('label', k) if k in records else k,
                                 help='전체 합산은 모든 실계좌를 한 화면에, 주문·정리 종합은 모든 계좌(모의 포함)의 보유·체결·정리 요청을, '
                                      '계좌 이름을 누르면 그 계좌만 자세히 봅니다.') or views[0]
     if pick == PREFS.LIVE_ORDERS:
@@ -5910,7 +6102,7 @@ def live_tab_panel(root, read, configs, all_records):
         import longterm_account_view as ltv
         nhplug = root / 'nhplug'
         longterm_rows = {k: ltv.status(k, record, nhplug) for k, record in longterm.items()}
-        longterm_states = {k: states.get(f"{record.get('label', k)} 장기투자 실행기", '확인 불가')
+        longterm_states = {k: live_runner_state(k, record, states)
                            for k, record in longterm.items()}
         executor_states = [r['state'] for r in rows] + list(longterm_states.values())
         running = executor_states.count('실행 중')
@@ -5943,7 +6135,10 @@ def live_tab_panel(root, read, configs, all_records):
         table = []
         for r in rows:
             target = r['target']
-            table.append({'계좌': r['label'], '엔진': r['engine'], '따라가는 원장': r['role'], '실행기': r['state'], '모드': r['mode'],
+            record = records[r['key']]
+            table.append({'계좌': r['label'], '엔진': r['engine'], '자동매매': '켜짐' if record.get('auto') else '꺼짐',
+                          '실주문 스위치': '켜짐' if record.get('live_orders') else '꺼짐',
+                          '따라가는 원장': r['role'], '실행기': r['state'], '최근 기록 모드': r['mode'],
                           '마지막 기록': (f"{r['stamp']:%m/%d %H:%M} {LL.ACTIONS.get(r['event'].get('action'), r['event'].get('action', ''))}"
                                            f" · {LL.reason(r['event'].get('reason'))}" if r['stamp'] else '없음'),
                           '체결 원장 보유': holdings[r['key']],
@@ -5953,8 +6148,10 @@ def live_tab_panel(root, read, configs, all_records):
                           '한도 (운용금 · 1주 상한 · 하루 손실 · 손절)': f"{r['budget']['capital_krw'] // 10_000:,}만 · {r['budget']['order_price_max_krw'] // 10_000:,}만 · "
                                                                 f"{r['budget']['daily_loss_krw'] // 10_000:,}만 · −{r['stop']:g}%"})
         for key, data in longterm_rows.items():
-            table.append({'계좌': records[key].get('label', key), '엔진': '장기투자', '따라가는 원장': '장기투자 엔진 계획',
-                          '실행기': longterm_states[key], '모드': data['mode'], '마지막 기록': data['today'].get('day') or '없음',
+            record = records[key]
+            table.append({'계좌': record.get('label', key), '엔진': '장기투자', '자동매매': '켜짐' if record.get('auto') else '꺼짐',
+                          '실주문 스위치': '켜짐' if record.get('live_orders') else '꺼짐', '따라가는 원장': '장기투자 엔진 계획',
+                          '실행기': longterm_states[key], '최근 기록 모드': LL.recorded_mode(data['today']), '마지막 기록': data['today'].get('day') or '없음',
                           '체결 원장 보유': holdings[key], '미러 목표': '—', '오늘 가상 매매': '—', '오늘 가상 실현': '—',
                           '매수 크기': '계좌 전략 기준', '한도 (운용금 · 1주 상한 · 하루 손실 · 손절)': '계좌 설정 참조'})
         if table:
@@ -5966,7 +6163,7 @@ def live_tab_panel(root, read, configs, all_records):
                 ltv.status_card(k, record, nhplug, data=longterm_rows[k])
         selected = rows + [{'key': k, 'label': r.get('label', k)} for k, r in longterm.items()]
         st.caption('계좌 이름을 위에서 누르면 그 계좌의 규칙·오늘 가상 매매·잔고를 자세히 봅니다. 한도는 계좌·자동매매 탭에서 계좌마다 정합니다.')
-    elif (chosen := next((k for k, r in longterm.items() if r.get('label', k) == pick), None)):
+    elif (chosen := pick) in longterm:
         import longterm_account_view
         label = longterm[chosen].get('label', chosen)
         selected = [{'key': chosen, 'label': label}]
@@ -5988,18 +6185,20 @@ def live_tab_panel(root, read, configs, all_records):
             return shared_snapshot('longterm-assets', number, fetch, refresh)
 
         longterm_account_view.desk(chosen, longterm[chosen], root / 'nhplug', control,
-                                   states.get(f'{label} 장기투자 실행기', '확인 불가'), broker_view=broker_view,
+                                   live_runner_state(chosen, longterm[chosen], states), halted=halted, broker_view=broker_view,
                                    load_assets=load_assets, chart=tradingview_chart)
         return
     else:
-        r = next(row for row in rows if row['label'] == pick)
+        r = next(row for row in rows if row['key'] == pick)
         record = records[r['key']]
         tone, icon, pulse = sc.service(r['state'])
-        sc.row([{'label': '미러 실행기', 'value': r['state'], 'tone': tone, 'icon': icon, 'pulse': pulse, 'sub': r['mode'],
+        sc.row([{'label': '미러 실행기', 'value': r['state'], 'tone': tone, 'icon': icon, 'pulse': pulse, 'sub': f"최근 기록 모드 {r['mode']}",
                  'help': f"{r['label']}의 실행기(com.vibetrading.{'live-follow-' + r['key'][-1]})입니다. 평일 08:58 시작, 15:20 종료."},
                 {'label': '따라가는 원장', 'value': r['engine'], 'tone': 'ai', 'icon': 'account_tree', 'sub': r['role'],
                  'help': '이 계좌의 엔진이 메인이면 공유 모의계좌 원장, 보조이면 그 엔진의 가상 원장을 따라갑니다.'},
                 *control])
+        st.caption(f"저장된 계좌 설정 · 자동매매 {'켜짐' if record.get('auto') else '꺼짐'} · "
+                   f"실주문 스위치 {'켜짐' if record.get('live_orders') else '꺼짐'}")
         live_rules_card(record)
         sc.row([{'label': '운용금', 'value': f"{r['budget']['capital_krw']:,}원", 'tone': 'warn', 'icon': 'account_balance_wallet',
                  'help': '이 계좌의 실계좌 매입 금액 최대치입니다(계좌 설정에서 실계좌 잔고 안으로 정함).'},
@@ -6012,16 +6211,16 @@ def live_tab_panel(root, read, configs, all_records):
                  'help': '1주 기준: 모의 분할 1회마다 1주(1회 최대 수량 적용). 금액 기준: 모의 체결 금액의 운용금 비율만큼, 체결 1건당 정한 금액 이하. 매도는 보유·매도가능 수량 이내입니다.'},
                 {'label': '계좌 손절 설정', 'value': f"−{r['stop']:g}%", 'tone': 'down', 'icon': 'trending_down',
                  'help': LIVE_STOP_GUIDE}])
-        follow_mode_view(r['key'], 'panel_')
+        follow_mode_view(r['key'], record)
         st.markdown('##### 오늘 가상 매매 (미러 계산)')
         shadow_view(r['result'])
         selected = [r]
     with st.expander('실계좌 주문은 어떻게 나가나요? (도식)', icon=':material/schema:'):
         import guide_ui as GU
         from guides import live_flow
-        GU.flow('jev-live', live_flow(guide_values()), live_dot(guide_values()))
+        GU.flow('jev-live', live_flow(), live_dot())
         L = LIVE_LIMITS
-        st.caption(f"점선은 별도 승인 후에만 열리는 경로입니다. 이 대시보드는 실주문을 내지 않습니다. 승인된 최대 한도: 운용금 {L['capital_krw']:,}원 · "
+        st.caption(f"도식은 공통 주문 조건을 보여 줍니다. 실제 실행 모드와 결과는 계좌별 기록에서 확인합니다. 승인된 최대 한도는 운용금 {L['capital_krw']:,}원 · "
                    f"하루 손실 {L['daily_loss_krw']:,}원 · 1회 최대 {L['order_qty']:,}주 · 1주 가격 {L['order_price_max_krw']:,}원 · 종목 손절 −{L['stop_pct']:g}%")
     live_events = recent_events(root / 'nhplug/live-follow.jsonl')
     if pick != views[0]:  # one account: its orders and sell-all request (the old 주문·정리 tab) come first
@@ -6170,7 +6369,11 @@ def prefs_form():
 
 
 def dashboard_tab_changed():
-    if st.session_state.get('main_tab') != PREFS.REPORT_LIBRARY and st.query_params.get('library') == '1':
+    active = st.session_state.get('main_tab')
+    if active != '전략 구조':
+        st.query_params.pop('catalog', None)
+        st.query_params.pop('flow', None)
+    if active != PREFS.REPORT_LIBRARY and st.query_params.get('library') == '1':
         import report_library_view
         report_library_view.clear_url()
 
@@ -6187,7 +6390,13 @@ def main():
     apply_font_scale(st.session_state.prefs['font_scale'])
     apply_theme()
     linked_view = st.query_params.pop('view', None)
-    linked = PREFS.place(st.query_params.pop('tab', None) or '', linked_view)
+    linked_tab = st.query_params.pop('tab', None)
+    catalog_link = st.query_params.get('catalog') == '1' or 'flow' in st.query_params
+    if catalog_link and (linked_tab == '전략 구조' or (not linked_tab and 'main_tab' not in st.session_state)):
+        linked_tab = '전략 구조'
+        st.session_state['strategy_engine'] = 'Jev 트레이딩'
+        st.session_state['strategy_jev_view'] = '전체 전략 목록'
+    linked = PREFS.place(linked_tab or '', linked_view)
     if linked:
         st.session_state['main_tab'] = linked[0]
         if linked[1]:
@@ -6213,9 +6422,9 @@ def main():
             api_status_view.open_liner_search()
         import ai_float
         ai_float.render()
-        dialogs.keep_open()
     elif 'auto_all' in st.session_state:
         st.session_state['auto_all'] = st.session_state['auto_all']
+    dialogs.keep_open()
     with controls.popover('화면 설정', icon=':material/settings:'):
         prefs_form()
     st.caption('모의·실계좌 구분 · 한국시간 · 자동매매는 별도 실행기가 하며 이 화면은 실주문을 내지 않습니다')
@@ -6232,8 +6441,20 @@ def main():
         import report_library_view
         with st.sidebar:
             sidebar.render_navigation(PREFS.TABS)
+            sidebar_guide(PREFS.REPORT_LIBRARY)
         with library_tab:
+            help_row('report_library', allow_ai=False)
             report_library_view.render(get_runtime_root(), Path(__file__).resolve().parents[1])
+        return
+    if (strategy_tab.open and st.session_state.get('strategy_engine') == 'Jev 트레이딩'
+            and st.session_state.get('strategy_jev_view') == '전체 전략 목록'):
+        import sidebar
+        with st.sidebar:
+            sidebar.render_navigation(PREFS.TABS)
+            sidebar_guide('전략 구조')
+        with strategy_tab:
+            help_row('strategy', allow_ai=False)
+            strategy_panel()
         return
     reading_reports = journal_tab.open or (ops_tab.open and st.session_state.get('ops_view') == '리포트 발행')
     try:
@@ -6247,7 +6468,29 @@ def main():
     st.session_state['_read_adapter'] = read
     from accounts import load as load_accounts
     from watchlist import account_watchlist
-    records = load_accounts()
+    if os.environ.get('VIBE_LIVE_ACCOUNT_MANAGEMENT') == '1':
+        from accounts import FILE
+
+        def registry_version():
+            try:
+                stat = FILE.stat()
+                return stat.st_ino, stat.st_mtime_ns
+            except FileNotFoundError:
+                return None
+
+        version = registry_version()
+        records = load_accounts()
+
+        @st.fragment(run_every=5)
+        def sync_account_registry():
+            if registry_version() != version:
+                st.rerun()
+
+        sync_account_registry()
+    else:
+        records = load_accounts()
+    if st.session_state.get('trading_account') not in records:
+        st.session_state.pop('trading_account', None)
     with st.sidebar:
         import overview
         import sidebar
@@ -6264,9 +6507,8 @@ def main():
             sidebar.positions_panel(get_runtime_root() / 'nhplug', stock_names())
 
         sidebar_positions()
-        if st.button('가이드 센터', icon=':material/menu_book:', width='stretch',
-                     help='모든 화면의 설명과 매수·매도 전략, 안전장치, 데이터 흐름을 도식과 함께 봅니다.'):
-            guide_dialog('etf')
+        sidebar_guide(st.session_state.get('main_tab'), ops_view=st.session_state.get('ops_view'),
+                      account=st.session_state.get('trading_account'))
         st.divider()
         picked = st.selectbox('계좌', list(records), key='trading_account',
                               format_func=lambda k: f"{records[k].get('label', k)} {records[k].get('masked', '')}".strip(),
@@ -6326,7 +6568,8 @@ def main():
                 except Exception:
                     failed.append(label)
                     rows.append({'종목': label, '현재가': '—', '등락': '—', '상태': status})
-            tone = lambda v: 'color:#ef4444' if str(v).startswith('▲') else 'color:#3b82f6' if str(v).startswith('▼') else ''
+            def tone(v):
+                return 'color:#ef4444' if str(v).startswith('▲') else 'color:#3b82f6' if str(v).startswith('▼') else ''
             if rows:
                 st.dataframe(pd.DataFrame(rows).style.map(tone, subset=['등락']).map(watchlist_status_tone, subset=['상태']),
                              hide_index=True, height=38 + 35 * len(rows))
@@ -6352,11 +6595,13 @@ def main():
                             stock_names(), refresh_balances=lambda force: record_live_balances(read, records, force))
     if trade_history_tab.open:
         with trade_history_tab:
+            help_row('trade_history')
             import trade_history_view
             trade_history_view.render(get_runtime_root() / 'nhplug', stock_names,
                                       lambda keys: trade_history_holdings(read, paper, account, records, keys))
     if journal_tab.open:
         with journal_tab:
+            help_row('journal')
             import journal_view
             if day := st.query_params.pop('day', None):
                 if re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
@@ -6386,7 +6631,8 @@ def main():
     if accounts_tab.open:
         with accounts_tab:
             help_row('accounts')
-            accounts_panel(read)
+            live_account_controls(read, 'automation', account)
+            accounts_panel(read, states)
     if compare_tab.open:
         with compare_tab:
             help_row('compare')
@@ -6395,7 +6641,8 @@ def main():
     if ops_tab.open:  # 2026-11-19: the four admin screens under one tab
         if alerts:  # what needs a look shows before picking a screen (the same list as the sidebar)
             ops_tab.warning(f'주의 항목 {len(alerts)}건 · ' + ' · '.join(alerts[:3]) + (' …' if len(alerts) > 3 else ''), icon=':material/warning:')
-        ops_view = ops_tab.segmented_control('운영 화면', PREFS.OPS_VIEWS, default=PREFS.OPS_VIEWS[0], key='ops_view',
+        st.session_state.setdefault('ops_view', PREFS.OPS_VIEWS[0])
+        ops_view = ops_tab.segmented_control('운영 화면', PREFS.OPS_VIEWS, key='ops_view',
                                              label_visibility='collapsed') or PREFS.OPS_VIEWS[0]
         if ops_view == '운영 상태':
             with ops_tab:
@@ -6413,15 +6660,18 @@ def main():
                 api_status_view.render(root)
         elif ops_view == '스킬':
             with ops_tab:
+                help_row('skills')
                 import skills_view
                 st.subheader('스킬')
                 skills_view.render(root)
         elif ops_view == '리포트 발행':
             with ops_tab:
+                help_row('report_publish')
                 import report_pages_view
                 report_pages_view.render(root)
         elif ops_view == '백업·이식':  # 2026-11-17: backup and restore of the runtime data (state_sync)
             with ops_tab:
+                help_row('backup')
                 import backup_view
                 backup_view.render(root)
         else:
@@ -6520,12 +6770,15 @@ def main():
                             return pending
                         rerun_when_read_completes(start_broker_read)
                     if st.session_state.get('etf_broker_error'):
-                        st.warning('증권사 잔고 갱신 실패 · 마지막 확인 자료를 확인하세요.')
+                        hint = '마지막 확인 자료를 확인하세요.' if kept is not None else 'ETF 현황 새로고침으로 다시 조회하세요.'
+                        st.warning(f'증권사 잔고 갱신 실패 · {hint}')
                     broker_balance = st.session_state.get('etf_broker_snapshot')
                     if broker_balance and broker_balance.get('orders') is None:
                         st.caption('증권사 주문 내역 확인 지연 · 잔고와 별도로 확인합니다.')
                     st.caption(broker_snapshot_stamp('paper', account, broker_balance))
                     evidence = get_runtime_root() / 'nhplug' / 'shared-etf-paper'
+                    if not pending_first:
+                        pending_orders_view(broker_balance, datetime.now(KST), cancel_account=(evidence, 'paper', account))
                     snapshot = paper_display_snapshot(evidence, account, broker_balance, datetime.now(KST))
                     try:
                         journal_events = read_events(evidence / 'events.jsonl', 5000)
@@ -6572,6 +6825,11 @@ def main():
 
                     with st.expander('매매 기준 (지금 적용 중)', icon=':material/rule:'):
                         rules_card(*strategy_settings())
+                    pullback_report = st.expander('눌림 분할매수 모의 검증', key='pullback_split_report', on_change='rerun')
+                    if pullback_report.open:
+                        with pullback_report:
+                            import pullback_split_view
+                            pullback_split_view.render(evidence)
                     latest_views = comparison_data(recent)
                     paper_trade_chart(read, snapshot, refresh, etf_auto, latest_views[-1].get('jev') if latest_views else None,
                                       shared_journal=(evidence, journal_events, recent_fills))
@@ -6609,6 +6867,7 @@ def main():
                                     jev_evidence_panel(recent, read, refresh or etf_auto)
                     if broker_tab.open:
                         with broker_tab:
+                            account_trade_history_button('paper-shared', '모의 매매내역 보기')
                             if broker_balance:
                                 observed = balance_observed_at(broker_balance)
                                 if observed:
@@ -6635,10 +6894,6 @@ def main():
                                     st.dataframe(other, hide_index=True)
                                 st.caption('평가손익과 수익률은 증권사 응답 그대로이며 비용 포함 여부는 확인되지 않았습니다.')
                                 st.write('당일 주문·체결·취소')
-                                orders_at = broker_balance.get('orders_confirmed_at')
-                                if orders_at is not None:
-                                    st.caption(f'증권사 주문 확인 {orders_at:%Y-%m-%d %H:%M:%S} KST')
-                                st.button('모의 매매내역 보기', on_click=open_account_trade_history, args=('paper-shared',))
                                 orders_view(broker_balance, books, datetime.now(KST).strftime('%Y-%m-%d'))
                             else:
                                 st.info('ETF 현황 새로고침을 누르면 증권사 잔고와 주문을 조회합니다.')
@@ -6704,7 +6959,8 @@ def main():
                                 modes_root = get_runtime_root() / 'nhplug/shared-etf-paper'
                                 active_modes = read_modes(modes_root)
                                 pending_modes = read_pending_modes(modes_root)
-                                status_text = lambda modes: f"Jev {'켜짐' if modes['jev'] else '꺼짐'} · Decision {'켜짐' if modes['decision'] else '꺼짐'}"
+                                def status_text(modes):
+                                    return f"Jev {'켜짐' if modes['jev'] else '꺼짐'} · Decision {'켜짐' if modes['decision'] else '꺼짐'}"
                                 st.write('설정 파일 활성값: ' + status_text(active_modes))
                                 st.caption('실행 중인 프로세스의 설정 반영 여부는 실행기 상태와 기록에서 확인하세요.')
                                 if pending_modes is not None:
@@ -6723,7 +6979,7 @@ def main():
     if live_tab.open:
         with live_tab:
             help_row('live')
-            live_tab_panel(root, read, configs, records)
+            live_tab_panel(root, read, configs, records, account)
     with quotes_slot:
         market()
 

@@ -25,7 +25,7 @@ FIELDS = HERE / 'answer_fields.json'
 sys.path.insert(0, str(HERE))
 
 NH, KRX, PRICES = 'NH', 'KRX 휴장일', '시세 서버'
-EXTERNAL = {'market quote': NH, 'market bars': NH, 'market brief': NH + '·뉴스', 'market investors': NH, 'market refresh': '여러 곳', 'status refresh': NH, 'live balance': NH,
+EXTERNAL = {'account discover': NH, 'account add': NH, 'account replace': NH, 'market quote': NH, 'market bars': NH, 'market brief': NH + '·뉴스', 'market investors': NH, 'market refresh': '여러 곳', 'status refresh': NH, 'live balance': NH,
             'premarket preflight': NH, 'premarket status': KRX, 'lt chart': PRICES, 'lt report-data': PRICES + '·KRX', 'lt report-blank': PRICES + '·KRX', 'lt report-check': KRX,
             'lt report-status': KRX, 'lt audit-data': KRX, 'lt cases-refresh': PRICES, 'jev chart': '기록이 없으면 키움·Yahoo, 전일 종가는 Yahoo', 'journal rebuild': '여러 곳',
             'journal merge': '저장된 날이 아니면 여러 곳', 'journal status': KRX, 'ops audit': KRX, 'ops day-start': KRX, 'ops start': KRX, 'ai local': '실계좌 보유를 물으면 NH',
@@ -41,14 +41,19 @@ WRITES = {'status refresh': '실계좌 잔고 기록 한 줄', 'market refresh':
           'schedule validate-model': '작업별 검증 결과', 'schedule rollback': '예약 실행 경로 복원',
           'schedule device': '이전용 기기 신원', 'schedule handoff': '원본 실행권 해제 및 인수 영수증',
           'schedule receipt-export': '기발급 인수 영수증 파일'}
-PHRASE = {'live on': '<계좌 이름> 실주문', 'live unhalt': 'HALT 해제', 'backup import': '백업 가져오기'}
+PHRASE = {'account replace': '계좌 교체 <실계좌 ID>', 'account disconnect': '연결 해제 <실계좌 ID>', 'live on': '<계좌 이름> 실주문', 'live unhalt': 'HALT 해제', 'backup import': '백업 가져오기'}
 SETTING_PLANS = {'settings plan', 'settings preset', 'settings revert', 'settings list-edit', 'engine', 'account match'}
-ARGS = {'code': '6자리 종목코드', 'key': '계좌 키나 기간 키', 'account': '실계좌 키(`live-1` 등)', 'live': '실계좌 키', 'plan': '계획 번호', 'plan_id': '계획 번호',
+ARGS = {'nh_account': '`account discover`에 나온 가린 번호', 'code': '6자리 종목코드', 'key': '계좌 키나 기간 키', 'account': '실계좌 키(`live-1` 등)', 'live': '실계좌 키', 'plan': '계획 번호', 'plan_id': '계획 번호',
         'kind': '리포트 종류(`report list`)', 'name': '이름', 'pairs': '`주소=값` 여러 개', 'book': '장부(`actual`, `live-2`)', 'where': '`paper` 또는 실계좌 키',
         'database': 'nhplug 아래 DB 이름', 'sql': 'SELECT 한 문장', 'service': '서비스 이름(`ops services`)', 'words': '검색어', 'word': '검색어', 'question': '질문',
         'query': '검색어', 'number': '대화 번호', 'address': '설정 주소', 'addresses': '설정 주소 여러 개', 'change': '이력 번호', 'choice': '선택 이름', 'which': '목록',
         'op': '추가·삭제', 'price': '1주 가격(원)', 'qty': '주식 수', 'drop': '하락률 %(−6처럼 써도 됨)', 'need': '실측 이름', 'page': 'HTML 파일', 'markdown': '.md 파일', 'mode': '엔진 모드', 'more': '낱말'}
 EXAMPLES = {
+    'account discover': '', 'account list': '--include-disconnected',
+    'account add': "'123-45-****67' --name 장기투자용 --reason '조회 연결'",
+    'account rename': 'live-1 --name 국내주식 --reason "계좌 구분"',
+    'account replace': "live-1 '123-45-****67' --name 조회용 --reason '계좌 교체'",
+    'account disconnect': 'live-1 --reason "조회 연결 정리"',
     'account checklist': 'live-1', 'account match': 'live-1 --positions 2 --reason "모의를 실계좌에 맞춤"', 'account quote': 'live-1 50000 20', 'account show': 'live-1',
     'ai ask': '"금리가 오르면 성장주는?" --yes', 'ai history': '--find 금리', 'ai local': '"오늘 모의 손익"', 'ai search': '"FOMC 일정" --yes', 'ai talk': '1', 'ai topics': '적립식',
     'backup import': 'vibe-trading-state-20261124-1655.tar.gz --reason "새 맥으로 옮김"', 'backup verify': 'vibe-trading-state-20261124-1655.tar.gz',

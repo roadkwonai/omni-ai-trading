@@ -5,6 +5,41 @@ from src.tools.nhplug_live_guard import LiveOrderGuard, LiveOrderBlocked
 from test_nh_live_broker import FakeReader, A, NOW, FIELDS
 
 
+def test_cancel_rechecks_account_and_order_without_quotes_or_balance(tmp_path, monkeypatch):
+    from nh_live_broker import collect_snapshots
+
+    monkeypatch.setenv('VIBE_TRADING_HOME', str(tmp_path / 'runtime'))
+    monkeypatch.setattr(x, 'halt_flag_set', lambda *_: False)
+    monkeypatch.setattr(x, 'datetime', type('Clock', (), {'now': staticmethod(lambda _: NOW)}))
+    guard = LiveOrderGuard(A, tmp_path / 'guard')
+    original = guard.reserve('krstockOrderCashBuy', FIELDS, now=NOW,
+                             **collect_snapshots(FakeReader(), A, NOW, sleep=lambda _: None))
+    guard.acknowledge(original, {'rsp_cd': '00048', 'rsp_msg': '매수 완료', 'Output_0': {'mkt_orr_no': 42}})
+
+    class CancelReader(FakeReader):
+        def call_tool(self, tool, args):
+            response = super().call_tool(tool, args)
+            if args.get('operationId') == 'krstockInquiryDailyOrderExecution':
+                response['data'].update(rsp_cd='00000', rsp_msg='조회가 완료되었습니다.',
+                                        Output_0=[{'itg_orr_no': 42, 'iem_cd': '114800', 'orr_qty': 1,
+                                                   'tot_cns_qty': 0, 'ny_cns_qty': 1, 'can_qty': 0}])
+            return response
+
+    reader = CancelReader()
+    monkeypatch.setattr(x, 'collect_snapshots',
+                        lambda *args, **kwargs: collect_snapshots(*args, sleep=lambda _: None, **kwargs))
+    def transport(*args, **kwargs):
+        assert kwargs['pre_send_check']()
+        return {'rsp_cd': '00192', 'rsp_msg': '취소 완료', 'Output_0': {'mkt_orr_no': 43}}
+    monkeypatch.setattr(x, '_transport', transport)
+    x.execute(reader, guard, {}, 'krstockOrderCancel',
+              {'act_no': A, 'iem_cd': '114800', 'org_mkt_orr_no': 42, 'all_pat_dit_cd': '1'})
+
+    assert [args.get('operationId', tool) for tool, args in reader.calls] == [
+        'list_accounts', 'krstockInquiryDailyOrderExecution', 'krstockInquiryRealizedPnl',
+    ]
+
+
 def test_buy_audit_uses_guarded_quote_without_extra_calls(tmp_path, monkeypatch):
  monkeypatch.setenv('VIBE_TRADING_HOME', str(tmp_path / 'runtime'))
  monkeypatch.setattr(x, 'halt_flag_set', lambda *_: False)

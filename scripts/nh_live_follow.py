@@ -28,6 +28,7 @@ import os
 import threading
 import time
 from collections import deque
+from contextlib import closing
 from datetime import datetime, timedelta
 import sqlite3
 from decimal import ROUND_HALF_UP, Decimal
@@ -790,58 +791,163 @@ def sell_limit(bid, ticks=SELL_TICKS):
     return price
 
 
-def pending_step(reader, guard, credentials, account, snapshots, info, may_cancel, sell_cancel_seconds=PENDING_CANCEL_SECONDS):
+def pending_step(reader, guard, credentials, account, snapshots, info, may_cancel, sell_cancel_seconds=PENDING_CANCEL_SECONDS,
+                 *, revision_allowed=False, revision_cutoff=None):
     """Reconcile this account's open live intents before anything new (shared by the Jev mirror and longterm_live):
     None when nothing is open; else the cycle's result (RECONCILE / RECONCILED / CANCEL_PENDING). An acknowledged order
     open PENDING_CANCEL_SECONDS is cancelled when may_cancel (also with the live-order switch off: it only lowers risk)."""
     from nh_guarded_live import execute
+    from manual_order_cancel import read_request
+    from order_revision import register, registered
     from src.live.halt import halt_flag_set
     from src.tools.nhplug_live_guard import LiveOrderBlocked
-    with guard._db() as db:
+    observed_at = time.time()
+    with closing(guard._db()) as db, db:
         db.execute('CREATE TABLE IF NOT EXISTS observed_pending (fingerprint TEXT PRIMARY KEY, first_seen REAL NOT NULL)')
         db.execute('CREATE TABLE IF NOT EXISTS follow_exits (scope TEXT NOT NULL, day TEXT NOT NULL, symbol TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(scope,day,symbol))')
-        pending = db.execute("SELECT fingerprint,state,operation,order_number,symbol FROM live_intents WHERE scope=? AND state!='terminal'", (guard.scope,)).fetchall()
-        for row in pending:
-            db.execute('INSERT OR IGNORE INTO observed_pending VALUES (?,?)', (row[0], time.time()))
+        pending = db.execute("SELECT fingerprint,state,operation,order_number,symbol,day,first_seen "
+                             "FROM live_intents LEFT JOIN observed_pending USING(fingerprint) "
+                             "WHERE scope=? AND state!='terminal'", (guard.scope,)).fetchall()
+        unseen = [(row[0], observed_at) for row in pending if row[-1] is None]
+        if unseen:
+            db.executemany('INSERT OR IGNORE INTO observed_pending VALUES (?,?)', unseen)
     if pending:  # reconcile fills/remainders separately from submission; never submit while anything is open
         left = []
         cancelled_sells = set()
-        for fingerprint, state, operation, number, symbol in pending:
+        settled_originals = set()
+        today = datetime.now(KST).strftime('%Y%m%d')
+        history_day = snapshots['history'].get('_day')
+        for fingerprint, state, operation, number, symbol, day, seen in pending:
+            identity = (day, number, symbol)
+            if operation == 'krstockOrderCancel' and identity in settled_originals:
+                continue
+            manual = False
+            revision_end = None
+            if state == 'acknowledged' and operation != 'krstockOrderCancel' and day == today == history_day:
+                change = read_request(guard.root, fingerprint, day, symbol, number)
+                manual = change == 'cancel'
+                if may_cancel and revision_allowed and isinstance(change, tuple):
+                    side = 'BUY' if operation == 'krstockOrderCashBuy' else 'SELL'
+                    end = revision_cutoff(side) if revision_cutoff is not None else None
+                    if revision_window_open(day, end):
+                        with closing(guard._db()) as db:
+                            protected_sale = operation == 'krstockOrderCashSell' and protective_order(db, guard.scope, day, symbol)
+                            if not protected_sale:
+                                register(db, fingerprint, *change)
+                                manual = True
+                                revision_end = end
             if state == 'acknowledged':
                 try:
                     outcome = guard.reconcile(fingerprint, snapshots['history'])
                     info.setdefault('reconciled', {})[fingerprint[:12]] = outcome
-                    if operation == 'krstockOrderCashSell' and outcome['filled'] == 0 and outcome['cancelled'] > 0:
-                        cancelled_sells.add(symbol)
+                    if operation != 'krstockOrderCancel':
+                        settled_originals.add(identity)
+                    if operation == 'krstockOrderCashSell' and outcome['filled'] == 0 and outcome['cancelled'] > 0 and not manual:
+                        with closing(guard._db()) as db:
+                            if not registered(db, fingerprint) or protective_order(db, guard.scope, day, symbol):
+                                cancelled_sells.add(symbol)
                     continue
                 except LiveOrderBlocked:
                     pass
-            left.append((fingerprint, state, operation, number, symbol))
-        if cancelled_sells:
-            # Reconciling the original order can also close the cancellation from the input list.
-            with guard._db() as db:
-                still_open = {r[0] for r in db.execute(
-                    "SELECT fingerprint FROM live_intents WHERE scope=? AND state!='terminal'", (guard.scope,))}
-            left = [row for row in left if row[0] in still_open]
-            if not still_open:
-                info['cancelled_sells'] = sorted(cancelled_sells)
+            left.append((day, state, operation, number, symbol, manual, observed_at if seen is None else seen, revision_end))
+        if settled_originals:
+            left = [row for row in left if row[2] != 'krstockOrderCancel' or (row[0], row[3], row[4]) not in settled_originals]
+        if cancelled_sells and not left:
+            info['cancelled_sells'] = sorted(cancelled_sells)
         has_cancel = any(r[2] == 'krstockOrderCancel' for r in left)
-        for fingerprint, state, operation, number, symbol in left:
-            with guard._db() as db:
-                seen = db.execute('SELECT first_seen FROM observed_pending WHERE fingerprint=?', (fingerprint,)).fetchone()[0]
+        for day, state, operation, number, symbol, manual, seen, revision_end in left:
             # an own order left open is still cancelled after the live-order switch is turned off (it only lowers risk)
+            timeout = sell_cancel_seconds if operation == 'krstockOrderCashSell' else PENDING_CANCEL_SECONDS
+            automatic_due = time.time() - seen >= timeout
             if (may_cancel and state == 'acknowledged' and operation != 'krstockOrderCancel' and not has_cancel
                     and not halt_flag_set('nhplug')
-                    and time.time() - seen >= (sell_cancel_seconds if operation == 'krstockOrderCashSell' else PENDING_CANCEL_SECONDS)):
+                    and (manual or automatic_due)):
                 fields = {'act_no': account, 'iem_cd': symbol, 'org_mkt_orr_no': number, 'all_pat_dit_cd': '1'}
-                info['intent'] = execute(reader, guard, credentials, 'krstockOrderCancel', fields)
+                options = {}
+                if revision_end is not None and not automatic_due:
+                    if not revision_window_open(day, revision_end):
+                        continue
+                    options['pre_reserve_check'] = lambda: revision_window_open(day, revision_end)
+                try:
+                    guard.cancel_target_quantity(snapshots['history'], day, symbol, number)
+                except LiveOrderBlocked:
+                    continue
+                info['intent'] = execute(reader, guard, credentials, 'krstockOrderCancel', fields, **options)
                 return {'action': 'CANCEL_PENDING', 'symbol': symbol, 'execution': 'CANCEL_ACKNOWLEDGED_NOT_RECONCILED', **info}
         return {'action': 'RECONCILE' if left else 'RECONCILED', 'pending': len(left), **info}
     return None
 
 
+def protective_order(db, scope, day, symbol):
+    return db.execute(
+        'SELECT 1 FROM follow_exits WHERE scope=? AND day=? AND symbol=? '
+        'UNION ALL SELECT 1 FROM live_halts WHERE scope=? AND day=? LIMIT 1',
+        (scope, day, symbol, scope, day)).fetchone() is not None
+
+
 QUIET_RECHECK = timedelta(minutes=5)
 _QUIET = {}  # (runtime root, account key) -> when a full read last found nothing held, open, halted or to mirror
+
+
+def revision_window_open(day, end):
+    observed = datetime.now(KST)
+    return observed.strftime('%Y%m%d') == day and (end is None or observed.strftime('%H:%M') < end)
+
+
+def jev_revision_cutoff(root, day, side):
+    return session_clock(root, day)['cutoff' if side == 'BUY' else 'flatten']
+
+
+def revision_step(reader, guard, credentials, account, record, key, now, *, execute_orders, protected=False, end=None):
+    from nh_guarded_live import execute
+    from order_revision import claim, close_without_order, select
+    from src.tools.nhplug_live_guard import LiveOrderBlocked
+
+    if not execute_orders or protected:
+        return None
+    day = now.strftime('%Y%m%d')
+    with closing(guard._db()) as db:
+        change = select(db, 'live', day, scope=guard.scope)
+        if change is None or not claim(db, change.original):
+            return None
+
+    def no_order(reason, execution='NO_ORDER'):
+        with closing(guard._db()) as db:
+            close_without_order(db, change.original)
+        return {'action': 'WAIT', 'reason': reason, 'execution': execution}
+
+    if change.quantity <= 0:
+        return no_order('no eligible cancelled remainder')
+    if end is None and record.get('engine') == 'jev':
+        end = jev_revision_cutoff(guard.root, now.date(), change.side)
+
+    def current():
+        return revision_window_open(day, end)
+
+    if not current():
+        return no_order('revision outside order window')
+    side = 'krstockOrderCashBuy' if change.side == 'BUY' else 'krstockOrderCashSell'
+    fields = {'act_no': account, 'iem_cd': change.symbol, 'orr_qty': change.quantity, 'orr_pr': change.price,
+              'nmn_pr_tp_cd': '01', 'orr_cnd_dit_cd': '00', 'ssl_nmn_pr_dit_cd': '00',
+              'rmt_mkt_cd': 'KRX', 'sor_mkt_sli_yn': 'N'}
+    options = {'revision_of': change.original, 'binding': (key, record.get('connected_at')), 'pre_reserve_check': current}
+    if change.side == 'SELL' and cancelled_sell(guard, change.symbol) == change.original:
+        options['replacement_of'] = change.original
+    try:
+        intent = execute(reader, guard, credentials, side, fields, **options)
+    except LiveOrderBlocked as exc:
+        return no_order(str(exc), execution='BLOCKED')
+    return {'action': change.side, 'symbol': change.symbol, 'intent': intent,
+            'execution': 'ACKNOWLEDGED_NOT_FILLED'}
+
+
+def has_revision(guard, now):
+    from order_revision import select
+    path = Path(guard.root) / 'live-orders.sqlite3'
+    if not path.is_file():
+        return False
+    with ro_connect(path, timeout=.1) as db:
+        return select(db, 'live', now.strftime('%Y%m%d'), scope=guard.scope) is not None
 
 
 def step(reader, account, credentials, record, *, execute_orders=False, root, now=None, key=None, may_cancel=None):
@@ -898,7 +1004,8 @@ def _step(reader, account, credentials, record, *, execute_orders, root, now, ke
     quiet_key, owned_now = (str(root), key), {c for c in guard.symbols if guard.owned(c)}
     since = _QUIET.get(quiet_key) if key else None
     if (since is not None and timedelta(0) <= now - since < QUIET_RECHECK and book is not None and not any(target.values())
-            and not owned_now and not hand and not requests['exit'] and not requests['buy'] and not replacement_only):
+            and not owned_now and not hand and not requests['exit'] and not requests['buy'] and not replacement_only
+            and (not execute_orders or not has_revision(guard, now))):
         return {'action': 'HOLD', 'reason': 'quiet: broker re-read every 5 minutes',
                 'idle': True, 'paper_ledger': source.parent.name if source else None, 'paper': {}, 'target': {}, 'owned': {}, 'held': {},
                 'quiet_since': since.isoformat(timespec='seconds')}
@@ -934,7 +1041,9 @@ def _step(reader, account, credentials, record, *, execute_orders, root, now, ke
                     else f"no paper ledger for engine {record.get('engine')}")
 
     pending = pending_step(reader, guard, credentials, account, snapshots, info,
-                           execute_orders if may_cancel is None else may_cancel, SELL_CANCEL_SECONDS)
+                           execute_orders if may_cancel is None else may_cancel, SELL_CANCEL_SECONDS,
+                           revision_allowed=execute_orders,
+                           revision_cutoff=lambda side: jev_revision_cutoff(root, now.date(), side))
     if pending is not None:
         return pending
 
@@ -956,6 +1065,11 @@ def _step(reader, account, credentials, record, *, execute_orders, root, now, ke
                 db.execute('INSERT OR IGNORE INTO follow_exits VALUES (?,?,?,?)', (guard.scope, day, code, 'exit requested from the dashboard'))
     with guard._db() as db:
         exits = dict(db.execute('SELECT symbol,reason FROM follow_exits WHERE scope=? AND day=?', (guard.scope, day)).fetchall())
+    if not replacement_only:
+        revision_result = revision_step(reader, guard, credentials, account, record, key, now,
+                                        execute_orders=execute_orders, protected=bool(exits) or risk['halted'])
+        if revision_result is not None:
+            return {**info, **revision_result}
     stopped_at = {code: why.rpartition(' at ')[2] for code, why in exits.items() if 'stop from average price at ' in why}
     if stopped_at:  # the paper's 선별 v2 re-bought at a held low after its own stop: follow it again (user 2026-11-17)
         rebought = paper_reentries(source, now)
@@ -1108,7 +1222,7 @@ def _step(reader, account, credentials, record, *, execute_orders, root, now, ke
         with guard._db() as db:
             last = db.execute('SELECT COALESCE(MAX(rowid), 0) FROM live_intents').fetchone()[0]
     try:
-        plan['intent'] = execute(reader, guard, credentials, CASH[plan['action']], fields, **options)
+        plan['intent'] = execute(reader, guard, credentials, CASH[plan['action']], fields, binding=(key, record.get('connected_at')), **options)
     except BaseException:
         if hand_qty > 0 and not sent_since(guard, last):  # refused or aborted before sending: next cycle buys it (review 3 M1)
             spend_hand_buy(root, record, code, -hand_qty, price)

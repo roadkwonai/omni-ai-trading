@@ -101,14 +101,22 @@ def _buyable(adapter, account, symbol, fields, balance):
         return None
 
 
-def execute(adapter, guard, credentials, op, fields, *, replacement_of=None, pre_reserve_check=None, quote_audit=None, previous_quote=None):
-    if op == 'krstockOrderCashBuy':
-        with buy_lock(guard.root):
-            return _execute(adapter, guard, credentials, op, fields, replacement_of=replacement_of, pre_reserve_check=pre_reserve_check, quote_audit=quote_audit, previous_quote=previous_quote)
-    return _execute(adapter, guard, credentials, op, fields, replacement_of=replacement_of, pre_reserve_check=pre_reserve_check, quote_audit=quote_audit, previous_quote=previous_quote)
+def execute(adapter, guard, credentials, op, fields, *, replacement_of=None, revision_of=None, pre_reserve_check=None, quote_audit=None, previous_quote=None, binding=None):
+    from accounts import digest, order_allowed, order_lock
+    path = Path(guard.root) / 'accounts.json'
+    with order_lock(path, digest(guard.account)):
+        if not order_allowed(guard.account, path, op, binding=binding):
+            raise LiveOrderBlocked('live account is disconnected or orders are disabled')
+        def current():
+            return order_allowed(guard.account, path, op, binding=binding) and (pre_reserve_check is None or pre_reserve_check() is True)
+
+        if op == 'krstockOrderCashBuy':
+            with buy_lock(guard.root):
+                return _execute(adapter, guard, credentials, op, fields, replacement_of=replacement_of, revision_of=revision_of, pre_reserve_check=current, quote_audit=quote_audit, previous_quote=previous_quote)
+        return _execute(adapter, guard, credentials, op, fields, replacement_of=replacement_of, revision_of=revision_of, pre_reserve_check=current, quote_audit=quote_audit, previous_quote=previous_quote)
 
 
-def _execute(adapter, guard, credentials, op, fields, *, replacement_of=None, pre_reserve_check=None, quote_audit=None, previous_quote=None):
+def _execute(adapter, guard, credentials, op, fields, *, replacement_of=None, revision_of=None, pre_reserve_check=None, quote_audit=None, previous_quote=None):
     if op not in PATHS: raise LiveOrderBlocked('unsupported operation')
     from accounts import DEFAULT_BUDGET, LIVE_PRICE_HARD_CAP, live_limits, live_loss_realized_only, live_record
     # one accounts.json read per order, so a dashboard edit mid-order cannot mix limits (accounts.live_* use the same fields)
@@ -123,7 +131,8 @@ def _execute(adapter, guard, credentials, op, fields, *, replacement_of=None, pr
     if halt_flag_set('nhplug'): raise LiveOrderBlocked('live kill switch active')
     symbol=fields.get('iem_cd')
     if symbol not in guard.symbols: raise LiveOrderBlocked('account or symbol mismatch')
-    snapshots=collect_snapshots(adapter,guard.account,datetime.now(KST),symbol=symbol,previous_quote=previous_quote)
+    snapshots=collect_snapshots(adapter,guard.account,datetime.now(KST),symbol=symbol,previous_quote=previous_quote,
+                                cancel_only=op == 'krstockOrderCancel')
     guard.observe_loss(snapshots['pnl'],datetime.now(KST),budget['daily_loss_krw'],realized_only)
     if op=='krstockOrderCashSell':
         res=adapter.call_tool('call_api', {'operationId':'krstockInquirySellableQuantity','input':{'act_no':guard.account,'iem_cd':symbol,'cfd_lon_cd':'00'}})
@@ -134,7 +143,7 @@ def _execute(adapter, guard, credentials, op, fields, *, replacement_of=None, pr
     if pre_reserve_check is not None and pre_reserve_check() is not True:
         raise LiveOrderBlocked('AI signal expired or changed before reservation')
     limits=live_limits(record=record)  # the account's own capital (set within the account's money) bounds price x quantity
-    fingerprint=guard.reserve(op,fields,now=datetime.now(KST),replacement_of=replacement_of,capital=budget['capital_krw'],
+    fingerprint=guard.reserve(op,fields,now=datetime.now(KST),replacement_of=replacement_of,revision_of=revision_of,capital=budget['capital_krw'],
                               order_max=limits['order_max_krw'],new_symbols=limits['daily_new_symbols'],
                               loss_limit=budget['daily_loss_krw'],realized_only=realized_only,**snapshots)
     if halt_flag_set('nhplug'):

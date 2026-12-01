@@ -305,7 +305,7 @@ def test_the_pre_open_round_picks_from_todays_nxt_pre_market_only(monkeypatch):
     from zoneinfo import ZoneInfo
     universe = {'005930': {'name': '삼성전자', 'index': 'KOSPI200'}, '000660': {'name': 'SK하이닉스', 'index': 'KOSPI200'}}
     clock = [datetime(2026, 11, 25, 8, 51, tzinfo=ZoneInfo('Asia/Seoul'))]
-    seen, wrote = [], []
+    seen, wrote, archived = [], [], []
 
     class Clock(datetime):
         @classmethod
@@ -324,8 +324,9 @@ def test_the_pre_open_round_picks_from_todays_nxt_pre_market_only(monkeypatch):
     monkeypatch.setattr(kiwoom_data, 'call', call)
     monkeypatch.setattr(watchlist, 'select', select)
     monkeypatch.setattr(watchlist, 'write', wrote.append)
-    monkeypatch.setattr(m.research_store, 'record', lambda *a: None)
+    monkeypatch.setattr(m.research_store, 'record', lambda *a: archived.append(a))
     assert m.preopen_round(None, universe) == ['005930'] and wrote[0]['preopen'] is True
+    assert archived == [('watchlist', wrote[0])]
     assert all(body['stex_tp'] == '2' for api, body in seen if api != 'ka10095')
     assert [body['stk_cd'] for api, body in seen if api == 'ka10095'] == ['005930_NX|000660_NX']
     clock[0] = clock[0].replace(hour=9, minute=0)

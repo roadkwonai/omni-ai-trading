@@ -57,10 +57,14 @@ def _request(adapter, tool, params, sleep=time.sleep):
     raise LiveOrderBlocked('broker rate limit' if rate_limited(result) else 'broker request failed')
 
 
-def rate_limited(result):
-    """NH's per-app limit (IGW42902) or its same-query limit (IGW42903, ~1 request a second, 11-19); both retryable."""
+def rate_limit_code(result):
+    """Return NH's app-wide (IGW42902) or same-query (IGW42903) limit code."""
     error = str((result or {}).get('error', ''))
-    return 'IGW42902' in error or 'IGW42903' in error
+    return next((code for code in ('IGW42902', 'IGW42903') if code in error), None)
+
+
+def rate_limited(result):
+    return rate_limit_code(result) is not None
 
 
 def _pages(adapter, operation, fields, block, clock=time.monotonic, sleep=time.sleep):
@@ -177,24 +181,28 @@ def quote_before_advance(reader, symbol, limit=20, step=2, sleep=time.sleep):
     return None
 
 
-def collect_snapshots(adapter, account, now, sleep=time.sleep, symbol=SYMBOL, previous_quote=None):
+def collect_snapshots(adapter, account, now, sleep=time.sleep, symbol=SYMBOL, previous_quote=None, *, cancel_only=False):
     """Fetch guard inputs (quotes for `symbol`) from the configured read-only broker; never place an order.
     `symbol=None` skips the two quotes and their 2-second gap and the account list (the live mirror's per-minute read,
     which quotes its own symbols and uses neither; its orders re-read everything through nh_guarded_live).
-    `previous_quote` (quote_before_advance): read moments ago, so only the current one is read here; the guard checks both."""
+    `previous_quote` (quote_before_advance): read moments ago, so only the current one is read here; the guard checks both.
+    `cancel_only` keeps identity, order history and loss observation while skipping balance and market quotes."""
     if not isinstance(account, str) or len(account) != 11 or not account.isascii() or not account.isdigit():
         raise LiveOrderBlocked('invalid account')
     if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         raise LiveOrderBlocked('clock unavailable')
     require_readonly(adapter)
     day = now.astimezone(KST).strftime('%Y%m%d')
-    accounts = _request(adapter, 'list_accounts', {})['data'] if symbol is not None else None
+    accounts = _request(adapter, 'list_accounts', {})['data'] if cancel_only or symbol is not None else None
     history = _pages(adapter, 'krstockInquiryDailyOrderExecution', {'act_no':account, 'orr_dt':day, 'orr_mkt_cd':'00', 'ost_cns_dit':'0'}, 'Output_0', sleep=sleep)
     history.update(_account=account, _day=day)
-    balance = _pages(adapter, 'krstockInquiryBalance', {'act_no': account, **BALANCE_FIELDS}, 'Output_1', sleep=sleep)
-    balance['_account'] = account
+    if not cancel_only:
+        balance = _pages(adapter, 'krstockInquiryBalance', {'act_no': account, **BALANCE_FIELDS}, 'Output_1', sleep=sleep)
+        balance['_account'] = account
     pnl = _request(adapter, 'call_api', {'operationId':'krstockInquiryRealizedPnl', 'input':{'act_no':account,
         'iqr_dit_cd1':'0', 'fee_dit_cd':'1', 'qut_dit_cd':'KRX', 'aly_qut_cd':'1'}})['data']
+    if cancel_only:
+        return {'accounts': accounts, 'history': history, 'pnl': pnl, 'previous_quote': None, 'quote': None}
     if symbol is None:
         return {'history':history, 'balance':balance, 'pnl':pnl}
     if previous_quote is None:
@@ -203,3 +211,65 @@ def collect_snapshots(adapter, account, now, sleep=time.sleep, symbol=SYMBOL, pr
     quote = _request(adapter, 'get_stock_price', {'stock_code':symbol})
     return {'accounts':accounts, 'history':history, 'balance':balance, 'pnl':pnl,
             'previous_quote':previous_quote, 'quote':quote}
+
+
+def read_order_history(adapter, account, day):
+    require_readonly(adapter)
+    history = _pages(adapter, 'krstockInquiryDailyOrderExecution',
+                     {'act_no': account, 'orr_dt': day.strftime('%Y%m%d'), 'orr_mkt_cd': '00', 'ost_cns_dit': '0'}, 'Output_0')
+    history['_day'] = day.strftime('%Y%m%d')
+    return history
+
+
+def read_trading_account(adapter, account, now):
+    """Read the order and balance data needed by the long-term executor."""
+    require_readonly(adapter)
+    if (not isinstance(account, str) or len(account) != 11 or not account.isascii() or not account.isdigit()
+            or not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None):
+        raise LiveOrderBlocked('account or clock unavailable')
+    history = read_order_history(adapter, account, now.astimezone(KST).date())
+    history['_account'] = account
+    balance = read_balance(adapter, account)
+    balance['_account'] = account
+    return {'history': history, 'balance': balance}
+
+
+def verify_disconnect(adapter, root, account, now):
+    """Fail closed on uncertain guard intents, nonempty holdings or broker open orders."""
+    from pathlib import Path
+    from sqlite_ro import ro_connect
+    from src.tools.nhplug_live_guard import LiveOrderGuard
+
+    guard = LiveOrderGuard(account, root)
+    path = Path(root) / 'live-orders.sqlite3'
+    if path.exists():
+        with ro_connect(path) as db:
+            pending = db.execute("SELECT 1 FROM live_intents WHERE scope=? AND state!='terminal' LIMIT 1",
+                                 (guard.scope,)).fetchone()
+        if pending:
+            raise ValueError('미체결·미확인 주문을 먼저 확인해 주세요.')
+    require_readonly(adapter)
+    balance = read_balance(adapter, account)
+    if any(not isinstance(row, dict) or row.get('rsdl_qty') != 0 for row in balance['Output_1']):
+        raise ValueError('보유 종목이 있거나 잔고를 확인할 수 없습니다.')
+    orders = read_order_history(adapter, account, now.astimezone(KST).date())['Output_0']
+    if any(not isinstance(row, dict) or row.get('ny_cns_qty') != 0 for row in orders):
+        raise ValueError('미체결 주문이 있거나 주문 상태를 확인할 수 없습니다.')
+
+
+def read_linked_accounts(adapter):
+    """Read the NH connection list without leaking broker error details."""
+    require_readonly(adapter)
+    rows = _request(adapter, 'list_accounts', {})['data'].get('Output_0')
+    if not isinstance(rows, list):
+        raise ValueError('NH 연결 계좌 목록을 확인하지 못했습니다.')
+    return rows
+
+
+def verify_linked_disconnect(adapter, root, key, record, linked):
+    from accounts import resolve
+
+    number = resolve({key: record}, linked).get(key)
+    if not number:
+        raise ValueError('NH에서 대상 계좌를 확인하지 못했습니다.')
+    verify_disconnect(adapter, root, number, datetime.now(KST))

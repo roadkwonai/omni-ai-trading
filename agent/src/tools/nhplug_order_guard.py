@@ -105,10 +105,21 @@ class NHOrderGuard:
                 data = json.loads(registry.read_text(encoding='utf-8'))
                 if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('accounts'), dict):
                     raise ValueError('invalid account policy registry')
-                selected = data['accounts'].get(self.scope)
-                if selected is not None:
-                    if selected != {'profile': 'independent', 'krx_session_check': True, 'auto_loss_stop': False}:
+                if self.scope in data['accounts']:
+                    selected = data['accounts'][self.scope]
+                    base = {'profile': 'independent', 'krx_session_check': True, 'auto_loss_stop': False}
+                    if (not isinstance(selected, dict)
+                            or {k: v for k, v in selected.items() if k != 'jev_trial_limits'} != base
+                            or selected.get('krx_session_check') is not True
+                            or selected.get('auto_loss_stop') is not False):
                         raise ValueError('invalid independent account policy')
+                    if 'jev_trial_limits' in selected:
+                        limits = selected['jev_trial_limits']
+                        keys = ('order_max_krw', 'daily_buy_krw', 'held_max_krw', 'daily_new_symbols')
+                        if (not isinstance(limits, dict) or set(limits) != set(keys)
+                                or any(type(limits[key]) is not int or not 0 < limits[key] <= PAPER_LIMITS[key][1]
+                                       for key in keys)):
+                            raise ValueError('invalid independent trial limits')
                     from src.config.loader import load_agent_config
                     default = load_agent_config().mcp_servers.get('nhplug_paper')
                     if default is None:
@@ -159,8 +170,8 @@ class NHOrderGuard:
     def held_exposure(self, db):
         """KRW cost of what this scope holds now from its own buys: each buy's limit notional per share times the filled
         quantity, less the average cost of filled sells; an open buy counts in full. Filled quantity comes from
-        intent_fills; an older terminal intent without it counts as fully filled unless a cancel targeted its order
-        (then a buy counts nothing and a sell sells nothing, the cautious side for a cap)."""
+        intent_fills; an older cancelled intent without a confirmed fill counts as fully filled for a buy and
+        unfilled for a sell, so unknown partial fills never understate the exposure."""
         rows = db.execute('''SELECT i.fingerprint, i.operation, i.symbol, i.quantity, i.order_number, i.state, b.notional, f.filled
             FROM intents i LEFT JOIN swing_buys b ON b.fingerprint=i.fingerprint LEFT JOIN intent_fills f ON f.fingerprint=i.fingerprint
             WHERE i.scope=? AND i.operation IN ('krstockOrderCashBuy','krstockOrderCashSell')
@@ -175,8 +186,10 @@ class NHOrderGuard:
                 filled = row['filled']
             elif row['state'] != 'terminal':
                 filled = row['quantity'] if row['operation'] == 'krstockOrderCashBuy' else 0
+            elif row['order_number'] in cancelled and row['operation'] == 'krstockOrderCashSell':
+                filled = 0
             else:
-                filled = 0 if row['order_number'] in cancelled else row['quantity']
+                filled = row['quantity']
             if row['operation'] == 'krstockOrderCashBuy':
                 per_share = (row['notional'] or 0) / row['quantity'] if row['quantity'] else 0
                 qty, cost = qty + filled, cost + per_share * filled
@@ -266,8 +279,8 @@ class NHOrderGuard:
                     notional = int(price) * quantity
                 except (InvalidOperation, ValueError, TypeError, OverflowError) as exc:
                     raise NHOrderBlocked('Limit price must be a positive whole KRW amount') from exc
-                limits = paper_limits()
-                if not policy.get('_account_independent') and notional > limits['order_max_krw']:
+                limits = policy.get('jev_trial_limits') if policy.get('_account_independent') else paper_limits()
+                if limits is not None and notional > limits['order_max_krw']:
                     raise NHOrderBlocked('Swing single order limit exceeded')
         parts = [self.scope, day, op, fields]
         if intent_id is not None:
@@ -283,7 +296,7 @@ class NHOrderGuard:
                 raise NHOrderBlocked('Order intent ID already used; do not resubmit')
             if not cancel and db.execute("SELECT 1 FROM intents WHERE scope=? AND state!='terminal'", (self.scope,)).fetchone():
                 raise NHOrderBlocked('Previous NH order needs reconciliation; query daily executions before any new order')
-            if notional and not policy.get('_account_independent'):
+            if notional and limits is not None:
                 if db.execute("SELECT 1 FROM intents WHERE scope=? AND operation='krstockOrderCashBuy' AND fingerprint NOT IN (SELECT fingerprint FROM swing_buys)", (self.scope,)).fetchone():
                     raise NHOrderBlocked('Earlier buys need reconciliation before enabling swing limits')
                 # User decision 2026-11-11: the 5-symbol cap counts symbols bought today, not since the account began.
@@ -355,6 +368,10 @@ class NHOrderGuard:
                 if len(matches) != 1:
                     continue
                 row = matches[0]
+                side = row.get('sby_dit_cd_nm')
+                expected_side = {'krstockOrderCashBuy': '현금매수', 'krstockOrderCashSell': '현금매도'}.get(intent['operation'])
+                if side is not None and expected_side is not None and side != expected_side:
+                    continue
                 counts = [row.get(k) for k in ('tot_cns_qty', 'can_qty', 'ny_cns_qty', 'orr_qty')]
                 if any(type(v) is not int or v < 0 for v in counts):
                     continue

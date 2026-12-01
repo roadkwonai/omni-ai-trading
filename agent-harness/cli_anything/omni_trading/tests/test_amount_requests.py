@@ -216,6 +216,11 @@ def test_dashboard_can_create_request_directory(tmp_path):
     import app
     from nh_live_follow import manual_buy_requests
 
+    import accounts
+
     root = tmp_path / 'missing' / 'nhplug'
+    linked = [{'acct_no': '00000000001', 'acct_type': '01'}]
+    accounts.register_live(linked, accounts.digest(linked[0]['acct_no']), '요청 디렉터리', root / 'accounts.json')
+    assert not (root / '.manual-locks').exists()
     app.request_live_buy(root, 'live-1', '005930', 2)
     assert manual_buy_requests(root, 'live-1') == {'005930': 2}

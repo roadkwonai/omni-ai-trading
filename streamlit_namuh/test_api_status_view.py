@@ -456,7 +456,9 @@ def test_liner_guide_remains_available_while_waiting_for_an_answer(monkeypatch):
 
 
 def test_answers_show_prices_and_ranges_as_written_and_keep_formulas():
-    shown = lambda text: api_status_view.answer_markdown(text, highlight=True)
+    def shown(text):
+        return api_status_view.answer_markdown(text, highlight=True)
+
     assert shown('엔비디아는 $180에서 $195로') == r'엔비디아는 \$180에서 \$195로'
     assert shown('US$ 210 to US$ 240, $1→$2') == r'US\$ 210 to US\$ 240, \$1→\$2'
     assert shown('3~5%였고 7~10%') == r'3\~5%였고 7\~10%'
@@ -569,7 +571,10 @@ def test_new_search_results_open_even_after_a_chat(monkeypatch):
     monkeypatch.setattr(liner_search, 'search', lambda q: [{'제목': '기사', '원문 링크': 'https://example.org'}])
     monkeypatch.setattr(liner_search, 'analyze', lambda messages: ('답', []))
     at = liner_app()
-    results = lambda: next(e for e in at.expander if e.label.startswith('검색 결과'))
+
+    def results():
+        return next(expander for expander in at.expander if expander.label.startswith('검색 결과'))
+
     at.chat_input(key='quick_liner_follow_up').set_value('ETF가 뭐예요?').run()
     finish_liner(at)
     at.text_input(key='quick_liner_query').set_value('반도체')
@@ -598,7 +603,9 @@ def test_every_guide_shows_its_own_text():
 
 
 def test_answer_marks_survive_colons_code_links_and_formulas():
-    shown = lambda text: api_status_view.answer_markdown(text, highlight=True)
+    def shown(text):
+        return api_status_view.answer_markdown(text, highlight=True)
+
     assert shown('결론:==금리 인하==') == '결론: :yellow-background[금리 인하]'
     assert shown('==PER=12배==') == ':yellow-background[PER=12배]'
     assert shown('값==핵심==') == '값:yellow-background[핵심]'
@@ -827,6 +834,62 @@ def test_an_api_that_stopped_answering_in_session_is_delayed():
     assert v.provider_states([], keys, now)['nh'][0] == '호출 없음'  # nothing called today (holiday, services down): no alarm
 
 
+@pytest.mark.parametrize(('hour', 'minute', 'expected'), [(10, 14, '호출 없음'), (10, 15, '지연'), (15, 59, '지연'), (16, 0, '호출 없음')])
+def test_api_delay_window_follows_the_shifted_exchange_day(monkeypatch, hour, minute, expected):
+    from datetime import datetime
+    import nh_paper_isolated
+    import session_times
+
+    monkeypatch.setattr(nh_paper_isolated, 'is_trading_day', lambda _day: True)
+    monkeypatch.setattr(session_times, 'shift_min', lambda _day: 60)
+    now = datetime(2026, 11, 19, hour, minute, tzinfo=api_status_view.KST)
+    keys = dict.fromkeys((key for provider in api_status_view.cat.CATALOG for key in provider['keys']), True)
+    calls = [_row('naver', now)]
+    assert api_status_view.provider_states(calls, keys, now)['nh'][0] == expected
+
+
+def test_api_empty_period_preserves_evidence_from_older_calls(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    import api_calls
+
+    monkeypatch.setattr(api_calls, 'DB', tmp_path / 'api-calls.sqlite3')
+    monkeypatch.setattr(api_calls, '_conn', {})
+    monkeypatch.setattr(api_calls, 'ENABLED', True)
+    two_days_ago = datetime.now(api_calls.KST) - timedelta(days=2)
+    api_calls.record('nh', 'mcp:get_stock_price', True, 80, now=two_days_ago, who='dashboard')
+    monkeypatch.setattr(api_calls, 'ENABLED', False)
+    at = AppTest.from_function(_app).run()
+    assert not at.exception
+    assert any('선택한 기간(오늘)의 호출 기록을 확인하지 못했습니다' in item.value for item in at.info)
+    assert any('마지막 성공' in item.value and '기록 전체' in item.value for item in at.info)
+    assert not any('새 코드로 다시 시작하면' in item.value for item in at.info)
+
+
+def test_api_corrupt_log_is_distinct_from_no_calls(tmp_path, monkeypatch):
+    import api_calls
+
+    path = tmp_path / 'api-calls.sqlite3'
+    path.write_bytes(b'invalid sqlite database')
+    monkeypatch.setattr(api_calls, 'DB', path)
+    at = AppTest.from_function(_app).run()
+    assert not at.exception
+    assert any('API 호출 원장을 읽지 못했습니다' in item.value and '새로고침' in item.value for item in at.error)
+    assert not any('선택한 기간(오늘)의 호출 기록' in item.value for item in at.info)
+
+
+def test_api_health_retains_recent_failure_across_midnight_and_does_not_green_all_failed_calls():
+    from datetime import datetime, timedelta
+
+    V = api_status_view
+    keys = dict.fromkeys((key for provider in V.cat.CATALOG for key in provider['keys']), True)
+    now = datetime(2026, 11, 18, 0, 15, tzinfo=V.KST)
+    prior = [_row('nh', now - timedelta(minutes=50), n=1, fail=1)]
+    assert V.provider_states(prior, keys, now)['nh'][0] == '주의'
+    off_hours = now.replace(hour=17)
+    only_failed = [_row('nh', off_hours - timedelta(hours=2), n=1, fail=1)]
+    assert V.provider_states(only_failed, keys, off_hours)['nh'][0] == '주의'
+
+
 def test_alert_lines_name_failing_and_delayed_apis_only():
     import api_status_view as v
     states = {'nh': ('지연', '마지막 성공 10:10'), 'google_news': ('실패', '최근 30분 4건 중 4건 실패'), 'naver': ('정상', '오늘 3건'),
@@ -971,7 +1034,9 @@ def test_a_weekday_krx_holiday_is_not_late(monkeypatch):
 
 
 def test_answers_with_marks_that_are_not_marks_are_shown_as_written():
-    shown = lambda text: api_status_view.answer_markdown(text, highlight=True)
+    def shown(text):
+        return api_status_view.answer_markdown(text, highlight=True)
+
     assert shown('글꼴 \ue0003\ue001') == '글꼴 3'  # a stored answer must never break its talk
     assert shown('PER==10, PBR==1 기준') == 'PER==10, PBR==1 기준' and 'background' in shown('결론==핵심==입니다')
     assert shown('2 ** 10 = 1024') == r'2 \*\* 10 = 1024'

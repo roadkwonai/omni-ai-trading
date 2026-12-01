@@ -11,14 +11,17 @@ import nh_paper_isolated as runner
 import strategy_map as m
 
 KST = ZoneInfo('Asia/Seoul')
-AT = lambda h, mi, day=12: datetime(2026, 11, day, h, mi, tzinfo=KST)
 SETTINGS = {'entry_confidence': 0.6, 'sell_confidence': 0.7, 'take_profit_half_pct': 1.0, 'take_profit_all_pct': 2.0,
             'stop_loss_pct': 2.0, 'add_step_pct': 0.7, 'trend_half_pct': 2.0, 'trend_trail_pct': 1.5, 'overnight_max_manwon': 300}
 
 
+def AT(h, mi, day=12):
+    return datetime(2026, 11, day, h, mi, tzinfo=KST)
+
+
 def state(**extra):
     base = {'time': AT(10, 0).isoformat(), 'phase': m.phase(AT(10, 0)), 'engine': 'jev', 'auto': True, 'budget': {},
-            'settings': SETTINGS, 'settings_status': 'default', 'modes': None, 'market_fresh': True,
+            'settings': SETTINGS, 'settings_status': 'default', 'modes': {'jev': True, 'decision': True}, 'market_fresh': True,
             'indices': {'코스피': {'regime': '하락장', 'tone': '약세', 'change_pct': -1.2}},
             'holdings': {}, 'exit_plans': [], 'stop_file': False, 'services': {},
             'sources': [{'name': n, 'time': None, 'age_min': None, 'limit_min': 1, 'used_for': '', 'fresh': False}
@@ -37,7 +40,7 @@ class StrategyMapTests(unittest.TestCase):
         self.assertEqual(m.active_route(state())[0][:2], ['nh', 'jev'])
         self.assertEqual(m.active_route(state(auto=False))[0], ['halt', 'entry'])
         self.assertEqual(m.active_route(state(phase=m.phase(AT(14, 45)), holdings={'069500': 3}))[0][0], 'quote')
-        self.assertEqual(m.active_route(state(phase=m.phase(AT(20, 0))))[0], ['order', 'ledger'])
+        self.assertEqual(m.active_route(state(phase=m.phase(AT(20, 0))))[0], ['ledger'])
 
     def test_main_path_moves_forward_over_real_edges(self):
         for st in (state(), state(auto=False), state(phase=m.phase(AT(14, 45)), holdings={'1': 1})):
@@ -124,7 +127,8 @@ class StrategyMapTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node') and m.ARCHIFY.exists(), 'Archify not installed')
     def test_archify_accepts_every_route_and_caches_by_content(self):
         with tempfile.TemporaryDirectory() as d:
-            for st in (state(), state(auto=False), state(phase=m.phase(AT(20, 0)))):
+            for st in (state(), state(auto=False), state(phase=m.phase(AT(20, 0))),
+                       state(phase=('calendar_unknown', '거래일 미확인'))):
                 first = m.render(m.spec(st), d)
                 self.assertEqual(m.render(m.spec(st), d), first)
                 self.assertTrue(first.read_text().lstrip().lower().startswith('<!doctype html'))
@@ -142,7 +146,6 @@ class StrategyMapTests(unittest.TestCase):
         # D9: two sessions drawing the same new state made Archify publish over the other's file; the losers failed and
         # an interrupted publish left .archify-remove-* folders behind
         from concurrent.futures import ThreadPoolExecutor
-        from pathlib import Path
         with tempfile.TemporaryDirectory() as d:
             diagram = m.spec(state())
             with ThreadPoolExecutor(max_workers=4) as pool:
@@ -183,16 +186,296 @@ class StrategyMapTests(unittest.TestCase):
             self.assertEqual(m.averaging_down(st), expected, tone)
         self.assertEqual(m.averaging_down(state(indices={'코스피': {'regime': '상승장', 'tone': '약세', 'change_pct': -1.0}})), 'allowed')
 
-    def test_the_last_event_is_found_behind_a_long_last_line(self):
-        # a market_context line can run to 21 KB; a 4 KB tail held no whole line and the NH source looked missing
-        with tempfile.TemporaryDirectory() as d:
-            path = Path(d) / 'events.jsonl'
-            first = {'time': AT(10, 0).isoformat(), 'event': 'v2_cycle'}
-            long = {'time': AT(10, 1).isoformat(), 'event': 'market_context', 'blob': 'x' * 20_000}
-            path.write_text(json.dumps(first) + '\n' + json.dumps(long) + '\n' + '{"time": "2026-11-12T10:02')  # still being written
-            self.assertEqual(m._last_event(d), long)
-            path.write_text('')
-            self.assertIsNone(m._last_event(d))
-
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_map_connects_confirmed_fills_to_live_mirror():
+    diagram = m.spec(state())
+    edges = {(edge['from'], edge['to']) for edge in diagram['edges']}
+    assert ('jev', 'live') not in edges
+    assert ('ledger', 'live') in edges
+
+
+def test_strategy_map_uses_current_day_evidence_and_typed_quote(tmp_path):
+    import sqlite3
+    root = tmp_path / 'shared-etf-paper'
+    root.mkdir()
+    preflight = tmp_path / 'preflight'
+    preflight.mkdir()
+    snapshot = {'time': AT(8, 53).isoformat(), 'trading_day': False, 'note': 'krx_holiday'}
+    report = preflight / '2026-11-12.jsonl'
+    report.write_text(json.dumps(snapshot) + '\n')
+    with sqlite3.connect(root / 'trading-ledger.sqlite3') as db:
+        db.execute('CREATE TABLE events_v2(event,time,data)')
+        for event, at, payload in [
+            ('holding_quote', AT(9, 55), {'quote_time': '09:55:00'}),
+            ('strategy_settings', AT(10, 0), {'settings': {'early_pullback_on': 0}}),
+        ]:
+            db.execute('INSERT INTO events_v2 VALUES (?,?,?)', (event, at.isoformat(), json.dumps(payload)))
+    observed = m.state(root, AT(10, 1))
+    assert observed['phase'][0] == 'closed_day'
+    by_name = {item['name']: item for item in observed['sources']}
+    assert by_name['NH 호가']['time'] == AT(9, 55).isoformat()
+    assert not by_name['NH 호가']['fresh']
+    assert by_name['완료 1분봉']['time'] is None
+    assert observed['applied_settings']['settings']['early_pullback_on'] == 0
+    snapshot.update(note='holiday_table_unavailable:TimeoutError', trading_day=True)
+    report.write_text(json.dumps(snapshot) + '\n')
+    assert m.state(root, AT(10, 1))['phase'][0] == 'calendar_unknown'
+
+
+def test_strategy_map_uses_completed_bars_behind_newer_generic_events(tmp_path):
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / 'trading-ledger.sqlite3') as db:
+        db.execute('CREATE TABLE events_v2(event,time,data)')
+        for at, payload in [
+            (AT(9, 55), {'market_bars': {'K200': [{'bsop_time': '095400'}]}}),
+            (AT(10, 0), {'blob': 'x' * 20000}),
+        ]:
+            db.execute("INSERT INTO events_v2 VALUES ('market_context',?,?)", (at.isoformat(), json.dumps(payload)))
+    observed = m.state(tmp_path, AT(10, 1))
+    by_name = {item['name']: item for item in observed['sources']}
+    assert by_name['완료 1분봉']['time'] == AT(9, 54).isoformat()
+    assert by_name['NH 호가']['time'] is None
+
+
+def test_latest_completed_bar_survives_partial_and_invalid_newer_records(tmp_path):
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / 'trading-ledger.sqlite3') as db:
+        db.execute('CREATE TABLE events_v2(event,time,data)')
+        db.executemany('INSERT INTO events_v2 VALUES (?,?,?)', [
+            ('market_context', AT(9, 55).isoformat(), '{"market_bars":{"K200":[{"bsop_time":"095400"}]}}'),
+            ('market_context', AT(9, 58).isoformat(), '{"market_bars":{"K200":[{"bsop_time":"095700"}]}}'),
+            ('market_context', AT(9, 59).isoformat(), '{"market_bars":{"LEV":[{"bsop_time":"095600"}]}}'),
+            ('market_context', AT(10, 0).isoformat(), '{"market_bars":{"K200":[{"bsop_time":"100100"},null]}}'),
+        ])
+    observed = m.state(tmp_path, AT(10, 0))
+    source = next(item for item in observed['sources'] if item['name'] == '완료 1분봉')
+    assert source['time'] == AT(9, 57).isoformat()
+    assert source['fresh']
+
+
+def test_completed_bars_and_decision_clock_include_openai_holding_review(tmp_path):
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / 'trading-ledger.sqlite3') as db:
+        db.execute('CREATE TABLE events_v2(event,time,data)')
+        db.executemany('INSERT INTO events_v2 VALUES (?,?,?)', [
+            ('jev_shadow', AT(9, 57).isoformat(), '{"jev_choice":"WAIT"}'),
+            ('v2_holding_decision', AT(9, 59).isoformat(), '{"choice":"HOLD","market_bars":{"K200":[{"bsop_time":"095800"}]}}'),
+        ])
+    observed = m.state(tmp_path, AT(10, 0))
+    assert observed['decision_at'] == AT(9, 59).isoformat()
+    assert next(item for item in observed['sources'] if item['name'] == '완료 1분봉')['time'] == AT(9, 58).isoformat()
+
+
+def test_future_records_do_not_count_as_fresh():
+    assert m._age(AT(10, 1).isoformat(), AT(10, 0)) is None
+
+
+def test_shifted_exchange_and_late_v2_do_not_highlight_general_entry():
+    from strategy_settings import DEFAULTS
+    from session_times import times
+
+    now = AT(15, 33, day=19)
+    with patch('session_times.shift_min', return_value=60):
+        limits = times(DEFAULTS, now.date())
+        assert m.phase(AT(9, 45, day=19), limits)[0] == 'pre_open'
+        route, text = m.active_route(state(phase=m.phase(now, limits), v2_window=True))
+    assert 'entry' not in route
+    assert '선별 v2 별도 창' in text
+
+
+def test_model_input_and_news_use_their_own_evidence_clocks(tmp_path):
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / 'market-research.sqlite3') as db:
+        db.execute('CREATE TABLE model_inputs(time,engine,question,inputs)')
+        db.execute('INSERT INTO model_inputs VALUES (?,?,?,?)', (
+            AT(10, 0).isoformat(), 'jev', 'candidate',
+            json.dumps({'state': {'news_checked_at': AT(9, 58).isoformat()}}),
+        ))
+    observed = m.state(tmp_path, AT(10, 1))
+    by_name = {item['name']: item for item in observed['sources']}
+    assert by_name['Jev 후보 입력 기록']['time'] == AT(10, 0).isoformat()
+    assert by_name['Jev 뉴스 조회 확인']['time'] == AT(9, 58).isoformat()
+    assert by_name['NH 호가']['time'] is None
+
+
+def test_unreadable_fills_are_unknown_not_zero():
+    route, message = m.active_route(state(phase=('no_new_buys', '신규 매수 마감'), holdings=None))
+    assert '보유 미확인' in message
+    assert 'order' not in route
+
+
+def test_bad_evidence_rows_do_not_hide_unrelated_records(tmp_path):
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / 'trading-ledger.sqlite3') as db:
+        db.execute('CREATE TABLE events_v2(event,time,data)')
+        db.executemany('INSERT INTO events_v2 VALUES (?,?,?)', [
+            ('holding_quote', AT(9, 59).isoformat(), '{'),
+            ('market_context', AT(9, 58).isoformat(), '{"market_bars":{"K200":[null]}}'),
+            ('strategy_settings', AT(9, 57).isoformat(), '{"settings":{"swing_max_days":4}}'),
+        ])
+    observed = m.state(tmp_path, AT(10, 0))
+    assert observed['applied_settings']['settings']['swing_max_days'] == 4
+    assert next(item for item in observed['sources'] if item['name'] == '완료 1분봉')['time'] is None
+
+
+def test_incomplete_market_snapshot_does_not_break_strategy_map(tmp_path):
+    (tmp_path / 'market-context.json').write_text(json.dumps({
+        'time': AT(10, 0).isoformat(), 'indices': {'KOSPI': {'name': '코스피'}},
+    }))
+    assert m.state(tmp_path, AT(10, 1))['market_fresh'] is False
+
+
+def test_quote_just_outside_freshness_limit(tmp_path):
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / 'trading-ledger.sqlite3') as db:
+        db.execute('CREATE TABLE events_v2(event,time,data)')
+        db.execute('INSERT INTO events_v2 VALUES (?,?,?)',
+                   ('holding_quote', AT(9, 57).isoformat(), '{"quote_time":"09:57:00"}'))
+    observed = m.state(tmp_path, AT(10, 0).replace(second=1))
+    assert not next(item for item in observed['sources'] if item['name'] == 'NH 호가')['fresh']
+
+
+def test_graphviz_fallback_quotes_literal_labels():
+    diagram = m.spec(state())
+    node = next(n for n in diagram['nodes'] if n['id'] == 'nh')
+    node.update(label='자료 "확인"', sublabel='시각\\경로')
+    expected = json.dumps('자료 "확인"\n시각\\경로\n[기록 없음]', ensure_ascii=False)
+    assert f'label={expected}' in m.dot(diagram)
+
+
+def test_failed_calendar_refresh_keeps_last_confirmed_same_day(tmp_path):
+    root = tmp_path / 'shared-etf-paper'
+    preflight = tmp_path / 'preflight'
+    preflight.mkdir()
+    path = preflight / '2026-11-12.jsonl'
+    rows = [
+        {'time': AT(8, 20).isoformat(), 'trading_day': True, 'note': 'trading_day'},
+        {'time': AT(8, 53).isoformat(), 'trading_day': True, 'note': 'holiday_table_unavailable:TimeoutError'},
+    ]
+    path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    assert m.state(root, AT(10, 0))['phase'][0] == 'entry'
+    rows.append({'time': AT(9, 10).isoformat(), 'trading_day': False, 'note': 'krx_holiday'})
+    path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    assert m.state(root, AT(10, 0))['phase'][0] == 'closed_day'
+
+
+def test_incomplete_newer_rows_preserve_last_confirmed_quote_and_applied_settings(tmp_path):
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / 'trading-ledger.sqlite3') as db:
+        db.execute('CREATE TABLE events_v2(event,time,data)')
+        db.executemany('INSERT INTO events_v2 VALUES (?,?,?)', [
+            ('holding_quote', AT(9, 58).isoformat(), '{"quote_time":"09:58:00"}'),
+            ('holding_quote', AT(9, 59).isoformat(), '{}'),
+            ('strategy_settings', AT(9, 57).isoformat(), '{"settings":{"swing_max_days":4}}'),
+            ('strategy_settings', AT(9, 59).isoformat(), '{"settings":[]}'),
+        ])
+    observed = m.state(tmp_path, AT(10, 0))
+    assert observed['applied_settings']['settings']['swing_max_days'] == 4
+    assert next(src for src in observed['sources'] if src['name'] == 'NH 호가')['time'] == AT(9, 58).isoformat()
+
+
+def test_reused_prior_index_is_not_current_and_partial_market_is_retained(tmp_path):
+    market = {'name': '코스피', 'regime': {'label': '하락장'}, 'flow': '약세',
+              'change_pct': -2, 'traded_at': AT(15, 30, day=11).isoformat()}
+    path = tmp_path / 'market-context.json'
+    path.write_text(json.dumps({'time': AT(10, 0).isoformat(),
+                                'indices': {'KOSPI': market, 'KOSDAQ': {'name': '코스닥'}}}))
+    observed = m.state(tmp_path, AT(10, 1))
+    assert observed['indices']['코스피']['current'] is False
+    assert '코스닥' not in observed['indices']
+    assert m.averaging_down(observed) == 'unknown'
+    assert not any(row['현재'] for row in m.regime_rows(observed))
+    market['traded_at'] = AT(10, 0).isoformat()
+    path.write_text(json.dumps({'time': AT(10, 0).isoformat(),
+                                'indices': {'KOSPI': market, 'KOSDAQ': {'name': '코스닥'}}}))
+    observed = m.state(tmp_path, AT(10, 1))
+    assert observed['indices']['코스피']['current'] is True
+    assert m.averaging_down(observed) == 'blocked'
+
+
+def test_source_timestamp_is_rendered_in_korea_time():
+    src = m._source('Jev 뉴스 조회 확인', '2026-11-12T00:59:00+00:00', 3, '', AT(10, 0), False)
+    assert src['time'] == AT(9, 59).isoformat()
+    assert src['fresh']
+
+
+def test_recent_preopen_quote_remains_reference_only_after_open():
+    market = {'regime': {'label': '하락장'}, 'flow': '약세', 'change_pct': -2,
+              'traded_at': AT(8, 57).isoformat()}
+    context = {'time': AT(9, 1).isoformat(), 'indices': {'KOSPI': market}}
+    cards = m._index_cards(context, AT(9, 3), True)
+    assert cards['코스피']['traded_at'] == AT(8, 57).isoformat()
+    assert cards['코스피']['current'] is False
+
+
+def test_inactive_pullback_protection_is_shown_as_disabled():
+    observed = state(settings={**SETTINGS, 'averaging_down_guard': 0})
+    assert m.averaging_down(observed) == 'disabled'
+    assert {row['추가 매수(롱)'] for row in m.regime_rows(observed)} == {'제한 꺼짐'}
+    assert next(node for node in m.spec(observed)['nodes'] if node['id'] == 'add')['tag'] == '낙폭 추가 제한 꺼짐'
+
+
+def test_fallback_index_needs_confirmed_trading_day():
+    now = AT(10, 0)
+    context = {'time': now.isoformat(), 'indices': {'KOSPI': {
+        'regime': {'label': '하락장'}, 'flow': '약세', 'status': 'FALLBACK', 'traded_at': now.isoformat(),
+    }}}
+    assert not m._index_cards(context, now, None)['코스피']['current']
+    assert m._index_cards(context, now, True)['코스피']['current']
+
+
+def test_premarket_metadata_without_usable_inputs_does_not_count_as_available(tmp_path):
+    from premarket import FILE
+
+    now = AT(10, 0)
+    (tmp_path / FILE).write_text(json.dumps({'trading_day': str(now.date()), 'time': now.isoformat(), 'sections': {}}))
+    observed = m.state(tmp_path, now)
+    assert observed['premarket_time'] == now.isoformat()
+    assert not observed['premarket_available']
+
+
+def test_calendar_reader_keeps_confirmed_record_through_bad_utf8(tmp_path):
+    preflight = tmp_path / 'preflight'
+    preflight.mkdir()
+    good = {'time': AT(8, 20).isoformat(), 'trading_day': True, 'note': 'trading_day'}
+    bad = b'{"time":"2026-11-12T08:53:00+09:00","note":"\xff"}\n'
+    (preflight / '2026-11-12.jsonl').write_bytes((json.dumps(good) + '\n').encode() + bad)
+    assert m.state(tmp_path / 'shared-etf-paper', AT(10, 0))['phase'][0] == 'entry'
+
+
+def test_bad_clock_and_missing_model_input_do_not_mask_valid_evidence(tmp_path):
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / 'trading-ledger.sqlite3') as db:
+        db.execute('CREATE TABLE events_v2(event,time,data)')
+        db.executemany("INSERT INTO events_v2 VALUES ('holding_quote',?,?)", [
+            (AT(9, 57).isoformat(), '{"quote_time":"09:57:00"}'),
+            (AT(9, 58).isoformat(), '{"quote_time":"09:99:00"}'),
+            (AT(9, 59).isoformat(), '{"quote_time":"10:00:00"}'),
+        ])
+    with sqlite3.connect(tmp_path / 'market-research.sqlite3') as db:
+        db.execute('CREATE TABLE model_inputs(time,engine,question,inputs)')
+        db.executemany("INSERT INTO model_inputs VALUES (?,'jev','candidate',?)", [
+            (AT(9, 57).isoformat(), '{"state":{}}'),
+            (AT(9, 59).isoformat(), '[]'),
+        ])
+    observed = m.state(tmp_path, AT(10, 0))
+    sources = {src['name']: src for src in observed['sources']}
+    assert sources['NH 호가']['time'] == AT(9, 57).isoformat()
+    assert sources['Jev 후보 입력 기록']['time'] == AT(9, 57).isoformat()
+
+
+def test_model_route_reflects_applied_switches():
+    assert m.active_route(state(modes=None))[0] == ['ledger']
+    assert m.active_route(state(modes={'jev': False, 'decision': False}))[0] == ['ledger']
+    assert m.active_route(state(modes={'jev': False, 'decision': True}))[1].startswith('Decision 후보 판단')

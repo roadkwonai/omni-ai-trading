@@ -17,6 +17,16 @@ FUTURES = '50051000001'
 OVERSEAS = '50071000001'
 
 
+def chart_reply(code):
+    return {'status': 'ok', 'data': {'rsp_cd': '00000', 'Output_0': {'iem_cd': code}, 'Output_1': []}}
+
+
+def market_reply(params):
+    if params.get('operationId') == 'krstockQuotePeriod':
+        return chart_reply(params['input']['iem_cd'])
+    return {'status': 'ok', 'data': {}}
+
+
 def enable_models(root):
     (root / 'ai-modes.json').write_text(json.dumps({'version':1,'jev':True,'decision':True}))
 
@@ -109,7 +119,7 @@ class IsolatedTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return opening
         class Reader:
-            def call_tool(self, tool, params): return {'status': 'ok', 'data': {}}
+            def call_tool(self, tool, params): return market_reply(params)
         def pages(broker, operation, fields, block):
             return {'Output_0': []} if operation == 'krstockInquiryDailyOrderExecution' else {'Output_0': {'orr_pbl_amt1': 1000000}, 'Output_1': []}
         bars = [{'bsop_time': '090300', 'stck_oprc': '1000', 'stck_prpr': '1000', 'stck_hgpr': '1001', 'stck_lwpr': '999', 'vol': '100'}]
@@ -185,7 +195,7 @@ class IsolatedTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return NOW
         class Reader:
-            def call_tool(self, tool, params): return {'status': 'ok', 'data': {}}
+            def call_tool(self, tool, params): return market_reply(params)
         def pages(broker, operation, fields, block):
             return {'Output_0': []} if operation == 'krstockInquiryDailyOrderExecution' else {'Output_0': {'orr_pbl_amt1': 1000000}, 'Output_1': []}
         bars = [{'bsop_time': f'11{58-i:02d}00', 'stck_prpr': str(1400-i)} for i in range(8)]
@@ -322,7 +332,7 @@ class IsolatedTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return NOW
         class Reader:
-            def call_tool(self, tool, params): return {'status':'ok','data':{}}
+            def call_tool(self, tool, params): return market_reply(params)
         class Broker:
             def call_tool(self, tool, args, **kwargs):
                 return {'status':'ok','data':{'rsp_cd':'00048','rsp_msg':'매수주문이 완료되었습니다','Output_0':{'mkt_orr_no':1}}}
@@ -356,7 +366,7 @@ class IsolatedTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return NOW
         class Reader:
-            def call_tool(self, tool, params): return {'status':'ok','data':{}}
+            def call_tool(self, tool, params): return market_reply(params)
         def pages(broker, operation, fields, block):
             return {'Output_0': []} if operation == 'krstockInquiryDailyOrderExecution' else {'Output_0': {'orr_pbl_amt1': 1000000}, 'Output_1': []}
         bars = [{'bsop_time': f'11{58-i:02d}00', 'stck_prpr': str(1400-i)} for i in range(8)]
@@ -379,7 +389,7 @@ class IsolatedTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return NOW
         class Reader:
-            def call_tool(self, tool, params): return {'status':'ok','data':{}}
+            def call_tool(self, tool, params): return market_reply(params)
         def pages(broker, operation, fields, block):
             return {'Output_0': []} if operation == 'krstockInquiryDailyOrderExecution' else {'Output_0': {}, 'Output_1': []}
         bars = [{'bsop_time':'115800','stck_prpr':'1400'} for _ in range(6)]
@@ -402,7 +412,7 @@ class IsolatedTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return NOW
         class Reader:
-            def call_tool(self, tool, params): return {'status':'ok','data':{}}
+            def call_tool(self, tool, params): return market_reply(params)
         def pages(broker, operation, fields, block):
             return {'Output_0': []} if operation == 'krstockInquiryDailyOrderExecution' else {'Output_0': {}, 'Output_1': []}
         bars = [{'bsop_time':'115800','stck_prpr':'1400'} for _ in range(6)]
@@ -444,7 +454,7 @@ class IsolatedTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return at
         class Reader:
-            def call_tool(self, tool, params): return {'status':'ok','data':{}}
+            def call_tool(self, tool, params): return market_reply(params)
         bars = [{'bsop_time':'144900', 'stck_prpr':'1400'} for _ in range(6)]
         jev = {'model':'jev-1.14.0','chart_sha256':'a'*64,'response_time':at.isoformat(),
                'holding':{'type':'choice','choice':'SELL','confidence':0.7}}
@@ -469,7 +479,7 @@ class IsolatedTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return NOW + timedelta(seconds=61 if cls.late else 0)
         class Reader:
-            def call_tool(self, tool, params): return {'status':'ok','data':{}}
+            def call_tool(self, tool, params): return market_reply(params)
         def pages(broker, operation, fields, block):
             return {'Output_0': []} if operation == 'krstockInquiryDailyOrderExecution' else {'Output_0': {'orr_pbl_amt1': 1000000}, 'Output_1': []}
         def quote(*args):
@@ -495,7 +505,7 @@ class IsolatedTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return NOW
         class Reader:
-            def call_tool(self, tool, params): return {'status':'ok','data':{}}
+            def call_tool(self, tool, params): return market_reply(params)
         bars = [{'bsop_time':'115800','stck_prpr':'1400'} for _ in range(6)]
         def jev(choice, confidence, stamp=NOW.isoformat()):
             return {'model':'jev-1.14.0','chart_sha256':'a'*64,'response_time':stamp,
@@ -527,7 +537,7 @@ class IsolatedTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return NOW
         class Reader:
-            def call_tool(self, tool, params): return {'status': 'ok', 'data': {}}
+            def call_tool(self, tool, params): return market_reply(params)
         bars = [{'bsop_time': '115800', 'stck_prpr': '1400'} for _ in range(6)]
         result = {'model': 'jev-1.14.0', 'chart_sha256': 'a' * 64, 'response_time': NOW.isoformat(),
                   'holding': {'type': 'choice', 'choice': 'HOLD', 'confidence': 0.9}}
@@ -554,7 +564,7 @@ class IsolatedTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return NOW
         class Reader:
-            def call_tool(self, tool, params): return {'status':'ok','data':{}}
+            def call_tool(self, tool, params): return market_reply(params)
         bars = [{'bsop_time':f'11{58-i:02d}00','stck_oprc':'1400','stck_hgpr':'1401',
                  'stck_lwpr':'1399','stck_prpr':'1400','vol':'100'} for i in range(6)]
         jev = {'model':'jev-1.14.0','chart_sha256':'a'*64,'response_time':NOW.isoformat(),
@@ -585,7 +595,7 @@ class IsolatedTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return NOW + timedelta(seconds=61 if cls.late else 0)
         class Reader:
-            def call_tool(self, tool, params): return {'status':'ok','data':{}}
+            def call_tool(self, tool, params): return market_reply(params)
         class Broker:
             def call_tool(self, tool, params):
                 return {'status':'ok','data':{'rsp_cd':'XA102','Output_0':{'iem_cd':'229200','sll_pbl_qty':1}}}
@@ -646,7 +656,7 @@ class IsolatedTests(unittest.TestCase):
             @classmethod
             def now(cls,tz=None): return NOW
         class Reader:
-            def call_tool(self,tool,params): return {'status':'ok','data':{}}
+            def call_tool(self,tool,params): return market_reply(params)
         class Broker:
             def call_tool(self,tool,params): return {'status':'ok','data':{'rsp_cd':'XA102','Output_0':{'iem_cd':'229200','sll_pbl_qty':1}}}
         def pages(broker,operation,fields,block):
@@ -736,7 +746,7 @@ class IsolatedTests(unittest.TestCase):
 
     def test_etf7_next_day_holding_restarts_only_after_reconciliation(self):
         class Reader:
-            def call_tool(self, tool, params): return {'status':'ok','data':{}}
+            def call_tool(self, tool, params): return market_reply(params)
         class Broker:
             def call_tool(self, *args, **kwargs): raise AssertionError('no order may be sent')
         next_day=NOW+timedelta(days=3)
@@ -792,7 +802,7 @@ class IsolatedTests(unittest.TestCase):
     def test_news_timeout_waits_without_order_and_next_cycle_recovers(self):
         class Reader:
             def call_tool(self, tool, params):
-                return {'status': 'ok', 'data': {}}
+                return market_reply(params)
         class Broker:
             def call_tool(self, *args, **kwargs):
                 raise AssertionError('unexpected order')
@@ -1085,14 +1095,14 @@ class IsolatedTests(unittest.TestCase):
              patch.object(p, 'valid_bars', return_value=[]), patch.object(p, 'headlines', return_value=[]), \
              patch.object(p, 'jev', return_value={}), patch.object(p, 'journal_event'):
             class Reader:
-                def call_tool(self, *args): return {'status':'ok','data':{}}
+                def call_tool(self, tool, params): return market_reply(params)
             self.assertFalse(p.holding_action(Reader(), Path('/tmp'), '114800', 100, 100))
             self.assertTrue(p.holding_action(Reader(), Path('/tmp'), '114800', 100, 98))
             self.assertEqual(judge.call_count, 1)
 
     def test_news_failure_does_not_block_protective_exit(self):
         class Reader:
-            def call_tool(self, *args): return {'status': 'ok', 'data': {}}
+            def call_tool(self, tool, params): return market_reply(params)
         with patch.object(p, 'valid_bars', return_value=[]), \
              patch.object(p, 'headlines', side_effect=TimeoutError('private')) as news, \
              patch.object(p, 'journal_event'):
@@ -1333,6 +1343,8 @@ class IsolatedTests(unittest.TestCase):
     def test_cycles_allow_repeated_entries_and_sell_accumulated_shares(self):
         class Reader:
             def call_tool(self, tool, params):
+                if params.get('operationId') == 'krstockQuotePeriod':
+                    return market_reply(params)
                 return {'status':'ok','data':{'Output_0':{'askp':1300,'bidp':1299}}}
         class Broker:
             def __init__(self):self.holdings=0;self.rows=[];self.calls=[];self.cash=10000
@@ -1424,7 +1436,8 @@ class MultiSymbolTests(unittest.TestCase):
     """Shared ETF runner: protective exits first, entries while holding, up to 100 shares per order."""
 
     def run_cycle(self, root, db, holdings, *, cash=1_000_000, ask=1300, bids=None, holding_sell=False,
-                  jev_choice='KQ150', sellable=None, broker=None, submit_effect=None, at=NOW, deadline=2**52, execute=True, gate=None, holding_context=None):
+                  jev_choice='KQ150', sellable=None, broker=None, submit_effect=None, at=NOW, deadline=2**52, execute=True,
+                  gate=None, holding_context=None, on_chart_read=None):
         from unittest.mock import Mock
         # a market that confirms longs and inverses alike, unless the test patched its own view around this call
         view_patch = (patch.object(p, 'market_view', return_value={'코스피': {'regime': '횡보장', 'today_tone': '혼조', 'today_change_pct': 0.0},
@@ -1437,9 +1450,12 @@ class MultiSymbolTests(unittest.TestCase):
         class Reader:
             def call_tool(self, tool, params):
                 if params.get('operationId') == 'krstockQuotePeriod':
+                    code = params['input']['iem_cd']
+                    if on_chart_read is not None and (error := on_chart_read(code)) is not None:
+                        return error
                     latest = [{**r, 'bsop_time': (at - timedelta(minutes=i)).strftime('%H%M00'),
                                'bsop_date': at.strftime('%Y%m%d')} for i, r in enumerate(bars)]
-                    return {'status': 'ok', 'data': {'rsp_cd': '00000', 'Output_0': {'iem_cd': params['input']['iem_cd']}, 'Output_1': latest}}
+                    return {'status': 'ok', 'data': {'rsp_cd': '00000', 'Output_0': {'iem_cd': code}, 'Output_1': latest}}
                 return {'status':'ok','data':{'code':params.get('stock_code')}}
         def quote(data, symbol, now):
             # an entry's bid sits one tick under its ask; held symbols keep the 1300 bid unless a test sets one
@@ -1464,6 +1480,7 @@ class MultiSymbolTests(unittest.TestCase):
 
         with view_patch, patch.object(p, 'inverse_gate', return_value=gate), patch.object(p, 'inverse_tape', return_value=gate), patch.object(p,'datetime',Clock), patch.object(p,'paper_pages',side_effect=pages), \
              patch.object(p,'valid_bars',return_value=bars), patch('etf_news.headlines7',return_value=[{'title':'m','published':NOW.isoformat()}]), \
+             patch('watchlist.fresh_stock_news', return_value=[]), \
              patch.object(p,'jev7',return_value=jev), patch.object(p,'fresh_quote',side_effect=quote), \
              patch.object(p,'etf7_protective_deadline',return_value=deadline), \
              patch.object(p,'etf7_signal_deadline',return_value=2**52), \
@@ -1629,6 +1646,35 @@ class MultiSymbolTests(unittest.TestCase):
         self.assertEqual(late[0]['context'], 'late_session')
         self.assertIn('K200', late[0]['market_bars'])
         self.assertEqual(events.call_args.kwargs['reason'], 'entry_window_closed')
+
+    def test_late_observation_reuses_holding_chart_and_does_not_retry_app_limit(self):
+        from etf_universe import SYMBOLS as ETF7
+
+        holdings = self.own(K200=2)
+        late_at = NOW.replace(hour=14, minute=35)
+        for limited in (False, True):
+            with self.subTest(limited=limited):
+                requested = []
+
+                def chart_read(code):
+                    requested.append(code)
+                    if limited:
+                        return {'status': 'error', 'error': 'IGW42902'}
+                    return None
+
+                with patch.object(p, 'fade_candidate', return_value=True), patch.object(p, 'fade_exit', return_value=None), \
+                     patch.object(p, '_NH_BARS_REST', [0.0]), patch.object(p, 'kiwoom_bars', return_value=None):
+                    status, submit, _, events = self.run_cycle(self.root, self.db, holdings, at=late_at,
+                                                               on_chart_read=chart_read)
+                self.assertEqual(status, 'wait')
+                submit.assert_not_called()
+                late = [c.kwargs for c in events.call_args_list if c.args[1] == 'market_context']
+                if limited:
+                    self.assertEqual(requested, [ETF7['K200']])
+                    self.assertEqual(late, [])
+                else:
+                    self.assertCountEqual(requested, ETF7.values())
+                    self.assertEqual(set(late[0]['market_bars']), set(ETF7))
 
     def test_flat_symbols_lose_their_exit_plan(self):
         (self.root/'exit-plans.json').write_text(json.dumps({'069500': {'stop_pct': 5.0, 'half_pct': 1.0, 'all_pct': 2.0},
@@ -1895,6 +1941,56 @@ class MultiSymbolTests(unittest.TestCase):
         cache = holding.call_args.kwargs['bar_cache']
         self.assertTrue(set(ETF7.values()) <= set(cache))  # the entry read went through the reviews' cache
 
+    def test_cached_kiwoom_bar_cannot_become_a_fade_exit_after_the_minute_changes(self):
+        code = '069500'
+        observed = NOW.replace(second=5)
+        requested = observed - timedelta(seconds=35)
+        chart = {'status': 'ok', 'source': 'kiwoom', 'bars_requested_at': requested.isoformat(),
+                 'bars_received_at': (requested + timedelta(seconds=5)).isoformat(),
+                 'data': {'rsp_cd': '00000', 'Output_0': {'iem_cd': code}, 'Output_1': [
+                     {'bsop_date': observed.strftime('%Y%m%d'),
+                      'bsop_time': (observed - timedelta(minutes=i)).strftime('%H%M00'),
+                      'stck_oprc': '1305', 'stck_prpr': '1300', 'vol': '100'}
+                     for i in range(3)
+                 ]}}
+        minute_bars = p.minute_bars
+
+        def cached_read(read, symbol, cache=None, prior=False):
+            return chart if symbol == code else minute_bars(read, symbol, cache, prior=prior)
+
+        with patch.object(p, 'minute_bars', cached_read), patch.object(p, 'fade_candidate', return_value=True):
+            status, submit, _, _ = self.run_cycle(self.root, self.db, self.own(K200=2), at=observed,
+                                                   execute=False, jev_choice='WAIT')
+        self.assertNotIn(status, ('sell', 'would_sell'))
+        submit.assert_not_called()
+
+    def test_two_cycles_keep_chart_prices_separate_even_in_the_same_minute(self):
+        from etf_universe import SYMBOLS as ETF7
+
+        for turn, now in enumerate((NOW, NOW + timedelta(seconds=5))):
+            prices = {code: 1000 + i + 100 * turn for i, code in enumerate(ETF7.values())}
+            requested = []
+
+            def chart_read(code):
+                requested.append(code)
+                close = prices[code]
+                rows = [{'bsop_date': now.strftime('%Y%m%d'),
+                         'bsop_time': (now - timedelta(minutes=i)).strftime('%H%M00'),
+                         'stck_oprc': close, 'stck_hgpr': close, 'stck_lwpr': close,
+                         'stck_prpr': close, 'vol': 10} for i in range(12)]
+                return {'status': 'ok', 'data': {'rsp_cd': '00000', 'Output_0': {'iem_cd': code}, 'Output_1': rows}}
+
+            with patch.object(p, '_NH_BARS_REST', [0.0]):
+                status, submit, _, _ = self.run_cycle(self.root, self.db, {}, at=now, jev_choice='WAIT',
+                                                       execute=False, on_chart_read=chart_read)
+            self.assertEqual(status, 'wait')
+            submit.assert_not_called()
+            self.assertCountEqual(requested, ETF7.values())
+            lines = (self.root / 'bar-shadow.jsonl').read_text().splitlines()
+            self.assertEqual(len(lines), turn + 1)
+            latest = json.loads(lines[-1])
+            self.assertEqual({code: choice['used'][1] for code, choice in latest['codes'].items()}, prices)
+
     def test_entry_opposite_to_a_holding_is_blocked_but_same_direction_is_allowed(self):
         holdings = self.own(INV=1)
         for choice, expected, reason in (('KQ150LEV', 'wait', 'opposite_direction_holding'),
@@ -2071,7 +2167,7 @@ class MultiSymbolTests(unittest.TestCase):
             def __init__(self, answers): self.answers, self.calls = list(answers), 0
             def call_tool(self, tool, params): self.calls += 1; return self.answers.pop(0)
         with patch.object(p.time, 'sleep'):
-            flaky = Reader([{'status': 'error'}, {'status': 'ok'}])
+            flaky = Reader([{'status': 'error'}, chart_reply('069500')])
             self.assertEqual(p.minute_bars(flaky, '069500')['status'], 'ok')
             self.assertEqual(flaky.calls, 2)
             down = Reader([{'status': 'error'}, {'status': 'error'}, {'status': 'ok'}])
@@ -2086,7 +2182,7 @@ class MultiSymbolTests(unittest.TestCase):
             def __init__(self): self.reads = []
             def call_tool(self, tool, params):
                 self.reads.append(params['input']['iem_cd'])
-                return {'status': 'ok', 'data': {}}
+                return market_reply(params)
         jev = {'model': 'jev-1.14.0', 'chart_sha256': 'a' * 64, 'response_time': NOW.isoformat(),
                'holding': {'type': 'choice', 'choice': 'HOLD', 'confidence': 0.6}}
         class Clock(datetime):
@@ -2643,7 +2739,7 @@ class MultiSymbolTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return NOW
         class Reader:
-            def call_tool(self, tool, params): return {'status':'ok','data':{}}
+            def call_tool(self, tool, params): return market_reply(params)
         def pages(b, operation, fields, block):
             if operation == 'krstockInquiryDailyOrderExecution':
                 return {'Output_0': []}
@@ -2792,7 +2888,7 @@ class MultiSymbolTests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None): return NOW
         class Reader:
-            def call_tool(self, tool, params): return {'status':'ok','data':{}}
+            def call_tool(self, tool, params): return market_reply(params)
         class Broker:
             def call_tool(self, tool, params, **kwargs):
                 return {'status':'ok','data':{'rsp_cd':'XA102','Output_0':{'iem_cd':'229200','sll_pbl_qty':10}}}
@@ -2857,7 +2953,9 @@ class MultiSymbolTests(unittest.TestCase):
             with self.subTest(name):
                 (self.root/'exit-plans.json').write_text(json.dumps({'069500': plan}))
                 with patch.object(p, 'market_view', return_value={'코스피': index}), \
-                     patch.object(p, 'minute_bars', return_value={'status': 'ok', 'data': {'Output_1': bars}}):
+                     patch.object(p, 'minute_bars', side_effect=lambda read, symbol, cache=None, prior=False: {
+                         'status': 'ok', 'data': {'rsp_cd': '00000', 'Output_0': {'iem_cd': symbol}, 'Output_1': bars},
+                     }):
                     _, submit, holding, events = self.run_cycle(self.root, self.db, holdings, bids={'069500': bid})
                 sells = [c.args[4:7] for c in submit.call_args_list if c.args[5] == 'SELL']
                 self.assertEqual(sells, [('069500', 'SELL', 10)] if sold else [])
@@ -2933,6 +3031,31 @@ class MultiSymbolTests(unittest.TestCase):
         plan = p.exit_plans(self.root)['069500']
         self.assertTrue(p.is_v2(plan))
         self.assertEqual((plan['hold_days'], plan['target_basis']['added']), (3, True))
+
+    def test_oversold_v2_reuses_a_chart_from_the_same_cycle(self):
+        from etf_universe import SYMBOLS as ETF7
+        import oversold
+
+        code = ETF7['K200']
+        requested = []
+        row = {'code': code, 'ask': 1300, 'drop_pct': -11.0, 'market': 'kospi',
+               'market_low_pct': -9.0, 'rel_drop': -2.0, 'stop_pct': 2.0, 'hold_days': 3}
+        gate = {'kospi': {'pass': True}, 'kosdaq': {'pass': False}, 'nasdaq_prev': -1.0}
+        with (
+            patch.object(p, 'v2_window', return_value=True),
+            patch.object(p, 'v2_possible', return_value=True),
+            patch.object(p, '_V2_BOUGHT', {}),
+            patch.object(p, '_V2_LOGGED', set()),
+            patch.object(p, '_V2_VERDICT', {}),
+            patch.object(p, '_NH_BARS_REST', [0.0]),
+            patch.object(oversold, 'v2_gate', return_value=gate),
+            patch.object(oversold, 'v2_candidates', return_value=[row]),
+            patch.object(p, 'v2_research', return_value=('veto', 1.0, {})) as research,
+        ):
+            _, submit, _, _ = self.run_cycle(self.root, self.db, {}, jev_choice='WAIT', on_chart_read=requested.append)
+        research.assert_called_once()
+        submit.assert_not_called()
+        self.assertEqual(requested.count(code), 1)
 
     def _v2_plan(self, peak=None):
         basis = {'variant': 'v2', 'entry_price': 1300, 'stop_price': 1274, 'stop_pct': 2.0, 'half_tp_pct': 8.0,
@@ -3618,14 +3741,13 @@ class ReentryTests(unittest.TestCase):
         self.assertNotIn('recent_low', p.entry_timing_context({}, 33900, rows[:3], at))
 
     def _bar_reply(self, closes, vols, at, **more):
-        """An NH minute answer whose newest row ends at `at`'s minute (NH stamps a bar with the minute it ends)."""
+        """Build an NH-shaped fixture whose newest row is stamped with `at`'s minute."""
         day = at.strftime('%Y%m%d')
         rows = [{'bsop_date': day, 'bsop_time': (at - timedelta(minutes=i)).strftime('%H%M00'), 'stck_oprc': str(c), 'stck_hgpr': str(c),
                  'stck_lwpr': str(c), 'stck_prpr': str(c), 'vol': str(v)} for i, (c, v) in enumerate(zip(closes, vols))]
         return {'status': 'ok', 'data': {'rsp_cd': '00000', 'Output_0': {'iem_cd': '005930'}, 'Output_1': rows}, **more}
 
     def test_bar_shadow_records_what_the_two_newest_ended_bars_would_have_said(self):
-        # NH's stamp is the bar's end, so valid_bars leaves out two bars that had ended (improvement report 11-24, item 1)
         at = NOW.replace(hour=10, minute=49, second=1)
         closes = [110, 109, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110]
         reply = self._bar_reply(closes, [50, 50] + [10] * 11, at)
@@ -3635,6 +3757,38 @@ class ReentryTests(unittest.TestCase):
         self.assertEqual(row['time'], at.isoformat(timespec='seconds'))
         self.assertEqual(row['codes'], {'005930': {'used': ['104700', 100, False, False], 'newest': ['104900', 110, True, True]}})
         self.assertEqual(p.valid_bars(reply['data'], '005930', at)[0]['bsop_time'], '104700')  # the gate itself is unchanged
+
+    def test_bar_shadow_matches_the_cached_read_cutoff_and_prefers_the_same_range_as_the_gate(self):
+        observed = NOW.replace(hour=10, minute=49, second=1)
+        requested = observed - timedelta(minutes=1)
+        current = self._bar_reply([100] * 12, [10] * 12, requested, bars_requested_at=requested.isoformat())
+        earlier = requested - timedelta(minutes=1)
+        prior = self._bar_reply([90] * 12, [10] * 12, earlier, bars_requested_at=earlier.isoformat())
+        cache = {'005930': current, ('005930', 'prior'): prior}
+        with tempfile.TemporaryDirectory() as folder, patch.object(p, 'volume_check', wraps=p.volume_check) as volume_check:
+            root = Path(folder)
+            p.bar_shadow(root, cache, observed)
+            row = json.loads((root / 'bar-shadow.jsonl').read_text())
+
+        self.assertEqual(volume_check.call_count, 2)
+        [first, *_] = p.valid_bars(current['data'], '005930', observed, requested_at=requested.isoformat())
+        self.assertEqual(row['codes']['005930']['used'][:2], [first['bsop_time'], 100])
+        self.assertEqual(row['codes']['005930']['newest'][:2], ['104800', 100])
+
+    def test_bar_shadow_does_not_log_another_symbol_or_a_broker_error(self):
+        at = NOW.replace(hour=10, minute=49, second=1)
+        wrong_symbol = self._bar_reply([90] * 12, [10] * 12, at)
+        wrong_symbol['data']['Output_0']['iem_cd'] = '000660'
+        broker_error = self._bar_reply([80] * 12, [10] * 12, at)
+        broker_error['data'].update(rsp_cd='IGW42903', Output_0={'iem_cd': '035420'})
+        good = self._bar_reply([100] * 12, [10] * 12, at)
+        good['data']['Output_0']['iem_cd'] = '069500'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            p.bar_shadow(root, {'005930': wrong_symbol, '035420': broker_error, '069500': good}, at)
+            row = json.loads((root / 'bar-shadow.jsonl').read_text())
+        self.assertEqual(set(row['codes']), {'069500'})
+        self.assertEqual(row['codes']['069500']['used'][1], 100)
 
     def test_bar_shadow_reads_only_todays_bars_and_never_stops_a_cycle(self):
         at = NOW.replace(hour=9, minute=3, second=1)
@@ -4000,6 +4154,14 @@ def test_opening_bars_put_todays_completed_bars_before_the_previous_session():
         p.opening_bars({'rsp_cd': '00000', 'Output_0': {'iem_cd': '069500'}, 'Output_1': []}, '069500', at)
 
 
+def test_opening_entry_keeps_the_cached_chart_cutoff_and_prior_session():
+    requested = datetime(2026, 11, 6, 9, 3, 10, tzinfo=p.KST)
+    code = '069500'
+    data = _opening_response(code, ['090300', '090200', '090100', '090000'], ['151900'])
+    rows = p.entry_rows(data, code, requested + timedelta(minutes=1), True, requested_at=requested.isoformat())
+    assert [r['bsop_time'] for r in rows] == ['090100', '090000', '151900']
+
+
 def test_opening_bars_count_as_fresh_only_inside_the_opening_window():
     rows = p.opening_bars(_opening_response('069500', [], ['151900']), '069500',
                           datetime(2026, 11, 6, 9, 0, 20, tzinfo=ZoneInfo('Asia/Seoul')))
@@ -4008,6 +4170,16 @@ def test_opening_bars_count_as_fresh_only_inside_the_opening_window():
         assert p.fresh_etf7_bars(bars, datetime(2026, 11, 6, 9, 0, 20, tzinfo=ZoneInfo('Asia/Seoul')))
         assert p.fresh_etf7_bars(bars, datetime(2026, 11, 6, 9, 7, 59, tzinfo=ZoneInfo('Asia/Seoul')))
         assert not p.fresh_etf7_bars(bars, datetime(2026, 11, 6, 9, 8, tzinfo=ZoneInfo('Asia/Seoul')))
+
+
+@_pytest.mark.parametrize('today_times', [[], ['090700']])
+def test_prior_session_clock_time_cannot_make_an_opening_chart_fresh_after_opening(today_times):
+    observed = NOW.replace(hour=9, minute=9)
+    rows = _opening_response('069500', today_times, ['090700'])['Output_1']
+
+    assert not p.fresh_series(rows, observed)
+    with patch('session_times.SESSION_OPEN', '09:00'):
+        assert not p.fresh_etf7_bars({name: rows for name in p.ETF7_SYMBOLS}, observed)
 
 
 def test_stock_holding_reviews_receive_symbol_news_flows_and_turnover(tmp_path, monkeypatch):
@@ -4135,7 +4307,7 @@ def test_entry_reads_reuse_the_opening_prior_bars_of_the_same_cycle():
     class Reader:
         def call_tool(self, tool, params):
             calls.append(params['input']['today_cls_code'])
-            return {'status': 'ok', 'data': {}}
+            return market_reply(params)
     p.minute_bars(Reader(), '069500', cache, prior=True)
     p.minute_bars(Reader(), '069500', cache)
     assert calls == ['0']
@@ -4345,14 +4517,19 @@ class KiwoomBarsTests(unittest.TestCase):
         def __init__(self, status='error'): self.status, self.codes = status, []
         def call_tool(self, tool, params):
             self.codes.append(params['input']['iem_cd'])
-            return {'status': self.status, 'data': {}}
+            return market_reply(params) if self.status == 'ok' else {'status': self.status}
 
     def setUp(self):
         import kiwoom_data
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 11, 24, 10, 40, 41, tzinfo=p.KST)
+
         self.rows = [{'bsop_date': '20261124', 'bsop_time': f'10{38 - n:02d}00', 'stck_oprc': '1000', 'stck_hgpr': '1010',
                       'stck_lwpr': '990', 'stck_prpr': '1005', 'vol': '100'} for n in range(10)]
         self.asked, self.clock = [], [1000.0]
-        for target, name, value in ((p, 'KIWOOM_BARS', True), (p, '_NH_BARS_REST', [0.0]), (p.time, 'sleep', lambda s: None),
+        for target, name, value in ((p, 'datetime', Clock), (p, 'KIWOOM_BARS', True), (p, '_NH_BARS_REST', [0.0]), (p.time, 'sleep', lambda s: None),
                                     (p.time, 'monotonic', lambda: self.clock[0]), (kiwoom_data, 'configured', lambda: True),
                                     (kiwoom_data, 'krx_minute_rows', lambda code, prior=False, now=None: self.asked.append((code, prior)) or self.rows)):
             patcher = patch.object(target, name, value)
@@ -4362,7 +4539,7 @@ class KiwoomBarsTests(unittest.TestCase):
     def test_a_failed_chart_comes_from_kiwoom_in_nhs_shape(self):
         read, cache = self.Reader(), {}
         got = p.minute_bars(read, '069500', cache)
-        self.assertEqual((got['status'], got['source'], len(read.codes), self.asked), ('ok', 'kiwoom', 2, [('069500', False)]))
+        self.assertEqual((got['status'], got['source'], len(read.codes), self.asked), ('ok', 'kiwoom', 2, [('069500', True)]))
         now = datetime(2026, 11, 24, 10, 40, 41, tzinfo=p.KST)
         self.assertEqual(p.valid_bars(got['data'], '069500', now)[0]['bsop_time'], '103800')
         self.assertEqual(len(p.opening_bars(got['data'], '069500', now)), 10)
