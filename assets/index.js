@@ -21,7 +21,10 @@
     const groups = {};
     for (const r of shown) (groups[r.date.slice(0, 7)] ||= []).push(r);
     $('list').innerHTML = Object.entries(groups).map(([m, items]) => `<section class="month"><h2>${m.slice(0, 4)}년 ${Number(m.slice(5))}월</h2><ul class="list">${
-      items.map((r) => `<li class="item"><a href="${esc(r.path)}"><span class="row"><span class="chip">${esc(r.kind_name)}</span><span>${esc(r.period)}</span></span><strong>${esc(r.title)}</strong><p>${esc(r.summary)}</p></a></li>`).join('')
+      items.map((r) => {
+        const created = r.created_at ? `<time datetime="${esc(r.created_at)}">${esc(r.created_label)}</time>` : '생성 시각 확인 불가';
+        return `<li class="item"><a href="${esc(r.path)}"><span class="row"><span class="chip">${esc(r.kind_name)}</span><span>${esc(r.period)}</span></span><strong>${esc(r.title)}</strong><p>${esc(r.summary)}</p>${created}</a></li>`;
+      }).join('')
     }</ul></section>`).join('');
   };
   for (const id of ['q', 'kind', 'year', 'month', 'day']) $(id).addEventListener('input', draw);
