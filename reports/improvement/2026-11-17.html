@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<title>장 마감 개선안 · 2026-11-17 · Omni AI Trading 리포트</title>
+<title>장 마감 개선안 · 2026년 11월 17일 (화) · Omni AI Trading 리포트</title>
 <meta name="description" content="오늘 한 줄 요약: 왕복 2건(1승 1패), 실현손익 −54,328원(체결가 기준·수수료·세금 미반영). 가장 큰 원인은 12:10 인버스 6,702주의 −1.01% 손절(−90,802원)이었다. 하락장에서도 국면 손절 1%가 인버스에 적용된 탓이었고, 14:16에 …">
 <meta property="og:type" content="article">
-<meta property="og:title" content="장 마감 개선안 · 2026-11-17">
+<meta property="og:title" content="장 마감 개선안 · 2026년 11월 17일 (화)">
 <meta property="og:description" content="오늘 한 줄 요약: 왕복 2건(1승 1패), 실현손익 −54,328원(체결가 기준·수수료·세금 미반영). 가장 큰 원인은 12:10 인버스 6,702주의 −1.01% 손절(−90,802원)이었다. 하락장에서도 국면 손절 1%가 인버스에 적용된 탓이었고, 14:16에 …">
 <meta property="og:url" content="https://roadkwonai.github.io/omni-ai-trading/reports/improvement/2026-11-17.html">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
@@ -15,8 +15,8 @@
 <link rel="icon" type="image/png" href="../../assets/favicon.png">
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-<link rel="stylesheet" href="../../assets/report.css?v=fff99bdf">
-<script src="../../assets/theme.js?v=fff99bdf"></script>
+<link rel="stylesheet" href="../../assets/report.css?v=8db46fcb">
+<script src="../../assets/theme.js?v=8db46fcb"></script>
 </head>
 <body>
 <a class="skip skip-link" href="#main">본문으로 건너뛰기 (Skip to content)</a>
@@ -36,12 +36,11 @@
     </div>
   </div>
 </header>
-<div class="disclaimer-bar" role="note"><div class="wrap"><strong>투자 유의사항</strong> 모든 정보는 투자 판단을 위한 참고 자료이며 투자 권유가 아닙니다. 투자의 최종 판단과 손익(원금 손실 포함)의 책임은 투자자 본인에게 있습니다. AI 판단과 모의·가상 결과는 미래 수익을 보장하지 않습니다.</div></div>
 
 <section class="hero">
   <div class="wrap">
     <span class="kicker">장 마감 개선안</span>
-    <h1>장 마감 개선안 · 2026-11-17</h1>
+    <h1>장 마감 개선안 · 2026년 11월 17일 (화)</h1>
     <ul class="meta">
       <li>2026년 11월 17일 (화)</li>
       <li>Discord REALTIME (Jev)</li>
@@ -65,7 +64,8 @@
     </details>
     
     
-    <article class="card prose"><h2 id="s1">오늘 숫자</h2>
+    <article class="card prose"><p>오늘 한 줄 요약: 왕복 2건(1승 1패), 실현손익 −54,328원(체결가 기준·수수료·세금 미반영). 가장 큰 원인은 12:10 인버스 6,702주의 −1.01% 손절(−90,802원)이었다. 하락장에서도 국면 손절 1%가 인버스에 적용된 탓이었고, 14:16에 이미 고쳤다(방향 반영).</p>
+<h2 id="s1">오늘 숫자</h2>
 <p>시장: 코스피 −2.68%(15:05), 하락 750 / 상승 150, 외국인 −1.43조 원·프로그램 −7,843억 원. 국면은 코스피·코스닥 모두 하락장이다. Jev는 131/131 회차에서 인버스(114800)를 골랐다.</p>
 <div class="table-wrap"><table>
 <thead>
@@ -161,7 +161,6 @@
 <li>vibe 가상 체결: 왕복 3건, +10,920원. 모두 jev_fast(Jev 따라 산 인버스)로 시작한 포지션이고, 실제 체결 검증이 아니다.</li>
 <li>최근 5거래일(Jev 공유 모의): 11/11 −25원, 11/12 −8,152원, 11/13 +9,996원, 11/16 +163,333원, 11/17 −54,328원. 합계 +110,824원이며 왕복 13건 중 7승이다.</li>
 </ul>
-<hr />
 <h2 id="s2">원인 분석</h2>
 <ol>
 <li><strong>손실의 거의 전부는 국면 손절의 방향 오류였다.</strong> 첫 포지션의 MAE는 −1.16%로, 원래 손절 2%에는 닿지 않았다. 그런데 하락장에서 '롱 기준' 국면 축소(1%)가 인버스에도 걸려 −1.01%에 팔렸다. 매도 30분 뒤 +0.68%였고, 15:00 가격은 1,358원(평균가 대비 +1.22%)이다.
@@ -195,7 +194,6 @@
 </li>
 <li><strong>실행기 중단은 손실을 키우지 않았다.</strong> 장중 정지 9회는 모두 코드 반영 재시작이었고, 다시 시작하기까지 10초 이내였다. 다만 vibe 쪽에서는 11:44 재시작과 겹쳐 루닛(328130) 매수 판단이 체결되지 않았다(execution_outcome error:ValueError, v2_error invalid event).</li>
 </ol>
-<hr />
 <h2 id="s3">낙폭과대 반등</h2>
 <div class="table-wrap"><table>
 <thead>
@@ -295,7 +293,6 @@
 <li>2배 ETF를 켰다면 근접 12건 중 규칙 재현 2건 모두 이겼다. 표본 2건이라 판단할 수 없다.</li>
 <li>발동 종목이 없어 애널리스트·뉴스 판단의 적중 여부는 오늘 평가할 수 없다. 사후 결과가 10건을 넘기 전에는 기준을 바꾸지 않는다.</li>
 </ul>
-<hr />
 <h2 id="s4">개선안</h2>
 <h3>1. 선별 v2 시장 판정을 불통과일에도 하루 한 번 기록 — 우선순위 높음(낙폭과대, 11/16 3번 재제안)</h3>
 <ul>
@@ -321,7 +318,6 @@
 <li>(d) 위험: 이벤트가 조금 커진다. 추가 조회는 없다.</li>
 <li>(e) 승인: 실행기 코드 변경과 재시작이라 사용자 승인이 필요하다.</li>
 </ul>
-<hr />
 <h2 id="s5">이전 제안 추적</h2>
 <div class="table-wrap"><table>
 <thead>
@@ -371,7 +367,6 @@
 </tr>
 </tbody>
 </table></div>
-<hr />
 <h2 id="s6">더 지켜볼 것</h2>
 <ul>
 <li><strong>인버스 국면 손절 방향 수정(14:16 적용)의 효과.</strong> 다음 하락장 인버스 보유에서 2% 손절이 유지되는지, 상승장·횡보장에서는 1%로 좁혀지는지 events의 v2_risk_exit 사유로 확인한다.</li>
@@ -387,7 +382,7 @@
 </div>
 
 <footer class="footer">
-  <div class="wrap"><p>생성 시각 <time datetime="2026-11-17T22:05:20+09:00">2026-11-17 22:05:20 KST</time> · 모의·가상 결과가 섞여 있으며 투자 권유가 아닙니다 · 과거 결과는 앞날을 보장하지 않습니다.</p><p>금융투자상품은 원금 손실(0~100%)이 생길 수 있으며, 투자의 최종 판단과 손익 책임은 투자자 본인에게 있습니다. 제작자와 기여자는 이 리포트를 활용해 생긴 직·간접 손해에 법적 책임을 지지 않습니다. <a href="https://github.com/roadkwonai/omni-ai-trading#투자-유의사항-및-면책-고지">투자 유의사항 및 면책 고지</a></p></div>
+  <div class="wrap"><p>생성 시각 <time datetime="2026-11-17T22:05:20+09:00">2026-11-17 22:05:20 KST</time> · 모의·가상 결과가 섞여 있으며 투자 권유가 아닙니다 · 과거 결과는 앞날을 보장하지 않습니다.</p></div>
 </footer>
 
 </body>

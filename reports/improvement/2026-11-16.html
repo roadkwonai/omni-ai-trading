@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<title>장 마감 개선안 · 2026-11-16 · Omni AI Trading 리포트</title>
+<title>장 마감 개선안 · 2026년 11월 16일 (월) · Omni AI Trading 리포트</title>
 <meta name="description" content="2026-11-16(월) 공유 모의(Jev): 왕복 2건, 2승 0패, 실현 +163,333원(체결가 기준, 수수료·세금 미반영). 이익 대부분(두 번째 왕복 +159,649원 중 약 +146,000원)은 하락장 인버스(114800)에 오후 내내 17번 추가 매수한 …">
 <meta property="og:type" content="article">
-<meta property="og:title" content="장 마감 개선안 · 2026-11-16">
+<meta property="og:title" content="장 마감 개선안 · 2026년 11월 16일 (월)">
 <meta property="og:description" content="2026-11-16(월) 공유 모의(Jev): 왕복 2건, 2승 0패, 실현 +163,333원(체결가 기준, 수수료·세금 미반영). 이익 대부분(두 번째 왕복 +159,649원 중 약 +146,000원)은 하락장 인버스(114800)에 오후 내내 17번 추가 매수한 …">
 <meta property="og:url" content="https://roadkwonai.github.io/omni-ai-trading/reports/improvement/2026-11-16.html">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
@@ -15,8 +15,8 @@
 <link rel="icon" type="image/png" href="../../assets/favicon.png">
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-<link rel="stylesheet" href="../../assets/report.css?v=fff99bdf">
-<script src="../../assets/theme.js?v=fff99bdf"></script>
+<link rel="stylesheet" href="../../assets/report.css?v=8db46fcb">
+<script src="../../assets/theme.js?v=8db46fcb"></script>
 </head>
 <body>
 <a class="skip skip-link" href="#main">본문으로 건너뛰기 (Skip to content)</a>
@@ -36,12 +36,11 @@
     </div>
   </div>
 </header>
-<div class="disclaimer-bar" role="note"><div class="wrap"><strong>투자 유의사항</strong> 모든 정보는 투자 판단을 위한 참고 자료이며 투자 권유가 아닙니다. 투자의 최종 판단과 손익(원금 손실 포함)의 책임은 투자자 본인에게 있습니다. AI 판단과 모의·가상 결과는 미래 수익을 보장하지 않습니다.</div></div>
 
 <section class="hero">
   <div class="wrap">
     <span class="kicker">장 마감 개선안</span>
-    <h1>장 마감 개선안 · 2026-11-16</h1>
+    <h1>장 마감 개선안 · 2026년 11월 16일 (월)</h1>
     <ul class="meta">
       <li>2026년 11월 16일 (월)</li>
       <li>Discord REALTIME (Jev)</li>
@@ -65,7 +64,8 @@
     </details>
     
     
-    <article class="card prose"><blockquote>
+    <article class="card prose"><p>2026-11-16(월) 공유 모의(Jev): 왕복 2건, 2승 0패, 실현 +163,333원(체결가 기준, 수수료·세금 미반영). 이익 대부분(두 번째 왕복 +159,649원 중 약 +146,000원)은 하락장 인버스(114800)에 오후 내내 17번 추가 매수한 피라미딩에서 나왔다. 익절 후 재매수 직후 본전 손절이 3분 만에 걸린 휩쏘가 오전의 약점이었다.</p>
+<blockquote>
 <p>작성 메모: 이 예약 작업은 11/17 07:34(장 시작 전)에 실행됐다. 11/17은 아직 거래가 없어, 보고서가 없던 직전 거래일 11/16을 대상으로 썼다. 11/16은 trading-day-start 기록이 <code>start</code>인 정상 거래일이다. 모든 금액은 체결가 기준이고 수수료·세금을 반영하지 않았다. 하루 표본으로 수익성을 단정하지 않는다.</p>
 </blockquote>
 <h2 id="s1">오늘 숫자</h2>
@@ -174,7 +174,6 @@
 <li>vibe 가상 체결: 왕복 3건, −49,070원(실제 체결 아님). 100790을 두 번 샀고(−14,520원, −24,050원), 280360을 한 번 샀다(−10,500원). 세 건 모두 손절로 끝났다.</li>
 <li>장 마감 이월: 15:00 114800 이월은 <code>not_first_target</code>(1차 목표 미달)로 거부됐고 전량 정리했다.</li>
 </ul>
-<hr />
 <h2 id="s2">원인 분석</h2>
 <ol>
 <li><strong>이익은 하락장 인버스 피라미딩에서 나왔다.</strong> 11:49 첫 매수 762주만 들고 갔다면 +13,716원이다. 그 뒤 '새 매수 판단으로 추가 매수'(<code>scale_signal_add_on</code>)가 17번 이어져 보유가 1,698만 원까지 커졌고, 실현 +159,649원 중 약 +146,000원이 추가 매수분에서 나왔다. 추가 매수는 모두 직전가 이상(1,310→1,330원)이어서 물타기가 아닌 불타기였다. 보유 중 MAE는 −1.03%에 그쳤다. 반대로 움직였다면 평균가 −2% 손절에서 약 −34만 원이 났을 것이다(추정). 사용자가 정한 하루 손실 500만 원 안이지만, 한 ETF에 한 방향으로 쌓은 노출이다. 이 크기와 한도는 사용자가 11/16에 직접 정한 값이므로 바꾸자고 하지 않는다.</li>
@@ -184,7 +183,6 @@
 <li><strong>막힌 매수.</strong> 분봉 상승 미충족 89회가 가장 컸지만 그날 거래는 인버스 한 종목에 집중됐고, 이 차단이 놓친 기회를 따로 재현할 자료는 없다. 가드 거부 1회(09:48)는 1분 뒤 체결돼 영향이 작다.</li>
 <li><strong>vibe 가상 체결의 손실.</strong> 세 건 모두 관심종목 강도 경로로 하락장에 산 개별주이고, 진입 시 구간 위치가 92~96%(당일 범위 꼭대기)였다. 100790은 첫 손절가 14,890원보다 높은 15,270원에서 다시 샀다. 이 두 번째 손절은 12:32~12:47 호가 조회 실패 4회 때문에 늦어져 −2.42%로 손절선 −2%를 0.42%p 넘었다(약 −4,200원 추가, 추정). 표본이 3건이고 90% 기준은 사후에 고른 가설이라(도구 자체 경고) 규칙 제안은 하지 않고 지켜본다.</li>
 </ol>
-<hr />
 <h2 id="s3">낙폭과대 반등</h2>
 <p>오늘 발동(<code>oversold_scan</code>)은 0건, 엔진 판단(<code>oversold_signal</code>)도 0건이다. 근접(near)만 2건 있었다.</p>
 <div class="table-wrap"><table>
@@ -238,7 +236,6 @@
 <li><strong>선별 v2(모의 적용 첫날):</strong> 실시간 판정 기록(<code>oversold_v2_gate</code>)은 0건이다. 표본 기록으로는 코스닥 저가 −4.96%(직전 5일 +8.6%), 코스피 −4.17%(직전 5일 +4.56%), 나스닥 전일 −0.91%로 두 시장 모두 불통과였다. 그래서 체결 경로 <code>oversold_v2</code> 보유·손익은 없다. 실시간 판정이 0건인 이유를 코드에서 확인했다. <code>v2_possible()</code>(1195행)이 판정을 통과한 날에만 <code>oversold_v2_entry()</code>로 넘어가고, 판정 기록은 그 안(1273행)에서만 남는다. 그래서 불통과한 날은 실시간 판정 값이 남지 않는다(개선안 3).</li>
 <li><strong>최근 20거래일 누적(사후 결과 43건):</strong> 발동 5건(개별주 4, ETF 1)은 모의 재현에서 5승, 평균 +1.35%였다. 근접은 개별주 18, ETF 6, 2배 ETF 14건이다. 2배 ETF 근접 중 재현 가능한 2건은 2승 +1.35%였다. 엔진 실제 매수는 0건이다. 발동 표본이 10건 미만이어서 기준값은 바꾸지 않고 지켜본다. Yahoo 5분봉 규칙 재현이며 체결 검증이 아니다.</li>
 </ul>
-<hr />
 <h2 id="s4">개선안</h2>
 <h3>1. 익절 후 재매수 때 본전 보호를 다시 계산 — 우선순위 높음</h3>
 <ul>
@@ -264,7 +261,6 @@
 <li>(d) 위험: 이벤트가 하루 1~3줄 늘어난다. 판정 조회는 이미 v2 창에서 매분 하고 있어 추가 조회는 없다.</li>
 <li>(e) 승인: 실행기 코드 변경과 재시작이라 사용자 승인이 필요하다.</li>
 </ul>
-<hr />
 <h2 id="s5">이전 제안 추적</h2>
 <div class="table-wrap"><table>
 <thead>
@@ -303,7 +299,6 @@
 </tbody>
 </table></div>
 <p>참고: 11/16 장중 운영 감사에서 정한 '매도 100주 상한 해제'와 '호가 간격 보호'는 11:43 재시작으로 반영됐다. 그 뒤 15:00 정리는 12,891주를 한 번에 팔았다. vibe 호가 실패 재조회 보완은 감사 기록상 '재시작 전'이어서, 11/17 vibe 가상 실행기 첫 회차에서 반영됐는지 확인이 필요하다.</p>
-<hr />
 <h2 id="s6">더 지켜볼 것</h2>
 <ul>
 <li><strong>피라미딩 노출:</strong> 한 종목 1,698만 원, 하루 매수 1,811.6만 원. 사용자가 정한 한도(종목당 1억, 하루 손실 500만) 안이지만, 반대로 움직이는 날의 손익을 같은 방식으로 기록해 두자(평균가 −2% 손절이면 약 −34만 원, 추정).</li>
@@ -320,7 +315,7 @@
 </div>
 
 <footer class="footer">
-  <div class="wrap"><p>생성 시각 <time datetime="2026-11-17T22:05:20+09:00">2026-11-17 22:05:20 KST</time> · 모의·가상 결과가 섞여 있으며 투자 권유가 아닙니다 · 과거 결과는 앞날을 보장하지 않습니다.</p><p>금융투자상품은 원금 손실(0~100%)이 생길 수 있으며, 투자의 최종 판단과 손익 책임은 투자자 본인에게 있습니다. 제작자와 기여자는 이 리포트를 활용해 생긴 직·간접 손해에 법적 책임을 지지 않습니다. <a href="https://github.com/roadkwonai/omni-ai-trading#투자-유의사항-및-면책-고지">투자 유의사항 및 면책 고지</a></p></div>
+  <div class="wrap"><p>생성 시각 <time datetime="2026-11-17T22:05:20+09:00">2026-11-17 22:05:20 KST</time> · 모의·가상 결과가 섞여 있으며 투자 권유가 아닙니다 · 과거 결과는 앞날을 보장하지 않습니다.</p></div>
 </footer>
 
 </body>
