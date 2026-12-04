@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<title>낙폭과대 주간 감사 · 2026년 11월 20일 (금) · Omni AI Trading 리포트</title>
+<title>낙폭과대 주간 감사 · 2026-11-20 · Omni AI Trading 리포트</title>
 <meta name="description" content="이번 주(11/16~11/20, 5거래일) 낙폭과대: 발동 0건(규칙 ATR 기준), 근접 6건, 엔진 매수 0건(장중 반등·선별 v2 모두), 사후 승률·평균은 발동이 없어 계산 대상 없음. 핵심: 11/20 시장 폭락(KODEX 200 저가 −6.1%, 코스닥15…">
 <meta property="og:type" content="article">
-<meta property="og:title" content="낙폭과대 주간 감사 · 2026년 11월 20일 (금)">
+<meta property="og:title" content="낙폭과대 주간 감사 · 2026-11-20">
 <meta property="og:description" content="이번 주(11/16~11/20, 5거래일) 낙폭과대: 발동 0건(규칙 ATR 기준), 근접 6건, 엔진 매수 0건(장중 반등·선별 v2 모두), 사후 승률·평균은 발동이 없어 계산 대상 없음. 핵심: 11/20 시장 폭락(KODEX 200 저가 −6.1%, 코스닥15…">
 <meta property="og:url" content="https://roadkwonai.github.io/omni-ai-trading/reports/oversold-weekly/2026-11-20.html">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
@@ -15,8 +15,8 @@
 <link rel="icon" type="image/png" href="../../assets/favicon.png">
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-<link rel="stylesheet" href="../../assets/report.css?v=6ac3bbf9">
-<script src="../../assets/theme.js?v=6ac3bbf9"></script>
+<link rel="stylesheet" href="../../assets/report.css?v=fff99bdf">
+<script src="../../assets/theme.js?v=fff99bdf"></script>
 </head>
 <body>
 <a class="skip skip-link" href="#main">본문으로 건너뛰기 (Skip to content)</a>
@@ -41,7 +41,7 @@
 <section class="hero">
   <div class="wrap">
     <span class="kicker">낙폭과대 주간 감사</span>
-    <h1>낙폭과대 주간 감사 · 2026년 11월 20일 (금)</h1>
+    <h1>낙폭과대 주간 감사 · 2026-11-20</h1>
     <ul class="meta">
       <li>2026년 11월 20일 (금)</li>
       <li>Discord REALTIME (Jev)</li>
@@ -65,8 +65,7 @@
     </details>
     
     
-    <article class="card prose"><p>이번 주(11/16~11/20, 5거래일) 낙폭과대: 발동 0건(규칙 ATR 기준), 근접 6건, 엔진 매수 0건(장중 반등·선별 v2 모두), 사후 승률·평균은 발동이 없어 계산 대상 없음. 핵심: 11/20 시장 폭락(KODEX 200 저가 −6.1%, 코스닥150 −6.9%, 전날 나스닥 −2.25%)에도 선별 v2는 &quot;직전 5일 −5%&quot; 조건에 못 미쳐(−4.6%·−3.5%) 통과하지 못했고, 같은 날 삼성전자는 일봉 ATR 조회가 NH 유량 초과로 실패해 ATR 기준(−9.28%) 대신 −6% 바닥값으로 발동 판정됐다(하락 멈춤 미확인으로 엔진 질의·매수는 없음).</p>
-<p>작성 2026-11-20 16:50 (Asia/Seoul) · 읽기 전용 감사 · 첫 주간 보고서(이전 oversold-weekly 없음)
+    <article class="card prose"><p>작성 2026-11-20 16:50 (Asia/Seoul) · 읽기 전용 감사 · 첫 주간 보고서(이전 oversold-weekly 없음)
 자료: 연구 DB <code>oversold_outcome</code>(Yahoo 5분봉 재현, 왕복 비용 0.15%만 반영·개별주 매도세 미반영), 공유 모의 <code>events.jsonl</code>, <code>orders.sqlite3</code>, 사례집 <code>oversold-cases.sqlite3</code>(갱신 11/20 15:30), 리서치 격자(11/20 16:49 갱신), API 호출 기록 <code>api-calls.sqlite3</code>.</p>
 <h2 id="s1">이번 주 숫자</h2>
 <div class="table-wrap"><table>
@@ -171,6 +170,7 @@
 <li>실패하면 ATR을 None으로 <strong>그날 내내 캐시</strong>한다. 그러면 필요 낙폭이 ATR 1.5배(삼성전자 9.28%) 대신 바닥값 6%가 된다. 그래서 09:54 −6.04%에서 발동으로 기록됐다.</li>
 <li>하락 멈춤(20분 새 저가 없음 + 0.3% 반등)을 끝내 만족하지 못해 엔진에 묻지도 사지도 않았다. 결과 손실은 없지만, 하락 멈춤을 만족했다면 승인 기준보다 얕은 낙폭에서 Jev에 묻고 살 수 있었다. 같은 날 11:19·11:31·11:44 실행기 재시작으로 캐시가 비워졌을 수 있어, 오후의 판정 기준은 확인하지 못했다.</li>
 </ul>
+<hr />
 <h2 id="s2">엔진 판단 대 사후 결과</h2>
 <div class="table-wrap"><table>
 <thead>
@@ -198,6 +198,7 @@
 <li>시험 운영 시작(11/16) 뒤 누적도 0건이다. 엔진 확인이 거르는지 판단할 표본이 아직 없다.</li>
 <li>Jev가 평소 진입·보유 판단에 받는 <code>past_falls_reference</code>는 이번 주 입력 기록(<code>model_inputs</code>)에 11/16·11/17·11/19·11/20 대부분 들어 있었고, 11/18은 0건이었다(그날 기준 낙폭의 절반 이상 빠진 종목이 없었던 것으로 보이나 확인하지 않음). Jev 근거 질문(<code>model_evidence</code>, 7개 선택형)에는 &quot;과거 사례&quot; 선택지가 없어 실제로 근거에 썼는지는 셀 수 없다(이번 주 821건 중 해당 표현 0건).</li>
 </ul>
+<hr />
 <h2 id="s3">누적 성적(20·60거래일)</h2>
 <p>규칙 재현(Yahoo 5분봉, 체결가 아님, 왕복 0.15% 반영, 개별주 매도세 미반영).</p>
 <div class="table-wrap"><table>
@@ -288,6 +289,7 @@
 <li>20거래일 발동 5건은 모두 11/6·11/9 폭락일이고, 전부 +1.5% 목표에서 끝났다. 60거래일 기준선(11/13: 개별주 −0.36%, 1배 ETF −0.65%)과 숫자가 같다. 이번 주에 새 발동이 없었기 때문이다.</li>
 <li>종류별 표본이 모두 10건 안팎이라(1배 ETF 3건) 수익성을 단정할 수 없다. 설정 변경 조건(종류별 10건 이상)을 개별주만 겨우 채운다.</li>
 </ul>
+<hr />
 <h2 id="s4">리서치 격자 갱신</h2>
 <p><code>oversold_research.py</code>를 11/20 16:49에 다시 돌렸다(60일 5분봉, 1,728개 조합, 일봉 사례 145건).</p>
 <ul>
@@ -298,6 +300,7 @@
 <li>일봉 요약: 전날 나스닥 −2% 이하 날의 1배 ETF는 다음 날 종가 승률 45.5%(11건)로 평균보다 나쁘다. 개별주는 66.7%(15건)로 오히려 낫다.</li>
 <li>격자 사례 목록은 11/11이 마지막이다. 이번 주 근접 사례는 ATR 기준에 못 미쳐 격자에 들어가지 않았다.</li>
 </ul>
+<hr />
 <h2 id="s5">과거 사례집 대비</h2>
 <h3>선별 v2 표본(<code>v2_samples</code>, 11/14부터)</h3>
 <div class="table-wrap"><table>
@@ -457,6 +460,7 @@
 <li>2배 ETF의 비슷한 사례는 3일 뒤 추가 하락 비율이 65~75%다. 스위치를 꺼 둔 판단을 다시 뒷받침한다.</li>
 <li>SK하이닉스의 과거 사례는 같은 종목 표본이 0건이라 다른 종목 사례로만 기준율을 냈다.</li>
 </ul>
+<hr />
 <h2 id="s6">제안 — 설정 / 기능·데이터 / 화면</h2>
 <h3>(A) 설정값 변경</h3>
 <ol>
@@ -476,11 +480,13 @@
 <li><strong>선별 v2 판정 카드에 &quot;기준까지 남은 값&quot;.</strong> 11/20은 코스피 직전 5일이 −4.63%로 기준(−5%)까지 0.37%p 남았었다. 지수 낙폭(−8%)·직전 5일(−5%)·당일(−5%)·나스닥 각각의 남은 값을 진행률 막대와 글자로 보여 주는 카드다. 데이터는 이미 있는 <code>oversold_v2_gate</code>와 <code>v2_samples</code>. 위치: 전략 구조 → 낙폭과대 알고리즘 · FLOW → 오늘 운영 상태. 화면만 바꾸며, 사용자 승인 필요.</li>
 <li><strong>U-3 성적 표의 엔진 2×2를 &quot;표본 0건&quot; 상태로도 표시.</strong> 지금처럼 질의가 없을 때 빈 표 대신 &quot;이번 주 엔진 질의 0건(발동 0, 하락 멈춤 0, v2 통과 0)&quot;처럼 왜 비었는지 적는다. U-3. 사용자 승인 필요.</li>
 </ol>
+<hr />
 <h2 id="s7">이전 제안 추적</h2>
 <ul>
 <li>이전 주간 감사 보고서(<code>oversold-weekly-*</code>)가 없다. 이번이 첫 주간 보고서다.</li>
 <li>시작 이후 사용자 결정으로 바뀐 것(일일 개선안·대화 기준, 참고): 11/13 선별 v2 모의 적용·리서치 거부권·분할 매수/익절, 11/17 선별 v2 손절 평균가 −2% + 저점 재매수, 장중 반등 시장 폭락일 조건(<code>oversold_market_drop_pct</code> 3), 11/17 v2 판정 상태 기록. 이번 주 어느 경로도 체결이 없어 변경 뒤 결과는 아직 볼 수 없다.</li>
 </ul>
+<hr />
 <h2 id="s8">다음 주에 볼 것</h2>
 <ul>
 <li>11/20 근접 4건(삼성전자·KODEX 200·KODEX 레버리지·반도체레버리지)의 다음 날(11/23)과 3·5일 결과. 비슷한 과거 사례 기준율(2배 ETF 추가 하락 65~75%) 안에 드는지.</li>
