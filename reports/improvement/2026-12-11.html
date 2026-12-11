@@ -154,7 +154,7 @@
 </tr>
 <tr>
 <td>근접 및 사후 결과</td>
-<td>학습 관찰기는 당일 사후 연구 6행을 저장했다고 기록했다. 조회용 연구 DB 열기 실패로 발동·근접 분류와 종목별 모의 결과는 미확인이다. <code>--no-record</code> 재조회는 Yahoo DNS 오류 7건으로 자료를 받지 못했다.</td>
+<td>장후 저장된 6행은 모두 근접 사례다. 발동·모의 정산 0건이다. 예약 환경의 <code>--no-record</code> 재조회는 Yahoo DNS 오류 7건으로 자료를 받지 못했다.</td>
 </tr>
 <tr>
 <td>선별 v2</td>
@@ -162,7 +162,7 @@
 </tr>
 <tr>
 <td>누적</td>
-<td>최근 20회차 사후 결과의 건수·승패·수익률은 조회 실패로 미확인. 사실 묶음의 빈 집계는 결측으로 처리했다.</td>
+<td>최근 20회차 집계는 26행(근접 25·발동 1), 모의 정산 0건이다. 승률과 평균 수익률은 산정할 수 없다.</td>
 </tr>
 </tbody>
 </table></div>
@@ -458,7 +458,7 @@
 </tr>
 <tr>
 <td><code>db.corrupt:market-research.sqlite3</code></td>
-<td><code>scripts/ro sql</code>의 <code>entry_rules</code> 조회를 두 번 실행해 동일한 <code>OperationalError: unable to open database file</code> 재현. <code>fade_shadow.py</code>와 <code>jev_memory_shadow.py</code>도 같은 오류. 손상 여부와 파일이 열리지 않는 원인은 미확인.</td>
+<td><code>scripts/ro sql</code>의 <code>entry_rules</code> 조회를 두 번 실행해 동일한 <code>OperationalError: unable to open database file</code> 재현. <code>fade_shadow.py</code>와 <code>jev_memory_shadow.py</code>도 같은 오류. 호스트에서 같은 읽기 전용 사실 수집을 다시 실행해 진입 기준과 낙폭과대 저장분을 확인했다. 예약용 환경에서 파일이 열리지 않은 원인은 미확인이다.</td>
 <td>이전 제안 <code>improvement-research-db-read-status</code>를 유지한다. <code>daily_improvement.py</code>에서 정상 0행과 읽기 실패, <code>intraday_audit.py</code>에서 열기 오류와 무결성 오류를 분리하는 격리 재현부터 한다. 코드 반영은 별도 승인.</td>
 </tr>
 <tr>
@@ -480,39 +480,34 @@
 <thead>
 <tr>
 <th>기준</th>
-<th>오늘 진입 수 / 마지막 봉 평균·승률·KODEX 200 대비</th>
-<th>최근 10거래일(12-11 기준)</th>
-<th>확인 가능한 과거 10거래일(12-07 기준)</th>
+<th>오늘 진입 수 · 마지막 봉 평균/승률/벤치마크 차이 · 30분 평균</th>
+<th>최근 10거래일</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>현행 신뢰도 0.5 이상</td>
-<td>미확인</td>
-<td>미확인</td>
-<td>10건(6일) · <span class="down">−1.153%</span> / 50% / <span class="up">+0.698%p</span></td>
+<td>1건(1일) · <span class="down">-0.072%</span> / 0% / <span class="up">+1.032%p</span> · 30분 <span class="down">-1.330%</span></td>
+<td>12건(8일) · <span class="down">-1.798%</span> / 33% / <span class="down">-0.434%p</span> · 30분 <span class="down">-0.373%</span></td>
 </tr>
 <tr>
 <td>상승·하락 방향 합 0.5</td>
-<td>미확인</td>
-<td>미확인</td>
-<td>54건(10일) · <span class="down">−0.018%</span> / 46% / <span class="up">+0.318%p</span></td>
+<td>1건(1일) · <span class="down">-0.072%</span> / 0% / <span class="up">+1.032%p</span> · 30분 <span class="down">-1.330%</span></td>
+<td>53건(10일) · <span class="up">+0.137%</span> / 47% / <span class="up">+0.439%p</span> · 30분 <span class="down">-0.374%</span></td>
 </tr>
 <tr>
 <td>상승·하락 방향 합 0.6</td>
-<td>미확인</td>
-<td>미확인</td>
-<td>50건(10일) · <span class="up">+0.030%</span> / 48% / <span class="up">+0.294%p</span></td>
+<td>1건(1일) · <span class="down">-0.180%</span> / 0% / <span class="up">+0.843%p</span> · 30분 <span class="down">-1.616%</span></td>
+<td>49건(10일) · <span class="up">+0.042%</span> / 53% / <span class="up">+0.371%p</span> · 30분 <span class="down">-0.486%</span></td>
 </tr>
 <tr>
 <td>대기보다 0.10 높은 최고 선택</td>
-<td>미확인</td>
-<td>미확인</td>
-<td>31건(9일) · <span class="up">+0.499%</span> / 65% / <span class="up">+0.993%p</span></td>
+<td>1건(1일) · <span class="down">-0.072%</span> / 0% / <span class="up">+1.032%p</span> · 30분 <span class="down">-1.330%</span></td>
+<td>34건(10일) · <span class="down">-0.077%</span> / 44% / <span class="up">+0.509%p</span> · 30분 <span class="down">-0.403%</span></td>
 </tr>
 </tbody>
 </table></div>
-<p>이전 검수본이 인용한 12-07까지는 14거래일이다. 당일까지의 거래일 수·30분 정산은 연구 DB 접근 오류로 미확인이다. 비교 범위는 현행 포함 4가지이고 오늘 새 기준은 0가지다. 20거래일 이상과 가장 좋은 하루를 제외해도 순서가 같은 두 조건을 확인할 때까지 수집 중이다.</p>
+<p>12-11까지 기록이 있는 날은 18거래일이다. 예약용 CLI의 조회 실패 뒤 호스트의 같은 사실 수집 명령으로 값을 확인했다. 비교 범위는 현행 포함 4가지이고 오늘 새 기준은 0가지다. 20거래일 이상과 가장 좋은 하루를 제외해도 순서가 같은 두 조건을 확인할 때까지 수집 중이다.</p>
 <p>11-27 이후 사례 표는 35포지션·34종목-거래일, 13승 22패, 비용 반영 평균 <span class="down">−0.24%</span> ± 0.34%p로 0과 구별되지 않는다. 관심종목 강도 33포지션·33종목-거래일, 13승 20패, <span class="down">−0.15%</span> ± 0.35%p도 0과 구별되지 않는다. 신규주는 2포지션으로 수집 중이다. 차단 사례 333행은 52종목-거래일이며 가격 변화는 비용 전이다. 10분 안 손절 묶음은 청산 결과로 분류한다.</p>
 <p>12-14에는 연구 DB 접근, 수익 반납 보호 감시선, 신규주 청산 후 30분 자료와 승인된 조기 매수·빠른 익절·위험 회피일 예외의 첫 운영 기록을 확인한다. 프리미엄과 추가 매수 정기 재검토일은 각각 12-16과 12-17이다.</p>
 <p>데이터 · scripts/daily_improvement.py · scripts/rule_registry.py · scripts/learning_cases.py · 12-11 장중 감사 및 학습 관찰기 로그 · 예정 회차 2026-12-11 16:15 KST · 핵심 자료 생성 16:16~16:17 KST</p>
